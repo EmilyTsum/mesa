@@ -105,6 +105,23 @@ enum agx_chip_cap {
    (AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |                     \
     AGX_CAP_DESCRIPTOR_BUFFER | AGX_CAP_VARYING_OUTPUT_128)
 
+/* On Windows WDDM, align G15S (M3 Pro) capabilities to G15C (M3 Max):
+ * keep Linux-only DRM interchange, Gen9 2D compression, and unqualified
+ * WDDM sparse binding / 3D sparse residency off (note hk_physical_device.c
+ * sets sparseAddressSpaceSize = 0 on non-M5 Windows chips). */
+#ifdef _WIN32
+#define AGX_CAPS_G15S                                                          \
+   (AGX_CAPS_NATIVE | AGX_CAP_VARYING_OUTPUT_128 |                             \
+    AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_BATCHED_INDIRECT |            \
+    AGX_CAP_CDM_PURE_SSBO_WEAK)
+#else
+#define AGX_CAPS_G15S                                                          \
+   (AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |   \
+    AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |                   \
+    AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |              \
+    AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK)
+#endif
+
 /*
  * One row per chip of AGX_CHIPS, in the same order: chip, capabilities.
  */
@@ -119,12 +136,7 @@ enum agx_chip_cap {
         AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
         AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY,           \
      __VA_ARGS__)                                                              \
-   X(G15S,                                                                     \
-     AGX_CAPS_NATIVE | AGX_CAP_SPARSE_BINDING | AGX_CAP_SPARSE_RESIDENCY_3D |  \
-        AGX_CAP_GEN9_2D_COMPRESSION | AGX_CAP_GEN9_INTERCHANGE |               \
-        AGX_CAP_VARYING_OUTPUT_128 | AGX_CAP_PBE_QUEUED_BUFFER_COPY |          \
-        AGX_CAP_CDM_BATCHED_INDIRECT | AGX_CAP_CDM_PURE_SSBO_WEAK,             \
-     __VA_ARGS__)                                                              \
+   X(G15S, AGX_CAPS_G15S, __VA_ARGS__)                                         \
    X(G15C,                                                                     \
      AGX_CAPS_NATIVE | AGX_CAP_VARYING_OUTPUT_128 |                            \
         AGX_CAP_PBE_QUEUED_BUFFER_COPY | AGX_CAP_CDM_BATCHED_INDIRECT |        \
