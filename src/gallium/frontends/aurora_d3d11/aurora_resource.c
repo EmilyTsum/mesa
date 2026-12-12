@@ -1464,7 +1464,12 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          dealloc.NumAllocations = 1u;
          dealloc.HandleList = &r->hKMAllocation;
       }
-      dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+      HRESULT dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+      if (FAILED(dhr)) {
+         aurora_log_err("DestroyResource: DeallocateCb FAILED hr=0x%08lx hRT=%p alloc=%u",
+                        (unsigned long)dhr, r->hRTResource.handle,
+                        (unsigned)r->hKMAllocation);
+      }
       AGX_PERF_INC(runtime_dealloc);
       r->owns_km_resource = false;
       r->hKMAllocation = 0u;

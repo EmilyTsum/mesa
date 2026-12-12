@@ -181,7 +181,13 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
 
    InterlockedDecrement(&dev->present_in_flight);
    LONG n = InterlockedIncrement(&log_count);
-   if (n <= 8 || FAILED(hr)) {
+   if (FAILED(hr)) {
+      aurora_log_err("present(%s) #%ld alloc=%u dst=%u flags=0x%x %ux%u direct=%u hr=0x%08lx", tag,
+                     (long)n, (unsigned)src_alloc, (unsigned)dst_alloc,
+                     (unsigned)flags.Value, (unsigned)src->width,
+                     (unsigned)src->height, src->is_direct_scanout ? 1u : 0u,
+                     (unsigned long)hr);
+   } else if (n <= 8) {
       aurora_log("present(%s) #%ld alloc=%u dst=%u flags=0x%x %ux%u direct=%u hr=0x%08lx", tag,
                  (long)n, (unsigned)src_alloc, (unsigned)dst_alloc,
                  (unsigned)flags.Value, (unsigned)src->width,
@@ -298,6 +304,14 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       aurora_flush_pending_clears_for_res_locked(dev, r);
    }
 
+   /* WDDM RotateResourceIdentities rotates the underlying backing storage
+    * (Gallium pipe_resource and D3DKMT allocation handles) across driver
+    * resources, while leaving hRTResource FIXED to its original DDI wrapper:
+    * d3d11.dll rotates each CResource's internal kernel-resource binding in
+    * lockstep, so DestroyResource MUST pass that resource's own hRTResource to
+    * pfnDeallocateCb. Rotating hRTResource caused DestroyResource on an
+    * odd-rotated swapchain (e.g. ResizeBuffers) to deallocate a sibling or
+    * already-freed CResource, triggering DXGI_ERROR_DEVICE_RESET (0x887A0007). */
    struct aurora_resource *first =
       (struct aurora_resource *)(uintptr_t)args->pResources[0];
    struct pipe_resource *saved_prsrc = first->prsrc;
@@ -307,7 +321,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    uint32_t saved_yuv_sp = first->yuv_slice_pitch;
    bool saved_yuv_mw = first->yuv_mapped_write;
    bool saved_yuv_dirty = first->yuv_gpu_dirty;
-   D3D10DDI_HRTRESOURCE saved_rt = first->hRTResource;
+   struct pipe_resource *saved_bc7_prsrc = first->bc7_sample_prsrc;
+   bool saved_bc7_res = first->bc7_has_reserved;
+   bool saved_bc7_dirty = first->bc7_sample_dirty;
    D3DKMT_HANDLE saved_km_res = first->hKMResource;
    D3DKMT_HANDLE saved_km_alloc = first->hKMAllocation;
    uint64_t saved_alloc_size = first->alloc_size;
@@ -329,7 +345,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       a->yuv_slice_pitch = b->yuv_slice_pitch;
       a->yuv_mapped_write = b->yuv_mapped_write;
       a->yuv_gpu_dirty = b->yuv_gpu_dirty;
-      a->hRTResource = b->hRTResource;
+      a->bc7_sample_prsrc = b->bc7_sample_prsrc;
+      a->bc7_has_reserved = b->bc7_has_reserved;
+      a->bc7_sample_dirty = b->bc7_sample_dirty;
       a->hKMResource = b->hKMResource;
       a->hKMAllocation = b->hKMAllocation;
       a->alloc_size = b->alloc_size;
@@ -350,7 +368,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    last->yuv_slice_pitch = saved_yuv_sp;
    last->yuv_mapped_write = saved_yuv_mw;
    last->yuv_gpu_dirty = saved_yuv_dirty;
-   last->hRTResource = saved_rt;
+   last->bc7_sample_prsrc = saved_bc7_prsrc;
+   last->bc7_has_reserved = saved_bc7_res;
+   last->bc7_sample_dirty = saved_bc7_dirty;
    last->hKMResource = saved_km_res;
    last->hKMAllocation = saved_km_alloc;
    last->alloc_size = saved_alloc_size;
@@ -361,10 +381,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    last->owns_km_resource = saved_owns_km;
    last->gen++;
 
-   /* Mark framebuffer + SRVs dirty so views refresh lazily against new prsrc. */
+   /* Mark framebuffer + SRVs + UAVs dirty so views refresh lazily against new prsrc. */
    dev->fb_dirty = true;
-   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st)
+   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
       dev->srv_dirty[st] = true;
+      dev->uav_dirty[st] = true;
+   }
 
    aurora_unlock(dev);
    return S_OK;

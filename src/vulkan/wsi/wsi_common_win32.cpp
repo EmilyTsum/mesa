@@ -67,6 +67,7 @@ struct wsi_win32 {
       bool lock_init;
       bool init_failed;
       bool allow_tearing;
+      uint32_t dev_gen;
       HMODULE d3d11_mod;
       ID3D11Device *dev;
       ID3D11DeviceContext *ctx;
@@ -124,6 +125,7 @@ struct wsi_win32_swapchain {
       bool is_child_wnd;
       bool retry_swapchain;
       bool present_err_logged;
+      uint32_t dev_gen;
       DXGI_FORMAT format;
       IDXGISwapChain1 *swapchain;
       HWND swapchain_hwnd;
@@ -552,27 +554,20 @@ wsi_win32_vk_to_dxgi_format(VkFormat fmt)
    }
 }
 
+static void wsi_win32_diag_log(const char *fmt, ...);
+
 static bool
-wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
+wsi_win32_d3d11_create_device_locked(struct wsi_win32 *wsi)
 {
-   if (!wsi || !wsi->d3d11.lock_init)
-      return false;
-
-   mtx_lock(&wsi->d3d11.lock);
-   if (wsi->d3d11.dev && wsi->d3d11.ctx && wsi->d3d11.factory) {
-      mtx_unlock(&wsi->d3d11.lock);
-      return true;
-   }
-   if (wsi->d3d11.init_failed) {
-      mtx_unlock(&wsi->d3d11.lock);
-      return false;
-   }
-
-   HMODULE d3d11_mod = LoadLibraryA("d3d11.dll");
+   HMODULE d3d11_mod = wsi->d3d11.d3d11_mod;
+   bool owns_mod = false;
    if (!d3d11_mod) {
-      wsi->d3d11.init_failed = true;
-      mtx_unlock(&wsi->d3d11.lock);
-      return false;
+      d3d11_mod = LoadLibraryA("d3d11.dll");
+      if (!d3d11_mod) {
+         wsi->d3d11.init_failed = true;
+         return false;
+      }
+      owns_mod = true;
    }
 
    typedef HRESULT (WINAPI *PFN_D3D11_CREATE_DEVICE)(
@@ -582,9 +577,9 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
    PFN_D3D11_CREATE_DEVICE create_device =
       (PFN_D3D11_CREATE_DEVICE)GetProcAddress(d3d11_mod, "D3D11CreateDevice");
    if (!create_device) {
-      FreeLibrary(d3d11_mod);
+      if (owns_mod)
+         FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
-      mtx_unlock(&wsi->d3d11.lock);
       return false;
    }
 
@@ -628,9 +623,9 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
       }
    }
    if (!match) {
-      FreeLibrary(d3d11_mod);
+      if (owns_mod)
+         FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
-      mtx_unlock(&wsi->d3d11.lock);
       return false;
    }
 
@@ -644,9 +639,9 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
    if (FAILED(hr) || !dev || !ctx) {
       if (ctx) ctx->Release();
       if (dev) dev->Release();
-      FreeLibrary(d3d11_mod);
+      if (owns_mod)
+         FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
-      mtx_unlock(&wsi->d3d11.lock);
       return false;
    }
 
@@ -675,9 +670,9 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
    if (!factory) {
       ctx->Release();
       dev->Release();
-      FreeLibrary(d3d11_mod);
+      if (owns_mod)
+         FreeLibrary(d3d11_mod);
       wsi->d3d11.init_failed = true;
-      mtx_unlock(&wsi->d3d11.lock);
       return false;
    }
 
@@ -686,8 +681,57 @@ wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
    wsi->d3d11.ctx = ctx;
    wsi->d3d11.factory = factory;
    wsi->d3d11.allow_tearing = (allow_tearing != FALSE);
-   mtx_unlock(&wsi->d3d11.lock);
+   wsi->d3d11.dev_gen++;
+   wsi->d3d11.init_failed = false;
    return true;
+}
+
+static bool
+wsi_win32_d3d11_recreate_device_locked(struct wsi_win32 *wsi, HRESULT reason)
+{
+   wsi_win32_diag_log("d3d11 device removed (reason=0x%08lx gen=%u), recreating WSI device\n",
+                      (unsigned long)reason, wsi->d3d11.dev_gen);
+   if (wsi->d3d11.factory) {
+      wsi->d3d11.factory->Release();
+      wsi->d3d11.factory = NULL;
+   }
+   if (wsi->d3d11.ctx) {
+      wsi->d3d11.ctx->Release();
+      wsi->d3d11.ctx = NULL;
+   }
+   if (wsi->d3d11.dev) {
+      wsi->d3d11.dev->Release();
+      wsi->d3d11.dev = NULL;
+   }
+   wsi->d3d11.init_failed = false;
+   return wsi_win32_d3d11_create_device_locked(wsi);
+}
+
+static bool
+wsi_win32_d3d11_ensure_device(struct wsi_win32 *wsi)
+{
+   if (!wsi || !wsi->d3d11.lock_init)
+      return false;
+
+   mtx_lock(&wsi->d3d11.lock);
+   if (wsi->d3d11.dev && wsi->d3d11.ctx && wsi->d3d11.factory) {
+      HRESULT rr = wsi->d3d11.dev->GetDeviceRemovedReason();
+      if (SUCCEEDED(rr)) {
+         mtx_unlock(&wsi->d3d11.lock);
+         return true;
+      }
+      bool ok = wsi_win32_d3d11_recreate_device_locked(wsi, rr);
+      mtx_unlock(&wsi->d3d11.lock);
+      return ok;
+   }
+   if (wsi->d3d11.init_failed) {
+      mtx_unlock(&wsi->d3d11.lock);
+      return false;
+   }
+
+   bool ok = wsi_win32_d3d11_create_device_locked(wsi);
+   mtx_unlock(&wsi->d3d11.lock);
+   return ok;
 }
 
 /* Whether this device presents through the D3D11/DXGI path: asked for by
@@ -735,9 +779,12 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
    HANDLE kmt_handle = NULL;
+   HRESULT hr = E_FAIL;
    mtx_lock(&wsi_win->d3d11.lock);
-   HRESULT hr = wsi_win->d3d11.dev->CreateTexture2D(
-      &td, NULL, &win32_image->d3d11.shared_tex);
+   if (wsi_win->d3d11.dev) {
+      hr = wsi_win->d3d11.dev->CreateTexture2D(
+         &td, NULL, &win32_image->d3d11.shared_tex);
+   }
    if (SUCCEEDED(hr) && win32_image->d3d11.shared_tex) {
       IDXGIResource *dxgi_res = NULL;
       hr = win32_image->d3d11.shared_tex->QueryInterface(IID_PPV_ARGS(&dxgi_res));
@@ -1279,22 +1326,24 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
          if (img->d3d11.copy_pending && img->d3d11.copy_query) {
             struct wsi_win32 *wsi_win = chain->wsi;
             mtx_lock(&wsi_win->d3d11.lock);
-            BOOL done = FALSE;
-            HRESULT qhr = wsi_win->d3d11.ctx->GetData(
-               img->d3d11.copy_query, &done, sizeof(done),
-               D3D11_ASYNC_GETDATA_DONOTFLUSH);
-            if (qhr == S_FALSE) {
-               wsi_win->d3d11.ctx->Flush();
-               for (unsigned spin = 0; spin < 640u && qhr == S_FALSE; spin++) {
-                  if (spin < 64u)
-                     YieldProcessor();
-                  else if (spin < 128u)
-                     SwitchToThread();
-                  else
-                     Sleep(1);
-                  qhr = wsi_win->d3d11.ctx->GetData(
-                     img->d3d11.copy_query, &done, sizeof(done),
-                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (wsi_win->d3d11.ctx && chain->d3d11.dev_gen == wsi_win->d3d11.dev_gen) {
+               BOOL done = FALSE;
+               HRESULT qhr = wsi_win->d3d11.ctx->GetData(
+                  img->d3d11.copy_query, &done, sizeof(done),
+                  D3D11_ASYNC_GETDATA_DONOTFLUSH);
+               if (qhr == S_FALSE) {
+                  wsi_win->d3d11.ctx->Flush();
+                  for (unsigned spin = 0; spin < 640u && qhr == S_FALSE; spin++) {
+                     if (spin < 64u)
+                        YieldProcessor();
+                     else if (spin < 128u)
+                        SwitchToThread();
+                     else
+                        Sleep(1);
+                     qhr = wsi_win->d3d11.ctx->GetData(
+                        img->d3d11.copy_query, &done, sizeof(done),
+                        D3D11_ASYNC_GETDATA_DONOTFLUSH);
+                  }
                }
             }
             img->d3d11.copy_pending = false;
@@ -1398,6 +1447,20 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
 
    mtx_lock(&wsi_win->d3d11.lock);
 
+   if (!wsi_win->d3d11.dev || !wsi_win->d3d11.ctx ||
+       chain->d3d11.dev_gen != wsi_win->d3d11.dev_gen) {
+      mtx_unlock(&wsi_win->d3d11.lock);
+      wsi_win32_set_image_idle(chain, image);
+      if (chain->d3d11.present_wait_cond_init && present_id) {
+         mtx_lock(&chain->d3d11.present_mutex);
+         if (present_id > chain->d3d11.completed_present_id)
+            chain->d3d11.completed_present_id = present_id;
+         u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
+         mtx_unlock(&chain->d3d11.present_mutex);
+      }
+      return VK_ERROR_OUT_OF_DATE_KHR;
+   }
+
    /* If initial CreateSwapChainForHwnd transiently failed on a live window
     * (e.g. while minimized or during an MDI switch), retry attaching a real
     * flip-model swapchain once the window is visible with non-zero extent. */
@@ -1486,7 +1549,19 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
       }
       hr = chain->d3d11.swapchain->Present(sync_interval, present_flags);
       if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-         ret = VK_ERROR_DEVICE_LOST;
+         HRESULT reason = wsi_win->d3d11.dev
+            ? wsi_win->d3d11.dev->GetDeviceRemovedReason() : hr;
+         if (!chain->d3d11.present_err_logged) {
+            chain->d3d11.present_err_logged = true;
+            wsi_win32_diag_log("d3d11 Present DEVICE_REMOVED hr=0x%08lx reason=0x%08lx hwnd=%p %ux%u\n",
+                               (unsigned long)hr, (unsigned long)reason,
+                               (void *)chain->wnd,
+                               chain->extent.width, chain->extent.height);
+         }
+         /* Vulkan itself completed its fence above, so request swapchain
+          * recreation (which will recreate the WSI D3D11 device cleanly)
+          * rather than permanently killing the Zink swapchain. */
+         ret = VK_ERROR_OUT_OF_DATE_KHR;
       } else if (FAILED(hr)) {
          if (!chain->d3d11.present_err_logged) {
             chain->d3d11.present_err_logged = true;
@@ -1920,9 +1995,19 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
 
    mtx_lock(&wsi->d3d11.lock);
+   if (wsi->d3d11.dev) {
+      HRESULT rr = wsi->d3d11.dev->GetDeviceRemovedReason();
+      if (FAILED(rr))
+         wsi_win32_d3d11_recreate_device_locked(wsi, rr);
+   }
    if (old_chain && old_chain->wsi == wsi && old_chain->d3d11.swapchain &&
        old_chain->d3d11.swapchain_hwnd == hwnd) {
-      reused_sc = old_chain->d3d11.swapchain;
+      if (old_chain->d3d11.dev_gen == wsi->d3d11.dev_gen) {
+         reused_sc = old_chain->d3d11.swapchain;
+      } else {
+         old_chain->d3d11.swapchain->Release();
+         detached_other_same_dev = true;
+      }
       old_chain->d3d11.swapchain = NULL;
       old_chain->d3d11.swapchain_hwnd = NULL;
    }
@@ -1931,7 +2016,7 @@ wsi_win32_surface_create_swapchain_d3d11(
       if (it == chain || it->wsi != wsi || !it->d3d11.swapchain ||
           it->d3d11.swapchain_hwnd != hwnd)
          continue;
-      if (!reused_sc) {
+      if (!reused_sc && it->d3d11.dev_gen == wsi->d3d11.dev_gen) {
          reused_sc = it->d3d11.swapchain;
          it->d3d11.swapchain = NULL;
          it->d3d11.swapchain_hwnd = NULL;
@@ -1944,7 +2029,8 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
    ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
    HRESULT hr = E_FAIL;
-   if (reused_sc) {
+   bool reused_ok = false;
+   if (reused_sc && wsi->d3d11.dev && wsi->d3d11.ctx) {
       wsi->d3d11.ctx->ClearState();
       wsi->d3d11.ctx->Flush();
       hr = reused_sc->ResizeBuffers(scd.BufferCount, scd.Width, scd.Height,
@@ -1955,64 +2041,84 @@ wsi_win32_surface_create_swapchain_d3d11(
          hr = reused_sc->ResizeBuffers(scd.BufferCount, scd.Width, scd.Height,
                                        scd.Format, 0u);
       }
-      if (SUCCEEDED(hr)) {
+      HRESULT post_rr = wsi->d3d11.dev->GetDeviceRemovedReason();
+      if (SUCCEEDED(hr) && SUCCEEDED(post_rr)) {
          chain->d3d11.swapchain = reused_sc;
+         reused_ok = true;
          if (wsi_win32_trace_enabled()) {
             wsi_win32_diag_log("d3d11 ResizeBuffers OK hwnd=%p %ux%u child=%d\n",
                                (void *)hwnd, scd.Width, scd.Height, (int)is_child_wnd);
          }
       } else {
-         wsi_win32_diag_log("d3d11 ResizeBuffers FAILED hr=0x%08lx hwnd=%p %ux%u child=%d, recreating\n",
-                            (unsigned long)hr, (void *)hwnd, scd.Width, scd.Height,
+         wsi_win32_diag_log("d3d11 ResizeBuffers FAILED hr=0x%08lx reason=0x%08lx hwnd=%p %ux%u child=%d, recreating\n",
+                            (unsigned long)hr, (unsigned long)post_rr,
+                            (void *)hwnd, scd.Width, scd.Height,
                             (int)is_child_wnd);
          reused_sc->Release();
          reused_sc = NULL;
-         wsi->d3d11.ctx->ClearState();
-         wsi->d3d11.ctx->Flush();
+         if (FAILED(post_rr)) {
+            wsi_win32_d3d11_recreate_device_locked(wsi, post_rr);
+         } else {
+            wsi->d3d11.ctx->ClearState();
+            wsi->d3d11.ctx->Flush();
+         }
       }
-   } else if (detached_other_same_dev) {
+   } else if (detached_other_same_dev && wsi->d3d11.ctx) {
       wsi->d3d11.ctx->ClearState();
       wsi->d3d11.ctx->Flush();
    }
 
-   if (!chain->d3d11.swapchain) {
-      hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
-         wsi->d3d11.dev, hwnd, &scd, NULL, NULL,
-         &chain->d3d11.swapchain);
-      if (FAILED(hr) && (scd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
-         scd.Flags = 0u;
-         chain->d3d11.allow_tearing = false;
+   if (!chain->d3d11.swapchain && wsi->d3d11.dev && wsi->d3d11.factory) {
+      for (int attempt = 0; attempt < 2 && !chain->d3d11.swapchain; attempt++) {
          hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
             wsi->d3d11.dev, hwnd, &scd, NULL, NULL,
             &chain->d3d11.swapchain);
-      }
-      if (FAILED(hr) && valid_hwnd) {
-         /* Try FLIP_SEQUENTIAL before giving up on a real window. Never fall
-          * back to legacy BitBlt DXGI_SWAP_EFFECT_DISCARD, which aurora_dxgi.c
-          * intentionally skips when no DWM redirection dst is bound. */
-         HRESULT hr_flip_discard = hr;
-         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-         scd.BufferCount = 2u;
-         scd.Flags = 0u;
-         chain->d3d11.allow_tearing = false;
-         hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
-            wsi->d3d11.dev, hwnd, &scd, NULL, NULL,
-            &chain->d3d11.swapchain);
-         if (FAILED(hr)) {
-            wsi_win32_diag_log(
-               "d3d11 CreateSwapChainForHwnd FAILED hwnd=%p %ux%u child=%d style=0x%lx flip_discard=0x%08lx flip_seq=0x%08lx\n",
-               (void *)hwnd, scd.Width, scd.Height, (int)is_child_wnd,
-               (unsigned long)wnd_style, (unsigned long)hr_flip_discard,
-               (unsigned long)hr);
+         if (FAILED(hr) && (scd.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
+            scd.Flags = 0u;
+            chain->d3d11.allow_tearing = false;
+            hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
+               wsi->d3d11.dev, hwnd, &scd, NULL, NULL,
+               &chain->d3d11.swapchain);
          }
+         if (FAILED(hr) &&
+             (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) &&
+             attempt == 0) {
+            HRESULT rr = wsi->d3d11.dev->GetDeviceRemovedReason();
+            if (!wsi_win32_d3d11_recreate_device_locked(wsi, FAILED(rr) ? rr : hr))
+               break;
+            continue;
+         }
+         if (FAILED(hr) && valid_hwnd) {
+            /* Try FLIP_SEQUENTIAL before giving up on a real window. Never fall
+             * back to legacy BitBlt DXGI_SWAP_EFFECT_DISCARD, which aurora_dxgi.c
+             * intentionally skips when no DWM redirection dst is bound. */
+            HRESULT hr_flip_discard = hr;
+            scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            scd.BufferCount = 2u;
+            scd.Flags = 0u;
+            chain->d3d11.allow_tearing = false;
+            hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
+               wsi->d3d11.dev, hwnd, &scd, NULL, NULL,
+               &chain->d3d11.swapchain);
+            if (FAILED(hr)) {
+               HRESULT rr = wsi->d3d11.dev ? wsi->d3d11.dev->GetDeviceRemovedReason() : S_OK;
+               wsi_win32_diag_log(
+                  "d3d11 CreateSwapChainForHwnd FAILED hwnd=%p %ux%u child=%d style=0x%lx flip_discard=0x%08lx flip_seq=0x%08lx reason=0x%08lx\n",
+                  (void *)hwnd, scd.Width, scd.Height, (int)is_child_wnd,
+                  (unsigned long)wnd_style, (unsigned long)hr_flip_discard,
+                  (unsigned long)hr, (unsigned long)rr);
+            }
+         }
+         break;
       }
    }
 
+   chain->d3d11.dev_gen = wsi->d3d11.dev_gen;
    if (SUCCEEDED(hr) && chain->d3d11.swapchain) {
       chain->d3d11.swapchain_hwnd = hwnd;
       chain->d3d11.retry_swapchain = false;
       wsi->d3d11.factory->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-      if (wsi_win32_trace_enabled()) {
+      if (!reused_ok && wsi_win32_trace_enabled()) {
          wsi_win32_diag_log("d3d11 CreateSwapChainForHwnd OK hwnd=%p %ux%u child=%d effect=%u\n",
                             (void *)hwnd, scd.Width, scd.Height, (int)is_child_wnd,
                             (unsigned)scd.SwapEffect);
@@ -2024,16 +2130,18 @@ wsi_win32_surface_create_swapchain_d3d11(
       chain->d3d11.swapchain = NULL;
       chain->d3d11.swapchain_hwnd = NULL;
       chain->d3d11.retry_swapchain = valid_hwnd;
-      D3D11_TEXTURE2D_DESC td = {};
-      td.Width = scd.Width;
-      td.Height = scd.Height;
-      td.MipLevels = 1;
-      td.ArraySize = 1;
-      td.Format = chain->d3d11.format;
-      td.SampleDesc.Count = 1;
-      td.Usage = D3D11_USAGE_DEFAULT;
-      td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-      wsi->d3d11.dev->CreateTexture2D(&td, NULL, &chain->d3d11.headless_target);
+      if (wsi->d3d11.dev) {
+         D3D11_TEXTURE2D_DESC td = {};
+         td.Width = scd.Width;
+         td.Height = scd.Height;
+         td.MipLevels = 1;
+         td.ArraySize = 1;
+         td.Format = chain->d3d11.format;
+         td.SampleDesc.Count = 1;
+         td.Usage = D3D11_USAGE_DEFAULT;
+         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+         wsi->d3d11.dev->CreateTexture2D(&td, NULL, &chain->d3d11.headless_target);
+      }
    }
    mtx_unlock(&wsi->d3d11.lock);
 
