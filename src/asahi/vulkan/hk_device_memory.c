@@ -438,13 +438,16 @@ hk_host_import_track(struct hk_device *dev, struct hk_device_memory *mem,
    const bool gpu_writes = !(mem->bo->flags & AGX_BO_READONLY);
    const bool memfd_ok = before_pin->memfd_tracked && after_pin.memfd_tracked &&
                          hk_host_map_extents_equal(before_pin, &after_pin);
+   const bool ro_file_ok =
+      !gpu_writes && before_pin->ro_file_safe && after_pin.ro_file_safe;
    const struct hk_host_import import = {
       .start = start,
       .end = end,
       .owner = mem,
       .gpu_writes = gpu_writes,
-      .maps_alias =
-         memfd_ok ? false : hk_host_import_maps_alias(gpu_writes, cls),
+      .maps_alias = (memfd_ok || ro_file_ok)
+                       ? false
+                       : hk_host_import_maps_alias(gpu_writes, cls),
       .extents = memfd_ok ? after_pin.extents : NULL,
       .extent_count = memfd_ok ? after_pin.extent_count : 0,
    };
@@ -554,6 +557,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    /* Private DXVK/Triton ownership handoff. The runtime owns sharing and its
     * hRTResource; this tag never supplies trusted allocation geometry. */
    bool aurora_runtime_resource = false;
+   bool aurora_cpu_producer = false;
 #endif
 
    if (unlikely(pAllocateInfo->pNext != NULL)) {
@@ -589,6 +593,9 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             break;
          case 0x7ff84159u:
             aurora_runtime_resource = true;
+            break;
+         case 0x7ff8415au:
+            aurora_cpu_producer = true;
             break;
 #endif
          default:
@@ -913,6 +920,16 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_add_ext_bo(dev, mem->bo);
 
+#ifdef _WIN32
+   {
+      bool track_wb =
+         aurora_cpu_producer && mem->bo != NULL &&
+         (mem->bo->flags & (AGX_BO_WRITEBACK | AGX_BO_SHARED | AGX_BO_SHAREABLE)) ==
+            AGX_BO_WRITEBACK;
+      agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, track_wb);
+   }
+#endif
+
    if (mem->alias_import)
       p_atomic_inc(&dev->va_alias_resources);
 
@@ -1022,6 +1039,10 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
+
+#ifdef _WIN32
+   agx_d3dkmt_bo_set_cpu_producer(&dev->dev, mem->bo, false);
+#endif
 
    /* Freeing a mapped memory object unmaps it. The shared mapping goes with
     * the BO; an owned one belongs to this object alone. */
@@ -1222,6 +1243,7 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                            const VkMappedMemoryRange *pMemoryRanges)
 {
 #ifdef _WIN32
+   VK_FROM_HANDLE(hk_device, dev, device);
    bool had_wc = false;
    for (uint32_t i = 0; i < memoryRangeCount; i++) {
       VK_FROM_HANDLE(hk_device_memory, mem, pMemoryRanges[i].memory);
@@ -1235,6 +1257,9 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                : pMemoryRanges[i].size;
          if (size > 0)
             agx_bo_sync_for_device(mem->bo, (size_t)offset, (size_t)size);
+         /* Bump generation AFTER cache clean completes so a concurrent submit
+          * on another thread cannot commit this flush before the clean lands. */
+         agx_d3dkmt_bo_flush_cpu_producer(&dev->dev, mem->bo);
       } else {
          had_wc = true;
       }

@@ -9,6 +9,7 @@
 
 #include "agx_bo.h"     /* enum agx_va_flags */
 #include "agx_device.h" /* struct agx_device, util_vma_heap */
+#include "agx_d3dkmt_core.h" /* AGXW_VM_KERNEL_CARVEOUT_BASE */
 #include "agx_device_d3dkmt.h" /* agx_device_d3dkmt_ops */
 #include "agx_d3dkmt_bridge.h" /* enabled(), rtdevice() */
 
@@ -51,6 +52,17 @@ struct agx_bridge_arena {
    const struct agx_device *bootstrap_retiring;
    const struct agx_device *bootstrap_callback;
    volatile LONG poisoned; /* uncertain unbind: never admit a new heap user */
+   /* AuroraD3D12 (slot 1) only: the fixed Gen1 ray-query runtime code window
+    * [0x100_1000_0000, 0x100_2c00_0000) lies outside both UMD partitions.
+    * One device of this root may hold it at a time (its 630 row binds are
+    * not shareable through the bootstrap table); others are refused. */
+   uint64_t rq_hole_start, rq_hole_end;
+   const struct agx_device *rq_hole_owner;
+   /* AuroraD3D12 (slot 1) only: fixed Gen1 RT vertex directory window
+    * [0x100_4000_0000, 0x100_4400_0000) for AGX_GEN1_VERTEX_DIRECTORY_VA
+    * (32 MiB + guard). One RT device per process root owns it at a time. */
+   uint64_t vdir_hole_start, vdir_hole_end;
+   const struct agx_device *vdir_hole_owner;
 };
 
 struct agx_bridge_reg {
@@ -241,8 +253,8 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
     * share the process TTBR0 across every D3D11 device in the process. */
    const void *rt =
       agx_d3dkmt_bridge_rtdevice((const struct agx_d3dkmt_winsys *)dev->hdev);
-   if (rt == NULL)
-      return !agx_d3dkmt_bridge_enabled();
+   if (rt == NULL && agx_d3dkmt_bridge_enabled())
+      return false;
    const uint64_t vm_key = agx_d3dkmt_bridge_vm_key(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
    if (vm_key == 0 || main_size == 0 || usc_size == 0) {
@@ -315,34 +327,72 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
       uint64_t part_main_size = main_size;
       uint64_t part_usc_start = usc_start;
       uint64_t part_usc_size = usc_size;
-      if (main_size >= (UINT64_C(64) << 30) && usc_size >= (UINT64_C(4) << 30)) {
-         part_main_size = main_size / 8;
-         part_main_start = main_start + part_slot * part_main_size;
-         if (usc_start == UINT64_C(0x10000000000)) {
-            /* Keep [0x100_1000_0000, 0x100_2c00_0000) free for standalone Vulkan's
-             * fixed Gen1 HW ray-query runtime code alias: D3D11 (slot 0) takes
-             * [0, 256 MiB) and D3D12 (slot 1) takes [704 MiB, 1024 MiB). */
-            if (part_slot == 0u) {
-               part_usc_start = usc_start;
-               part_usc_size = UINT64_C(0x10000000);
+      if (rt != NULL || part_slot != 0u) {
+         if (main_size >= (UINT64_C(64) << 30) && usc_size >= (UINT64_C(4) << 30)) {
+            part_main_size = main_size / 8;
+            part_main_start = main_start + part_slot * part_main_size;
+            if (usc_start == UINT64_C(0x10000000000)) {
+               /* Keep [0x100_1000_0000, 0x100_2c00_0000) free for standalone Vulkan's
+                * fixed Gen1 HW ray-query runtime code alias: D3D11 (slot 0) takes
+                * [0, 256 MiB) and D3D12 (slot 1) takes [704 MiB, 1024 MiB). */
+               if (part_slot == 0u) {
+                  part_usc_start = usc_start;
+                  part_usc_size = UINT64_C(0x10000000);
+               } else {
+                  part_usc_start = usc_start + UINT64_C(0x2c000000);
+                  part_usc_size = UINT64_C(0x14000000);
+                  a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+                  a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+                  a->vdir_hole_start = usc_start + UINT64_C(0x40000000);
+                  a->vdir_hole_end = usc_start + UINT64_C(0x44000000);
+               }
             } else {
-               part_usc_start = usc_start + UINT64_C(0x2c000000);
-               part_usc_size = UINT64_C(0x14000000);
+               part_usc_size = usc_size / 8;
+               part_usc_start = usc_start + part_slot * part_usc_size;
             }
-         } else {
+         } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
+            part_main_size = main_size / 8;
+            part_main_start = main_start + part_slot * part_main_size;
             part_usc_size = usc_size / 8;
             part_usc_start = usc_start + part_slot * part_usc_size;
          }
       } else if (main_size >= (UINT64_C(4) << 30) && usc_size >= (UINT64_C(2) << 30)) {
-         part_main_size = main_size / 4;
-         part_usc_size = usc_size / 4;
+         /* Standalone vulkan_asahi.dll (rt == NULL, slot 0) owns the upper 3/4
+          * of both heaps, disjoint from D3D11 [0, 1/8) and D3D12 [1/8, 1/4)
+          * when DXGI WSI loads them in the same process. */
+         part_main_start = main_start + main_size / 4;
+         part_main_size = main_size - main_size / 4;
+         part_usc_start = usc_start + usc_size / 4;
+         part_usc_size = usc_size - usc_size / 4;
+         if (usc_start == UINT64_C(0x10000000000) &&
+             part_usc_start >= UINT64_C(0x10040000000)) {
+            a->rq_hole_start = usc_start + UINT64_C(0x10000000);
+            a->rq_hole_end = usc_start + UINT64_C(0x2c000000);
+         }
       }
       util_vma_heap_init(&a->main_heap, part_main_start, part_main_size);
       util_vma_heap_init(&a->usc_heap, part_usc_start, part_usc_size);
       bool layout_ok = agx_va_reserve_runtime_graph_hole(
          dev->chip, &a->main_heap, part_main_start, part_main_size, dev->sparse_ro_offset,
          &a->usc_heap, part_usc_start, part_usc_size);
-      if (layout_ok && (agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip))) {
+      /* On 39-bit chips (G13/G14), d3dkmt_vm_create splits the VidMm VA
+       * reservation around the 64 KiB aligned kernel carveout at
+       * AGXW_VM_KERNEL_CARVEOUT_BASE (0x20_0000_0000), which sits at the
+       * start of main_heap. Reserve it out so no allocation can land there. */
+      if (layout_ok && dev->params.gpu_generation < 15u) {
+         const uint64_t gran = AGX_D3DKMT_RESERVATION_GRANULARITY;
+         const uint64_t cb = AGXW_VM_KERNEL_CARVEOUT_BASE & ~(gran - 1u);
+         const uint64_t ce =
+            (AGXW_VM_KERNEL_CARVEOUT_BASE + AGXW_VM_KERNEL_CARVEOUT_SIZE + gran - 1u) &
+            ~(gran - 1u);
+         const uint64_t is = MAX2(part_main_start, cb);
+         const uint64_t ie = MIN2(part_main_start + part_main_size, ce);
+         if (is < ie)
+            layout_ok = util_vma_heap_alloc_addr(&a->main_heap, is, ie - is);
+      }
+      if (layout_ok && (agx_chip_native_agx3(dev->chip) ||
+                        agx_chip_g17_m5(dev->chip) ||
+                        (rt == NULL && part_slot == 0u))) {
          a->replay_initialized = agx_capture_replay_heap_init(
             &a->main_heap, &a->replay_heap, part_main_size);
          layout_ok = a->replay_initialized;
@@ -434,6 +484,10 @@ agx_bridge_vma_unregister(struct agx_device *dev)
    if (ri >= 0) {
       unsigned ai = g_reg[ri].arena;
       memset(&g_reg[ri], 0, sizeof(g_reg[ri]));
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].rq_hole_owner == dev)
+         g_arena[ai].rq_hole_owner = NULL;
+      if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].vdir_hole_owner == dev)
+         g_arena[ai].vdir_hole_owner = NULL;
       if (ai < AGX_BRIDGE_ARENA_MAX && g_arena[ai].in_use &&
           g_arena[ai].refs > 0) {
          if (--g_arena[ai].refs == 0) {
@@ -542,7 +596,45 @@ agx_bridge_vma_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return 0;
    }
    if (flags & AGX_VA_FIXED) {
-      if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
+      const bool in_rq_hole = usc && a->rq_hole_end != 0 &&
+         fixed_va >= a->rq_hole_start && fixed_va < a->rq_hole_end &&
+         size_B <= a->rq_hole_end - fixed_va;
+      const bool in_vdir_hole = usc && a->vdir_hole_end != 0 &&
+         fixed_va >= a->vdir_hole_start && fixed_va < a->vdir_hole_end &&
+         size_B <= a->vdir_hole_end - fixed_va;
+      if (in_rq_hole) {
+         if (a->rq_hole_owner == NULL) {
+            a->rq_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA RQ WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA RQ WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one ray-query device per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->rq_hole_owner);
+         }
+      } else if (in_vdir_hole) {
+         if (a->vdir_hole_owner == NULL || a->vdir_hole_owner == dev) {
+            a->vdir_hole_owner = dev;
+            addr = fixed_va;
+            agx_bridge_valog(
+               "VMA VDIR WINDOW CLAIM addr=0x%llx size=0x%llx vm=0x%016llx dev=%p",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev);
+         } else {
+            agx_bridge_valog(
+               "VMA VDIR WINDOW BUSY addr=0x%llx size=0x%llx vm=0x%016llx "
+               "dev=%p owner=%p (one RT vertex directory per process root)",
+               (unsigned long long)fixed_va, (unsigned long long)size_B,
+               (unsigned long long)a->vm_key, (void *)dev,
+               (const void *)a->vdir_hole_owner);
+         }
+      } else if (util_vma_heap_alloc_addr(heap, fixed_va, size_B)) {
          addr = fixed_va;
       } else {
          agx_bridge_valog(
@@ -583,7 +675,19 @@ agx_bridge_vma_free(struct agx_device *dev, uint64_t addr, uint64_t size_B,
       (flags & AGX_VA_CAPTURE_REPLAY) ? &a->replay_heap : &a->main_heap;
 
    AcquireSRWLockExclusive(&a->lock);
-   util_vma_heap_free(heap, addr, size_B);
+   if ((flags & AGX_VA_USC) && a->rq_hole_end != 0 &&
+       addr >= a->rq_hole_start && addr < a->rq_hole_end) {
+      /* Never hand the window to the USC heap's free list. */
+      if (a->rq_hole_owner == dev)
+         a->rq_hole_owner = NULL;
+   } else if ((flags & AGX_VA_USC) && a->vdir_hole_end != 0 &&
+              addr >= a->vdir_hole_start && addr < a->vdir_hole_end) {
+      /* Never hand the vertex directory window to the USC heap's free list. */
+      if (a->vdir_hole_owner == dev)
+         a->vdir_hole_owner = NULL;
+   } else {
+      util_vma_heap_free(heap, addr, size_B);
+   }
    ReleaseSRWLockExclusive(&a->lock);
 }
 
@@ -687,6 +791,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
 
    const void *rt = agx_d3dkmt_bridge_rtdevice(
       (const struct agx_d3dkmt_winsys *)dev->hdev);
+   const void *claim_rt = rt != NULL ? rt : (const void *)dev;
    const struct agx_bridge_bootstrap_mapping *conflict = NULL;
 
    if (!bootstrap_begin(a))
@@ -697,7 +802,7 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return -1;
    }
    enum agx_bridge_bootstrap_claim_result claim = agx_bridge_bootstrap_claim(
-      &a->bootstrap, dev, rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
+      &a->bootstrap, dev, claim_rt, bo != NULL ? bo->uapi_handle : 0, bo, addr,
       size_B, bind_flags, &conflict);
    if (claim == AGX_BRIDGE_BOOTSTRAP_CLAIM_COLLISION) {
       /* Three distinct causes, named so one boot adjudicates:

@@ -20,14 +20,14 @@
 #include "agx_primary_write.h"
 
 /* Wave C/D: per-context deferred multi-command coalescing bounds.
- * KICK_CMDS = 8 streams multi-pass frames (e.g. DWM Mica/Acrylic) onto the
- * depth-16 GPU pipeline while the CPU encodes subsequent passes, keeping two
- * back-to-back chunks (8 + 8 = 16) within hardware pipeline depth without
- * stalling in PendingQueue. */
+ * KICK_CMDS = 16 matches the hardware pipeline depth (G15_UNITS = 16),
+ * letting a full multi-pass DWM Mica/Acrylic frame coalesce into a single
+ * KMD submit without splitting across two back-to-back submits. */
 #define AGX_D3DKMT_DEFER_MAX_CMDS 64u
-#define AGX_D3DKMT_DEFER_KICK_CMDS 16u
+#define AGX_D3DKMT_DEFER_KICK_CMDS 8u
 #define AGX_D3DKMT_DEFER_MAX_BYTES (65536u - 64u)
-#define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 48u
+/* Cap at 31 so +1 for ctx->fence stays <= D3DDDI_MAX_OBJECT_SIGNALED (32). */
+#define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 31u
 #define AGX_D3DKMT_DEFER_MAX_WAITS 8u
 
 struct agx_d3dkmt_deferred_sig {
@@ -134,6 +134,16 @@ struct agx_d3dkmt_winsys {
    uint64_t va_fence_next;
    uint64_t pending_va_fence;
 
+   /* Deferred residency (agx_d3dkmt_set_async_residency, off by default):
+    * MakeResident and pending MAP updates are not waited for on the CPU when
+    * the BO is created. The next submission makes its context wait for them
+    * on the GPU (WaitForSynchronizationObjectFromGpu on the paging and VA
+    * fences), and a CPU map waits for the paging fence first. UNMAP and
+    * DestroyAllocation2 keep their CPU waits. pending_paging_fence is the
+    * highest PagingFenceValue not yet known complete (atomic). */
+   bool async_residency;
+   uint64_t pending_paging_fence;
+
    simple_mtx_t lock; /* guards pool, syncs, sync_cache, ctxs and the staging rings */
    SRWLOCK sync_avail_lock;
    CONDITION_VARIABLE sync_avail_cv;
@@ -165,6 +175,12 @@ struct agx_d3dkmt_winsys {
 
    struct agx_d3dkmt_ctx *ctxs;
    uint32_t ctx_capacity;
+   struct {
+      bool cpu_producer;
+      uint32_t flush_gen;
+      uint32_t synced_gen;
+   } *wb_track;
+   uint32_t wb_track_cap;
    uint32_t active_submits;
    uint32_t deferred_ctxs; /* atomic count of ctxs with deferred work/flushing */
    bool device_lost;
@@ -208,7 +224,12 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_primaries;
    uint32_t cached_primary_count;
    uint32_t cached_primary_cap;
-   struct agxw_submit_read_range *cached_mappable_wb;
+   struct agx_d3dkmt_cached_wb {
+      uint64_t gpu_va;
+      uint64_t length;
+      uint32_t handle;
+      bool private_wb;
+   } *cached_mappable_wb;
    uint32_t cached_mappable_wb_count;
    uint32_t cached_mappable_wb_cap;
    struct agxw_submit_read_range *cached_mappable_wc;
