@@ -717,6 +717,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
              caches_start - after_desc);
       memset((char *)&cmd->state.gfx + caches_end, 0, gfx_tail - caches_end);
       cmd->state.gfx.direct_draw_fast.valid = false;
+      cmd->state.gfx.direct_draw_fast.loader = NULL;
+      cmd->state.gfx.direct_draw_fast.arm_loader = NULL;
+      cmd->state.gfx.direct_draw_fast.inline_push_loader = NULL;
+      cmd->state.gfx.direct_draw_fast.linked_vs = NULL;
+      cmd->state.gfx.direct_draw_fast.linked_fs = NULL;
       cmd->state.gfx.direct_draw_fast.unsupported_linked_vs = NULL;
       cmd->state.gfx.g17p_bind_tail.valid = false;
       cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
@@ -6178,6 +6183,7 @@ hk_agx3_push_bypass_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    fast->push_inline_imm = false;
    fast->draw_params_inline_imm = false;
    fast->draw_params_ready = false;
+   fast->loader = NULL;
    fast->arm_loader = NULL;
    fast->inline_push_loader = NULL;
    fast->push_reloc_count = 0;
