@@ -1096,7 +1096,8 @@ hk_g17p_bg_eot_arena_room(struct hk_device *dev,
    struct agx_bo *bo = agx_bo_create(
       &dev->dev, HK_G17P_BG_EOT_DEV_CHUNK,
       exec ? (agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT) : 0,
-      exec ? (agx2 ? AGX_BO_LOW_VA : (AGX_BO_EXEC | AGX_BO_LOW_VA)) : 0,
+      (exec ? (agx2 ? AGX_BO_LOW_VA : (AGX_BO_EXEC | AGX_BO_LOW_VA)) : 0) |
+         AGX_BO_READONLY,
       exec ? "BG/EOT device programs" : "BG/EOT device arguments");
    if (!bo)
       return false;
@@ -4110,7 +4111,8 @@ hk_g17p_elide_untouched_color(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
          atts[i].imageView = VK_NULL_HANDLE;
          bg_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
          elide |= BITFIELD_BIT(i);
-      } else if (att->iview && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+      } else if (!incomplete_render_area && att->iview &&
+                 att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
                  (render->color_covered & BITFIELD_BIT(i))) {
          /* The first draw overwrites every sample before anything reads
           * it (hk_g17p_note_first_draw()): start the tile cleared instead of
@@ -5593,6 +5595,34 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
                }
             }
          }
+
+         if (dev->dev.primary_write_contract) {
+            for (uint32_t i = 0; i < render->color_att_count; ++i) {
+               struct hk_image_view *res_view =
+                  render->color_att[i].resolve_iview;
+               if (!res_view)
+                  continue;
+               struct hk_image *image =
+                  container_of(res_view->vk.image, struct hk_image, vk);
+               const uint8_t image_plane = res_view->planes[0].image_plane;
+               if (hk_primary_image_flags_ambiguous(image->vk.create_flags) ||
+                   image_plane >= image->plane_count) {
+                  agx_primary_write_refuse(&cs->primary_writes,
+                                           AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
+               } else {
+                  const struct hk_image_plane *plane =
+                     &image->planes[image_plane];
+                  const uint64_t size = plane->layout.size_B;
+                  if (!plane->addr || !size)
+                     agx_primary_write_refuse(
+                        &cs->primary_writes,
+                        AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
+                  else
+                     agx_primary_write_add(&cs->primary_writes, plane->addr,
+                                           size);
+               }
+            }
+         }
       }
    }
 
@@ -6429,10 +6459,25 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
    const uint64_t tile_uncompressed = ail_tile_mode_uncompressed(layout->format);
 
    if (reset_only) {
+      const bool primary = dev->dev.primary_write_contract;
+      const uint8_t saved_kind_override = cmd->sync.kind_override;
+      if (primary) {
+         uint64_t lo, hi;
+         hk_image_va_range(image, &lo, &hi);
+         if ((barrier & AGX_PREGFX) && !saved_kind_override)
+            cmd->sync.kind_override = HK_SYNC_GFX;
+         hk_sync_xfer_begin_dst_primary(
+            cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
+            hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+      }
       libagx_reset_compression_metadata(
          cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,
          tile_uncompressed, layout->compression_layer_stride_B / 8, width_tl,
          height_tl, hk_compression_metadata_is_dense(width_tl, height_tl));
+      if (primary) {
+         hk_sync_xfer_end(cmd);
+         cmd->sync.kind_override = saved_kind_override;
+      }
       return true;
    }
 
@@ -6488,6 +6533,17 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
    const uint32_t level_height_px = u_minify(layout->height_px, level);
    struct agx_grid grid = agx_3d(width_tl * 32, height_tl, layer_count);
 
+   const bool primary = dev->dev.primary_write_contract;
+   const uint8_t saved_kind_override = cmd->sync.kind_override;
+   if (primary) {
+      uint64_t lo, hi;
+      hk_image_va_range(image, &lo, &hi);
+      if ((barrier & AGX_PREGFX) && !saved_kind_override)
+         cmd->sync.kind_override = HK_SYNC_GFX;
+      hk_sync_xfer_begin_dst_primary(
+         cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
+         hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+   }
    libagx_agx3_decompress(
       cmd, grid, barrier, desc_va, dev->samplers.table.bo->va->addr, metadata,
       base + ail_get_layer_level_B(layout, layer, level), tile_uncompressed,
@@ -6496,6 +6552,10 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
       width_tl, height_tl, tile.width_el, tile.height_el,
       ail_metadata_tile(layout).height_el, 0, pack_mode,
       util_logbase2(layout->sample_count_sa), layered ? 1 : 0);
+   if (primary) {
+      hk_sync_xfer_end(cmd);
+      cmd->sync.kind_override = saved_kind_override;
+   }
    return true;
 }
 
@@ -7022,7 +7082,16 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
     * copies p.depth_flags verbatim for depth rather than forcing z_store. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
+#ifdef _WIN32
+   const bool g15_win_zls_precise =
+      dev->dev.chip != AGX_CHIP_G15G &&
+      dev->dev.chip != AGX_CHIP_G15S &&
+      dev->dev.chip != AGX_CHIP_G15C;
+#else
+   const bool g15_win_zls_precise = true;
+#endif
    render->zls_precise = agx_chip_native_or_m5(dev->dev.chip) &&
+                         g15_win_zls_precise &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;
@@ -8275,6 +8344,16 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
       hk_drm_attachment_set_add(&cs->fragment_attachments,
                                 dst_image->planes[0].addr,
                                 dst_image->planes[0].layout.size_B);
+   }
+   if (dev->dev.primary_write_contract) {
+      if (hk_primary_image_flags_ambiguous(dst_image->vk.create_flags) ||
+          !dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B) {
+         agx_primary_write_refuse(&cs->primary_writes,
+                                  AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
+      } else {
+         agx_primary_write_add(&cs->primary_writes, dst_image->planes[0].addr,
+                               dst_image->planes[0].layout.size_B);
+      }
    }
 
    hk_sync_fold_resolve(cmd, cs, dst_image, dst_level, dst_layer,

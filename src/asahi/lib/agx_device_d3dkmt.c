@@ -3505,13 +3505,17 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       }
       if (primary->conservative_primaries) {
          resolved_primary.observed = true;
+         simple_mtx_lock(&dev->bo_map_lock);
+         const bool have_cache = d3dkmt_ensure_bo_cache_locked(dev, ws);
          if (ws->primary_bo_count != 0) {
-            simple_mtx_lock(&dev->bo_map_lock);
-            if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
+            if (have_cache) {
                for (uint32_t i = 0; i < ws->cached_primary_count; i++) {
-                  agx_primary_write_add(&resolved_primary,
-                                        ws->cached_primaries[i].gpu_va,
-                                        ws->cached_primaries[i].length);
+                  if (agxw_va_layout_range_is_user(
+                         &ws->policy.layout, ws->cached_primaries[i].gpu_va,
+                         ws->cached_primaries[i].length))
+                     agx_primary_write_add(&resolved_primary,
+                                           ws->cached_primaries[i].gpu_va,
+                                           ws->cached_primaries[i].length);
                }
             } else {
                for (uint32_t handle = 0; handle < dev->max_handle; handle++) {
@@ -3519,11 +3523,56 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                   if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
                       (bo->flags & AGX_BO_PRIMARY) == 0)
                      continue;
-                  agx_primary_write_add(&resolved_primary, bo->va->addr, bo->size);
+                  if (agxw_va_layout_range_is_user(&ws->policy.layout,
+                                                   bo->va->addr, bo->size))
+                     agx_primary_write_add(&resolved_primary, bo->va->addr,
+                                           bo->size);
                }
             }
-            simple_mtx_unlock(&dev->bo_map_lock);
          }
+         /* Also include fitting CPU-visible / shared writable BOs (e.g. WSI
+          * shared_tex and mapped HOST_VISIBLE buffers), newest-first, without
+          * ever overflowing the v6 range or page budget. */
+         if (!resolved_primary.incomplete) {
+            if (have_cache) {
+               for (uint32_t k = ws->cached_writable_cpu_count; k-- > 0;) {
+                  uint64_t addr = ws->cached_writable_cpu[k].gpu_va;
+                  uint64_t size = ws->cached_writable_cpu[k].length;
+                  if (!agxw_va_layout_range_is_user(&ws->policy.layout, addr,
+                                                    size))
+                     continue;
+                  struct agx_primary_write_set trial = resolved_primary;
+                  agx_primary_write_add(&trial, addr, size);
+                  if (!trial.incomplete &&
+                      trial.count <= AGX_PRIMARY_WRITE_RANGES &&
+                      d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
+                         AGXW_MAX_PRIMARY_WRITE_PAGES)
+                     resolved_primary = trial;
+               }
+            } else {
+               for (uint32_t handle = dev->max_handle; handle-- > 0;) {
+                  struct agx_bo *bo = agx_lookup_bo(dev, handle);
+                  if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
+                      (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP |
+                                    AGX_BO_READONLY | AGX_BO_EXEC)) != 0)
+                     continue;
+                  if (bo->_map == NULL &&
+                      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+                     continue;
+                  if (!agxw_va_layout_range_is_user(&ws->policy.layout,
+                                                    bo->va->addr, bo->size))
+                     continue;
+                  struct agx_primary_write_set trial = resolved_primary;
+                  agx_primary_write_add(&trial, bo->va->addr, bo->size);
+                  if (!trial.incomplete &&
+                      trial.count <= AGX_PRIMARY_WRITE_RANGES &&
+                      d3dkmt_v6_pw_pages(trial.ranges, trial.count) <=
+                         AGXW_MAX_PRIMARY_WRITE_PAGES)
+                     resolved_primary = trial;
+               }
+            }
+         }
+         simple_mtx_unlock(&dev->bo_map_lock);
          if (resolved_primary.incomplete ||
              resolved_primary.count > AGX_PRIMARY_WRITE_RANGES) {
             if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_WRITE_SET))
