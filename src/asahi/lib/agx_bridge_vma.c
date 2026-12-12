@@ -385,17 +385,40 @@ agx_bridge_vma_register(struct agx_device *dev, uint64_t main_start,
          layout_ok = a->replay_initialized;
       }
       if (layout_ok && agx_chip_native_agx3(dev->chip)) {
-         a->vdm_alias_initialized =
-            agx_g17p_vdm_alias_heap_init(&a->g17p_vdm_alias_heap);
-         if (a->vdm_alias_initialized && part_slot != 0u)
-            a->g17p_vdm_alias_heap.alloc_high = true;
-         if (a->vdm_alias_initialized && dev->chip == AGX_CHIP_G15G &&
-             !util_vma_heap_alloc_addr(&a->g17p_vdm_alias_heap,
-                                       AGX_G17P_VDM_ALIAS_BASE,
-                                       AGX_G17P_VDM_ALIAS_RESERVED_START -
-                                          AGX_G17P_VDM_ALIAS_BASE)) {
-            util_vma_heap_finish(&a->g17p_vdm_alias_heap);
-            a->vdm_alias_initialized = false;
+         /* Hard-partition the compact VDM alias window across all three UMDs
+          * sharing the process TTBR0 so D3D11 (e.g. SolidWorks/WPF UI), D3D12,
+          * and standalone Vulkan/Zink never bind or unbind the same compact VA:
+          *   AuroraD3D11 (rt != NULL, slot 0): [0x10_8000_0000, 0x10_a000_0000) (512 MiB)
+          *   AuroraD3D12 (slot 1):             [0x10_a000_0000, 0x10_c000_0000) (512 MiB)
+          *   vulkan_asahi (rt == NULL, slot 0): [0x10_0080_0000, 0x10_0200_0000) (24 MiB, non-G15G)
+          *                                    U [0x10_c000_0000, 0x11_0000_0000) (1024 MiB)
+          * All three partitions lie strictly inside VidMm's reserved native
+          * AGX3 windows and satisfy agx_g17p_vdm_alias_range_valid(). */
+         const uint64_t vdm_upper = AGX_G17P_VDM_ALIAS_RESERVED_END;
+         const uint64_t vdm_d3d_part = UINT64_C(0x20000000); /* 512 MiB */
+         if (rt != NULL || part_slot != 0u) {
+            util_vma_heap_init(&a->g17p_vdm_alias_heap,
+                               vdm_upper + part_slot * vdm_d3d_part,
+                               vdm_d3d_part);
+            a->g17p_vdm_alias_heap.alloc_high = false;
+            a->vdm_alias_initialized = true;
+         } else {
+            a->vdm_alias_initialized =
+               agx_g17p_vdm_alias_heap_init(&a->g17p_vdm_alias_heap);
+            if (a->vdm_alias_initialized &&
+                !util_vma_heap_alloc_addr(&a->g17p_vdm_alias_heap, vdm_upper,
+                                          2 * vdm_d3d_part)) {
+               util_vma_heap_finish(&a->g17p_vdm_alias_heap);
+               a->vdm_alias_initialized = false;
+            }
+            if (a->vdm_alias_initialized && dev->chip == AGX_CHIP_G15G &&
+                !util_vma_heap_alloc_addr(&a->g17p_vdm_alias_heap,
+                                          AGX_G17P_VDM_ALIAS_BASE,
+                                          AGX_G17P_VDM_ALIAS_RESERVED_START -
+                                             AGX_G17P_VDM_ALIAS_BASE)) {
+               util_vma_heap_finish(&a->g17p_vdm_alias_heap);
+               a->vdm_alias_initialized = false;
+            }
          }
          layout_ok = a->vdm_alias_initialized;
       }

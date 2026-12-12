@@ -1866,6 +1866,18 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
    if (agx_chip_native_agx3(dev->chip))
       initialized |= AGX_INIT_ALIAS_HEAP;
+#ifdef _WIN32
+   /* Mirror agx_bridge_vma.c's standalone Vulkan partition on the local fallback
+    * VDM alias heap so AuroraD3D11/D3D12's [0x10_8000_0000, 0x10_c000_0000)
+    * ranges remain disjoint even without bridge registration. */
+   if (dev->is_d3dkmt && agx_chip_native_agx3(dev->chip) &&
+       !util_vma_heap_alloc_addr(&dev->g17p_vdm_alias_heap,
+                                 AGX_G17P_VDM_ALIAS_RESERVED_END,
+                                 UINT64_C(0x40000000))) {
+      fprintf(stderr, "Failed to reserve D3D VDM alias partitions\n");
+      goto fail;
+   }
+#endif
    /* The compact alias heap starts inside the T8122 runtime USC base; keep
     * out of it (the rest of that range is already outside the heap). */
    if (dev->chip == AGX_CHIP_G15G &&
