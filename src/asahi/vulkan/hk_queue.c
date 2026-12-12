@@ -587,7 +587,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     */
    if (c->layers == 2048 && c->width_px == 16384 && c->height_px == 16384) {
       mesa_log(MESA_LOG_WARN, MESA_LOG_TAG, "Clamping massive framebuffer");
-      c->layers = (dev->dev.chip == AGX_CHIP_G15C) ? 2 : 32;
+      c->layers = agx_chip_native_g15(dev->dev.chip) ? 2 : 32;
    }
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;

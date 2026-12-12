@@ -70,6 +70,7 @@ struct wsi_win32 {
       ID3D11Device *dev;
       ID3D11DeviceContext *ctx;
       IDXGIFactory4 *factory;
+      struct wsi_win32_swapchain *swapchains;
    } d3d11;
 };
 
@@ -122,6 +123,8 @@ struct wsi_win32_swapchain {
       bool allow_tearing;
       DXGI_FORMAT format;
       IDXGISwapChain1 *swapchain;
+      HWND swapchain_hwnd;
+      struct wsi_win32_swapchain *next;
       ID3D11Texture2D *headless_target;
       bool present_thread_active;
       bool present_stop;
@@ -1056,13 +1059,25 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    if (chain->dxgi)
       chain->dxgi->Release();
 
-   if (chain->d3d11.swapchain || chain->d3d11.headless_target) {
+   if (chain->d3d11.active || chain->d3d11.swapchain || chain->d3d11.headless_target) {
       struct wsi_win32 *wsi_win = chain->wsi;
       if (wsi_win && wsi_win->d3d11.lock_init)
          mtx_lock(&wsi_win->d3d11.lock);
+      if (wsi_win) {
+         struct wsi_win32_swapchain **pp = &wsi_win->d3d11.swapchains;
+         while (*pp) {
+            if (*pp == chain) {
+               *pp = chain->d3d11.next;
+               chain->d3d11.next = NULL;
+               break;
+            }
+            pp = &(*pp)->d3d11.next;
+         }
+      }
       if (chain->d3d11.swapchain) {
          chain->d3d11.swapchain->Release();
          chain->d3d11.swapchain = NULL;
+         chain->d3d11.swapchain_hwnd = NULL;
          if (wsi_win && wsi_win->d3d11.ctx) {
             wsi_win->d3d11.ctx->ClearState();
             wsi_win->d3d11.ctx->Flush();
@@ -1357,7 +1372,8 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
       dst->Release();
    }
 
-   if (chain->d3d11.swapchain) {
+   const bool had_swapchain = chain->d3d11.swapchain != NULL;
+   if (had_swapchain) {
       UINT sync_interval =
          chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1u : 0u;
       UINT present_flags = 0u;
@@ -1376,7 +1392,7 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
 
    mtx_unlock(&wsi_win->d3d11.lock);
 
-   if (ret == VK_SUCCESS && chain->d3d11.swapchain && chain->wnd) {
+   if (ret == VK_SUCCESS && had_swapchain && chain->wnd) {
       RECT rc = {};
       if (GetClientRect(chain->wnd, &rc)) {
          uint32_t w = (uint32_t)(rc.right - rc.left);
@@ -1704,17 +1720,31 @@ wsi_win32_surface_create_swapchain_d3d11(
 
    mtx_lock(&wsi->d3d11.lock);
    /* DXGI allows only one flip-model IDXGISwapChain1 per HWND at a time.
-    * When a Vulkan app recreates a swapchain (e.g. window resize), it passes
-    * oldSwapchain before destroying it; detach the retired swapchain first. */
+    * Detach any existing swapchain bound to this HWND (whether passed via
+    * oldSwapchain or owned by another retired/recreated surface on the same
+    * HWND, such as WGL/Zink viewport resize or context switch). */
+   bool detached_prev = false;
    if (create_info->oldSwapchain != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(wsi_swapchain, old_base, create_info->oldSwapchain);
       struct wsi_win32_swapchain *old_chain = (struct wsi_win32_swapchain *)old_base;
       if (old_chain && old_chain->d3d11.swapchain) {
          old_chain->d3d11.swapchain->Release();
          old_chain->d3d11.swapchain = NULL;
-         wsi->d3d11.ctx->ClearState();
-         wsi->d3d11.ctx->Flush();
+         old_chain->d3d11.swapchain_hwnd = NULL;
+         detached_prev = true;
       }
+   }
+   for (struct wsi_win32_swapchain *it = wsi->d3d11.swapchains; it; it = it->d3d11.next) {
+      if (it->d3d11.swapchain && it->d3d11.swapchain_hwnd == surface->base.hwnd) {
+         it->d3d11.swapchain->Release();
+         it->d3d11.swapchain = NULL;
+         it->d3d11.swapchain_hwnd = NULL;
+         detached_prev = true;
+      }
+   }
+   if (detached_prev) {
+      wsi->d3d11.ctx->ClearState();
+      wsi->d3d11.ctx->Flush();
    }
    HRESULT hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
       wsi->d3d11.dev, surface->base.hwnd, &scd, NULL, NULL,
@@ -1726,13 +1756,26 @@ wsi_win32_surface_create_swapchain_d3d11(
          wsi->d3d11.dev, surface->base.hwnd, &scd, NULL, NULL,
          &chain->d3d11.swapchain);
    }
+   if (FAILED(hr) && surface->base.hwnd && IsWindow(surface->base.hwnd)) {
+      scd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+      scd.BufferCount = 1u;
+      scd.Flags = 0u;
+      chain->d3d11.allow_tearing = false;
+      hr = wsi->d3d11.factory->CreateSwapChainForHwnd(
+         wsi->d3d11.dev, surface->base.hwnd, &scd, NULL, NULL,
+         &chain->d3d11.swapchain);
+   }
    if (SUCCEEDED(hr) && chain->d3d11.swapchain) {
+      chain->d3d11.swapchain_hwnd = surface->base.hwnd;
+      chain->d3d11.next = wsi->d3d11.swapchains;
+      wsi->d3d11.swapchains = chain;
       wsi->d3d11.factory->MakeWindowAssociation(
          surface->base.hwnd, DXGI_MWA_NO_ALT_ENTER);
    } else {
       /* Headless / Session 0 fallback: keep full hardware GPU Vulkan -> KMT
        * shared texture -> D3D11 CopyResource pipeline into an offscreen target. */
       chain->d3d11.swapchain = NULL;
+      chain->d3d11.swapchain_hwnd = NULL;
       D3D11_TEXTURE2D_DESC td = {};
       td.Width = create_info->imageExtent.width;
       td.Height = create_info->imageExtent.height;

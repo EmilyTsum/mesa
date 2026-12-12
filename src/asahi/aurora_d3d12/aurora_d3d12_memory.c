@@ -303,6 +303,35 @@ res_list_add(struct aurora_d3d12_device *dev, struct aurora_d3d12_resource *res)
    ReleaseSRWLockExclusive(&dev->res_lock);
 }
 
+struct aurora_d3d12_res_ref *
+aurora_d3d12_res_ref_create(struct aurora_d3d12_resource *res)
+{
+   struct aurora_d3d12_res_ref *rr =
+      (struct aurora_d3d12_res_ref *)calloc(1, sizeof(*rr));
+   if (!rr)
+      return NULL;
+   rr->refcount = 1;
+   rr->alive = 1;
+   rr->res = res;
+   return rr;
+}
+
+void
+aurora_d3d12_res_ref_add(struct aurora_d3d12_res_ref *rr)
+{
+   if (rr)
+      InterlockedIncrement(&rr->refcount);
+}
+
+void
+aurora_d3d12_res_ref_release(struct aurora_d3d12_res_ref *rr)
+{
+   if (!rr)
+      return;
+   if (InterlockedDecrement(&rr->refcount) == 0)
+      free(rr);
+}
+
 static void
 res_list_remove(struct aurora_d3d12_device *dev,
                 struct aurora_d3d12_resource *res)
@@ -316,6 +345,10 @@ res_list_remove(struct aurora_d3d12_device *dev,
          break;
       }
       pp = &(*pp)->next;
+   }
+   if (res->ref) {
+      res->ref->alive = 0;
+      res->ref->res = NULL;
    }
    ReleaseSRWLockExclusive(&dev->res_lock);
 }
@@ -347,15 +380,14 @@ heap_list_remove(struct aurora_d3d12_device *dev,
 }
 
 struct aurora_d3d12_resource *
-aurora_d3d12_find_resource_by_va(struct aurora_d3d12_device *dev,
-                                 uint64_t gpu_va,
-                                 uint64_t *out_offset)
+aurora_d3d12_find_resource_by_va_locked(struct aurora_d3d12_device *dev,
+                                        uint64_t gpu_va,
+                                        uint64_t *out_offset)
 {
    if (!dev || gpu_va == 0)
       return NULL;
 
    struct aurora_d3d12_resource *found = NULL;
-   AcquireSRWLockShared(&dev->res_lock);
    /* Prefer an exact/tighter match (important for aliased placed buffers in
     * the same heap sharing overlapping or consecutive VA ranges). */
    uint64_t best_span = UINT64_MAX;
@@ -374,8 +406,37 @@ aurora_d3d12_find_resource_by_va(struct aurora_d3d12_device *dev,
          }
       }
    }
+   return found;
+}
+
+struct aurora_d3d12_resource *
+aurora_d3d12_find_resource_by_va(struct aurora_d3d12_device *dev,
+                                 uint64_t gpu_va,
+                                 uint64_t *out_offset)
+{
+   if (!dev || gpu_va == 0)
+      return NULL;
+   AcquireSRWLockShared(&dev->res_lock);
+   struct aurora_d3d12_resource *found =
+      aurora_d3d12_find_resource_by_va_locked(dev, gpu_va, out_offset);
    ReleaseSRWLockShared(&dev->res_lock);
    return found;
+}
+
+struct aurora_d3d12_res_ref *
+aurora_d3d12_find_resource_ref_by_va(struct aurora_d3d12_device *dev,
+                                     uint64_t gpu_va,
+                                     uint64_t *out_offset)
+{
+   if (!dev || gpu_va == 0)
+      return NULL;
+   AcquireSRWLockShared(&dev->res_lock);
+   struct aurora_d3d12_resource *found =
+      aurora_d3d12_find_resource_by_va_locked(dev, gpu_va, out_offset);
+   struct aurora_d3d12_res_ref *rr = found ? found->ref : NULL;
+   aurora_d3d12_res_ref_add(rr);
+   ReleaseSRWLockShared(&dev->res_lock);
+   return rr;
 }
 
 /* =========================================================================
@@ -409,12 +470,19 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
    bool cpu_mappable =
       hdesc && (hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
                 hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
+   bool gpu_only =
+      hdesc && hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
    /* Keep CPU-mappable heaps uncached write-combined (NO AURORA_AGXW_ALLOC_WRITEBACK)
     * so ARM64 CPU reads/writes to READBACK & persistently mapped UPLOAD heaps
-    * NEVER see stale un-snooped CPU cache lines (CacheCoherent = FALSE). */
+    * NEVER see stale un-snooped CPU cache lines (CacheCoherent = FALSE).
+    * Mark non-shared GPU-only DEFAULT heaps NO_CPU_MAP so KMD never treats
+    * Aperture-evicted textures/buffers as CPU-visible shadow slabs and UMD
+    * never floods read_ranges (256-range / 256 MiB cap) with GPU-only VRAM. */
    uint32_t kmd_flags = (cpu_mappable && !want_shared)
       ? AURORA_AGXW_ALLOC_VM_PRIVATE
       : AURORA_AGXW_ALLOC_SHAREABLE;
+   if (gpu_only && !want_shared)
+      kmd_flags |= AURORA_AGXW_ALLOC_NO_CPU_MAP;
    if (want_primary) {
       heap->is_primary = true;
       bool bgra_primary = rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
@@ -1261,6 +1329,7 @@ create_heap_and_resource_common(
          res->is_reserved = true;
       }
 
+      res->ref = aurora_d3d12_res_ref_create(res);
       res_list_add(dev, res);
    }
 
@@ -1500,6 +1569,7 @@ aurora_d3d12_OpenHeapAndResource_0003(
             aurora_d3d12_bind_resource_vk(dev, res, heap);
          }
       }
+      res->ref = aurora_d3d12_res_ref_create(res);
       res_list_add(dev, res);
    }
 
@@ -1548,6 +1618,8 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
       res->vk_buffer = VK_NULL_HANDLE;
       free(res->castable_formats);
       res->castable_formats = NULL;
+      aurora_d3d12_res_ref_release(res->ref);
+      res->ref = NULL;
    }
 
    if (heap) {

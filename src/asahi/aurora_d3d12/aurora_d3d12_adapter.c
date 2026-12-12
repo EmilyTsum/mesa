@@ -1196,8 +1196,28 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       dev->qcount[c] = cnt;
       dev->qnext[c] = 0;
       for (uint32_t q = 0; q < cnt; q++) {
-         InitializeSRWLock(&dev->vk_queue_locks[c][q]);
-         dev->vkt->GetDeviceQueue(dev->vk_device, fam, q, &dev->vk_queues[c][q]);
+         VkQueue vkq = VK_NULL_HANDLE;
+         dev->vkt->GetDeviceQueue(dev->vk_device, fam, q, &vkq);
+         dev->vk_queues[c][q] = vkq;
+         /* When Honeykrisp exposes a single queue family/queue, multiple D3D12
+          * queue classes (Direct, Compute, Copy) alias the exact same VkQueue.
+          * Share ONE SRWLOCK per distinct VkQueue so concurrent DirectQueue +
+          * CopyQueue submissions never race inside hk_queue_submit/d3dkmt_flush. */
+         SRWLOCK *shared_lock = NULL;
+         for (uint32_t pc = 0; pc < c && !shared_lock; pc++) {
+            for (uint32_t pq = 0; pq < dev->qcount[pc]; pq++) {
+               if (dev->vk_queues[pc][pq] == vkq && dev->vk_queue_lock_ptrs[pc][pq]) {
+                  shared_lock = dev->vk_queue_lock_ptrs[pc][pq];
+                  break;
+               }
+            }
+         }
+         if (shared_lock) {
+            dev->vk_queue_lock_ptrs[c][q] = shared_lock;
+         } else {
+            InitializeSRWLock(&dev->vk_queue_locks[c][q]);
+            dev->vk_queue_lock_ptrs[c][q] = &dev->vk_queue_locks[c][q];
+         }
       }
    }
    dev->vk_queue = dev->vk_queues[AURORA_QCLASS_DIRECT][0];
@@ -1381,6 +1401,7 @@ aurora_d3d12_CreateDevice(
    }
 
    InitializeSRWLock(&dev->res_lock);
+   InitializeSRWLock(&dev->desc_lock);
    InitializeSRWLock(&dev->as_lock);
    InitializeSRWLock(&dev->queue_lock);
 

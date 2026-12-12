@@ -1641,6 +1641,8 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
       flags |= AGX_BO_SHAREABLE;
    if (kmd.flags & AGXW_ALLOC_WRITEBACK)
       flags |= AGX_BO_WRITEBACK;
+   if (kmd.flags & AGXW_ALLOC_NO_CPU_MAP)
+      flags |= AGX_BO_NO_CPU_MAP;
    if (kmd.flags & (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT))
       flags |= AGX_BO_PRIMARY;
    struct agx_bo *bo = d3dkmt_adopt_allocation(
@@ -2704,12 +2706,28 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                   named++;
                }
             }
-            for (uint32_t i = 0; i < ws->cached_mappable_wc_count; i++) {
+            /* Walk newest WC mappable BOs first so recently allocated command/upload
+             * BOs (most likely to spill to Aperture Segment 1 under VRAM pressure)
+             * are never starved behind older Local Segment 2 allocations. */
+            uint32_t dropped_wc = 0;
+            for (uint32_t i = ws->cached_mappable_wc_count; i-- > 0;) {
                if (d3dkmt_try_add_nonprimary_read(
                       &ws->policy.layout, ranges, &count, &read_pages,
                       ws->cached_mappable_wc[i].gpu_va,
                       ws->cached_mappable_wc[i].length))
                   named++;
+               else
+                  dropped_wc++;
+            }
+            if (dropped_wc > 0) {
+               static bool logged_drop = false;
+               if (!logged_drop) {
+                  logged_drop = true;
+                  d3dkmt_log_flushed(
+                     "agxw-v6: non-primary WC read_ranges capped: dropped=%u/%u ranges=%u pages=%llu\n",
+                     dropped_wc, ws->cached_mappable_wc_count, count,
+                     (unsigned long long)read_pages);
+               }
             }
          } else {
             for (int pass = 0; pass < 2; pass++) {
@@ -3107,20 +3125,25 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
          simple_mtx_unlock(&ws->lock);
          return 0;
       }
-      if (!ctx->defer_flushing) {
+      if (!ctx->defer_flushing && ctx->submit_refs == 0) {
          if (ctx->defer_hw_cmds == 0) {
             simple_mtx_unlock(&ws->lock);
             return 0;
          }
-         if (ws->device_lost || ctx->submit_failed || ctx->submit_refs != 0) {
+         if (ws->device_lost || ctx->submit_failed) {
             simple_mtx_unlock(&ws->lock);
-            errno = (ws->device_lost || ctx->submit_failed) ? EIO : EBUSY;
+            errno = EIO;
             return -1;
          }
          ctx->submit_refs = 1;
          ctx->defer_flushing = true;
          ws->active_submits++;
          break;
+      }
+      if (ws->device_lost || ctx->submit_failed) {
+         simple_mtx_unlock(&ws->lock);
+         errno = EIO;
+         return -1;
       }
       simple_mtx_unlock(&ws->lock);
 
@@ -4344,6 +4367,7 @@ out:
    ctx->submit_refs = 0;
    ws->active_submits--;
    simple_mtx_unlock(&ws->lock);
+   agx_d3dkmt_notify_sync_avail(ws);
    if (waits != stack_waits)
       free(waits);
    if (wait_values != stack_wait_values)

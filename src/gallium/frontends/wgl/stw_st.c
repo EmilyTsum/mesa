@@ -173,6 +173,26 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
    templ.array_size = 1;
    templ.last_level = 0;
 
+   /* If we're being asked to use a copy swap mode, make sure we have a front buffer */
+   if ((mask & ST_ATTACHMENT_BACK_LEFT_MASK) &&
+      (stwfb->pfd_flags & PFD_SWAP_COPY))
+      mask |= ST_ATTACHMENT_FRONT_LEFT_MASK;
+
+   /* On Zink, swapchain images cannot be read back after SwapBuffers (dt_idx
+    * resets to UINT32_MAX, so PFD_SWAP_COPY or a late GL_FRONT transition
+    * blitting from textures[FRONT_LEFT] would acquire a fresh blank image).
+    * Always back double-buffered Zink windows with persistent offscreen front
+    * and back textures from frame 1. */
+   if (stw_dev->zink &&
+       (stwfb->stvis.buffer_mask & ST_ATTACHMENT_BACK_LEFT_MASK)) {
+      mask |= ST_ATTACHMENT_FRONT_LEFT_MASK | ST_ATTACHMENT_BACK_LEFT_MASK;
+      if (stwfb->stvis.samples <= 1 && !stwfb->front_offscreen) {
+         stwfb->front_offscreen = true;
+         /* other contexts on this window have to pick up the offscreen buffers */
+         p_atomic_inc(&stwfb->base.stamp);
+      }
+   }
+
    /* d3d12 can't draw to its front buffer, and a zink swapchain may have no image for it
     * while the back holds one, so once the front is used, draw both offscreen
     */
@@ -188,11 +208,6 @@ stw_st_framebuffer_validate_locked(struct st_context *st,
          p_atomic_inc(&stwfb->base.stamp);
       }
    }
-
-   /* If we're being asked to use a copy swap mode, make sure we have a front buffer */
-   if ((mask & ST_ATTACHMENT_BACK_LEFT_MASK) &&
-      (stwfb->pfd_flags & PFD_SWAP_COPY))
-      mask |= ST_ATTACHMENT_FRONT_LEFT_MASK;
 
    /* remove outdated textures */
    if (stwfb->texture_width != width || stwfb->texture_height != height) {
@@ -381,19 +396,21 @@ notify_before_flush_cb(void* _args)
    struct pipe_context *pipe = st->pipe;
 
    if (stw_st_offscreen(args->stwfb)) {
-      /* Resolve the MSAA back buffer. zink only presents it at the end of a frame,
-       * and an earlier copy would hold a swapchain image the front may need
+      /* Resolve the MSAA/offscreen back buffer. zink only presents it at the end of a frame,
+       * and an earlier copy or flush_resource would acquire a swapchain image prematurely.
        */
-      if (!stw_dev->zink || (args->flags & ST_FLUSH_END_OF_FRAME))
+      if (!stw_dev->zink || (args->flags & ST_FLUSH_END_OF_FRAME)) {
          stw_pipe_blit(pipe,
                        args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT],
                        args->stwfb->msaa_textures[ST_ATTACHMENT_BACK_LEFT]);
+         if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
+            pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
+      }
 
       /* FRONT_LEFT is resolved in flush_frontbuffer. */
-   }
-
-   if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT])
+   } else if (args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]) {
       pipe->flush_resource(pipe, args->stwfb->textures[ST_ATTACHMENT_BACK_LEFT]);
+   }
 }
 
 void
@@ -587,7 +604,7 @@ stw_st_swap_framebuffer_locked(struct st_context *st,
     */
    if ((stwfb->pfd_flags & PFD_SWAP_COPY) && st) {
       assert((stwfb->texture_mask & (front | back)) == (front | back));
-      if (stwfb->front_offscreen)
+      if (stw_st_offscreen(stwfb) && stwfb->msaa_textures[front] && stwfb->msaa_textures[back])
          stw_pipe_blit(st->pipe, stwfb->msaa_textures[back], stwfb->msaa_textures[front]);
       else if (stwfb->stvis.samples > 1)
          stw_pipe_blit(st->pipe, stwfb->msaa_textures[back], stwfb->textures[front]);

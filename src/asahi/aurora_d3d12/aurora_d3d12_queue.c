@@ -77,7 +77,9 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
       q->vk_queue_family = dev->qfam[q->qclass];
       q->vk_queue_slot = slot;
       q->vk_queue = dev->vk_queues[q->qclass][slot];
-      q->vk_queue_lock = &dev->vk_queue_locks[q->qclass][slot];
+      q->vk_queue_lock = dev->vk_queue_lock_ptrs[q->qclass][slot]
+                            ? dev->vk_queue_lock_ptrs[q->qclass][slot]
+                            : &dev->vk_queue_locks[q->qclass][slot];
    }
 
    /* Bind a WDDM 2.x virtual context to hRTQueue:
@@ -584,7 +586,9 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       SRWLOCK *submit_lock = default_lock;
       if (target_fam != q->vk_queue_family) {
          submit_vkq = dev->vk_queues[first->qclass][0];
-         submit_lock = &dev->vk_queue_locks[first->qclass][0];
+         submit_lock = dev->vk_queue_lock_ptrs[first->qclass][0]
+                          ? dev->vk_queue_lock_ptrs[first->qclass][0]
+                          : &dev->vk_queue_locks[first->qclass][0];
       }
 
       UINT n = 0;

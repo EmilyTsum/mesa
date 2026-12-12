@@ -151,6 +151,7 @@ struct aurora_d3d12_adapter;
 struct aurora_d3d12_device;
 struct aurora_d3d12_heap;
 struct aurora_d3d12_resource;
+struct aurora_d3d12_res_ref;
 struct aurora_d3d12_queue;
 struct aurora_d3d12_sched_group;
 struct aurora_d3d12_cmdalloc;
@@ -341,6 +342,7 @@ struct aurora_d3d12_device {
    uint32_t qnext[AURORA_QCLASS_COUNT];
    VkQueue  vk_queues[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    SRWLOCK  vk_queue_locks[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   SRWLOCK *vk_queue_lock_ptrs[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
 
    uint32_t mem_type_local_import;
    uint32_t mem_type_device;
@@ -356,6 +358,7 @@ struct aurora_d3d12_device {
 
    /* Resource & heap lookup tables (GPU VA -> resource/heap, plus lock). */
    SRWLOCK res_lock;
+   SRWLOCK desc_lock;
    struct aurora_d3d12_resource *res_list;
    struct aurora_d3d12_heap *heap_list;
 
@@ -405,10 +408,17 @@ struct aurora_d3d12_heap {
    struct aurora_d3d12_heap *next;
 };
 
+struct aurora_d3d12_res_ref {
+   volatile LONG refcount;
+   volatile LONG alive;
+   struct aurora_d3d12_resource *res;
+};
+
 struct aurora_d3d12_resource {
    struct aurora_d3d12_device *dev;
    struct aurora_d3d12_heap *heap; /* Committed owns its heap; placed borrows */
    struct aurora_d3d12_resource *next;
+   struct aurora_d3d12_res_ref *ref;
    D3D12DDI_HRTRESOURCE rt_resource;
    D3D12DDIARG_CREATERESOURCE_0003 desc;
    uint32_t num_castable_formats;
@@ -451,7 +461,7 @@ struct aurora_d3d12_view_ref {
    VkImageView vk_image_view_alt; /* set once, by compare-exchange */
    VkImageViewType alt_type;      /* 0: no alternate view */
    uint32_t alt_target_dim;       /* AURORA_BINDING_IMAGE_ARRAY or PLAIN */
-   struct aurora_d3d12_resource *alt_res;
+   struct aurora_d3d12_res_ref *alt_res_ref;
    DXGI_FORMAT alt_format;
    uint32_t alt_base_mip, alt_mip_count, alt_base_layer, alt_plane;
    UINT alt_mapping;
@@ -477,7 +487,7 @@ struct aurora_d3d12_descriptor {
    uint64_t byte_size;
    uint32_t stride; /* Structured buffer stride */
    uint32_t dimension;
-   struct aurora_d3d12_resource *res;
+   struct aurora_d3d12_res_ref *res_ref;
    struct aurora_d3d12_view_ref *view_ref;
    VkImageView vk_image_view;
    VkBufferView vk_buffer_view;
@@ -488,7 +498,7 @@ struct aurora_d3d12_descriptor {
    uint32_t plane_slice;
    uint32_t is_raw;
    uint32_t comp_mapping;
-   struct aurora_d3d12_resource *counter_res;
+   struct aurora_d3d12_res_ref *counter_res_ref;
    uint64_t counter_offset;
    uint32_t dsv_flags; /* D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_* (DSV only) */
    uint8_t pad[4];
@@ -790,6 +800,11 @@ struct aurora_d3d12_cmdalloc {
    uint32_t retained_view_count;
    uint32_t retained_view_cap;
 
+   /* Retained resource liveness refs alive until pool reset/destroy */
+   struct aurora_d3d12_res_ref **retained_res_refs;
+   uint32_t retained_res_ref_count;
+   uint32_t retained_res_ref_cap;
+
    /* Temporary scratch VkImageViews (e.g. raw-uint UAV clear views) freed on reset */
    VkImageView *temp_views;
    uint32_t temp_view_count;
@@ -1066,6 +1081,19 @@ struct aurora_d3d12_resource *aurora_d3d12_find_resource_by_va(
    struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
 bool aurora_d3d12_resource_is_cpu_readable(
    const struct aurora_d3d12_resource *res);
+struct aurora_d3d12_res_ref *aurora_d3d12_res_ref_create(
+   struct aurora_d3d12_resource *res);
+void aurora_d3d12_res_ref_add(struct aurora_d3d12_res_ref *rr);
+void aurora_d3d12_res_ref_release(struct aurora_d3d12_res_ref *rr);
+static inline struct aurora_d3d12_resource *
+aurora_d3d12_res_ref_live(const struct aurora_d3d12_res_ref *rr)
+{
+   return (rr && rr->alive) ? rr->res : NULL;
+}
+struct aurora_d3d12_resource *aurora_d3d12_find_resource_by_va_locked(
+   struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
+struct aurora_d3d12_res_ref *aurora_d3d12_find_resource_ref_by_va(
+   struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
 bool aurora_d3d12_resource_is_live(struct aurora_d3d12_device *dev,
                                    const struct aurora_d3d12_resource *res);
 const uint8_t *aurora_d3d12_resource_map_cpu(struct aurora_d3d12_device *dev,
