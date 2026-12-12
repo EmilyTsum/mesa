@@ -4805,7 +4805,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *v = nir_channel(b, sm5_load_src(c, &s0, true), 0);
       nir_def *cond = sm5_decode_test_nz(tok0) ? nir_ine_imm(b, v, 0)
                                                : nir_ieq_imm(b, v, 0);
-      nir_discard_if(b, cond);
+      nir_demote_if(b, cond);
       c->nir->info.fs.uses_discard = true;
       break;
    }

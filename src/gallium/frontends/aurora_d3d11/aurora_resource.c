@@ -2564,8 +2564,38 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    aurora_flush_pending_clears_for_res_locked(dev, dst);
    if (should_gpu_blit_copy(dev, dst, src, dst_lvl, src_lvl, dst_lyr,
                             (UINT)box.z, (UINT)box.depth)) {
-      gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
-                         src->prsrc, src_lvl, &box);
+      const bool same_subresource =
+         dst->prsrc == src->prsrc && dst_lvl == src_lvl &&
+         dst_lyr < (UINT)box.z + (UINT)box.depth &&
+         (UINT)box.z < dst_lyr + (UINT)box.depth;
+      struct pipe_resource *tmp = NULL;
+      if (same_subresource && dev->screen && box.width > 0 && box.height > 0 &&
+          box.depth > 0) {
+         struct pipe_resource tmpl;
+         memset(&tmpl, 0, sizeof(tmpl));
+         tmpl.target = (box.depth > 1) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+         tmpl.format = dst->prsrc->format;
+         tmpl.width0 = (unsigned)box.width;
+         tmpl.height0 = (unsigned)box.height;
+         tmpl.depth0 = 1u;
+         tmpl.array_size = (unsigned)box.depth;
+         tmpl.usage = PIPE_USAGE_DEFAULT;
+         tmpl.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+         tmp = dev->screen->resource_create(dev->screen, &tmpl);
+      }
+      if (tmp) {
+         struct pipe_box tmp_box = {
+            .x = 0, .y = 0, .z = 0,
+            .width = box.width, .height = box.height, .depth = box.depth,
+         };
+         gpu_blit_2d_locked(dev, tmp, 0, 0, 0, 0, src->prsrc, src_lvl, &box);
+         gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
+                            tmp, 0, &tmp_box);
+         pipe_resource_reference(&tmp, NULL);
+      } else {
+         gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
+                            src->prsrc, src_lvl, &box);
+      }
    } else {
       dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, dst_lvl,
                                       DstX, DstY, dst_lyr,

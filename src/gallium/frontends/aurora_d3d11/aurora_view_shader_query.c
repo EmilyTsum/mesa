@@ -1656,9 +1656,15 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
+   void *saved_gs = dev->bound_gs_cso;
    void *saved_blend = dev->bound_blend_cso;
    aurora_bind_vs_locked(dev, dev->clear_vs_cso);
    aurora_bind_fs_locked(dev, dev->clear_fs_cso);
+   aurora_bind_gs_locked(dev, NULL);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, NULL);
    aurora_bind_blend_locked(dev, dev->clear_blend_cso);
    aurora_bind_dsa_locked(dev, dev->clear_dsa_cso);
    aurora_bind_rast_locked(dev, dev->clear_rast_cso);
@@ -1711,6 +1717,11 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    /* Restore caller's pipeline state. */
    aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_gs_locked(dev, saved_gs);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, dev->hs->cso);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, dev->ds->cso);
    aurora_bind_blend_locked(dev,
       saved_blend ? saved_blend
                   : ((dev->blend && dev->blend->cso) ? dev->blend->cso
@@ -1726,12 +1737,21 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
       dev->velems_dirty = true;
    if (sample_mask_changed)
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
-   dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0,
-      dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
+   if (dev->cb_res[AURORA_STAGE_PS][0] && dev->cb_res[AURORA_STAGE_PS][0]->cb_cpu) {
+      dev->cb_bound_ver[AURORA_STAGE_PS][0] = 0u;
+      dev->cb_dirty[AURORA_STAGE_PS] = true;
+   } else {
+      dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0,
+         dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
+   }
    if (vp_changed && dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
-   if (dev->num_scissors > 0u)
+   if (dev->num_scissors > 0u) {
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
+   } else {
+      dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
+      dev->scissor_dirty = true;
+   }
    if (!reuse_fb)
       dev->fb_dirty = true;
 }
@@ -1769,9 +1789,15 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
+   void *saved_gs = dev->bound_gs_cso;
    void *saved_blend = dev->bound_blend_cso;
    aurora_bind_vs_locked(dev, dev->clear_dsv_vs_cso);
    aurora_bind_fs_locked(dev, dev->clear_fs_cso);
+   aurora_bind_gs_locked(dev, NULL);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, NULL);
    aurora_bind_blend_locked(dev, dev->clear_blend_cso);
    aurora_bind_dsa_locked(dev, dev->clear_dsv_dsa_cso);
    aurora_bind_rast_locked(dev, dev->clear_rast_cso);
@@ -1822,6 +1848,11 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
 
    aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_gs_locked(dev, saved_gs);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, dev->hs->cso);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, dev->ds->cso);
    aurora_bind_blend_locked(dev,
       saved_blend ? saved_blend
                   : ((dev->blend && dev->blend->cso) ? dev->blend->cso
@@ -1837,12 +1868,21 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
       dev->velems_dirty = true;
    if (sample_mask_changed)
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
-   dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_VERTEX, 0,
-      dev->cbs[AURORA_STAGE_VS][0].buffer ? &dev->cbs[AURORA_STAGE_VS][0] : NULL);
+   if (dev->cb_res[AURORA_STAGE_VS][0] && dev->cb_res[AURORA_STAGE_VS][0]->cb_cpu) {
+      dev->cb_bound_ver[AURORA_STAGE_VS][0] = 0u;
+      dev->cb_dirty[AURORA_STAGE_VS] = true;
+   } else {
+      dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_VERTEX, 0,
+         dev->cbs[AURORA_STAGE_VS][0].buffer ? &dev->cbs[AURORA_STAGE_VS][0] : NULL);
+   }
    if (dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
-   if (dev->num_scissors > 0u)
+   if (dev->num_scissors > 0u) {
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
+   } else {
+      dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
+      dev->scissor_dirty = true;
+   }
    dev->fb_dirty = true;
 }
 

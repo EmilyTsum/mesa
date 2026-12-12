@@ -3601,12 +3601,18 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
+   void *saved_gs = dev->bound_gs_cso;
    void *saved_blend = dev->bound_blend_cso;
    void *saved_dsa = dev->bound_dsa_cso;
    void *saved_rast = dev->bound_rast_cso;
 
    aurora_bind_vs_locked(dev, dev->vp_vs_cso);
    aurora_bind_fs_locked(dev, fs_cso);
+   aurora_bind_gs_locked(dev, NULL);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, NULL);
    aurora_bind_blend_locked(dev, dev->vp_blend_cso);
    aurora_bind_dsa_locked(dev, dev->vp_dsa_cso);
    aurora_bind_rast_locked(dev, dev->vp_rast_cso);
@@ -3655,6 +3661,11 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
 
    aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_gs_locked(dev, saved_gs);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, dev->hs->cso);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, dev->ds->cso);
    aurora_bind_blend_locked(dev, saved_blend ? saved_blend : dev->default_blend_cso);
    aurora_bind_dsa_locked(dev, saved_dsa ? saved_dsa : dev->no_depth_dsa_cso);
    aurora_bind_rast_locked(dev, saved_rast ? saved_rast : dev->default_rast_cso);
@@ -3666,10 +3677,12 @@ vp_draw_quad_pass_locked(struct aurora_device *dev,
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
    if (dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
-   if (dev->num_scissors > 0u)
+   if (dev->num_scissors > 0u) {
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
-   else
+   } else {
+      dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
       dev->scissor_dirty = true;
+   }
    dev->fb_dirty = true;
 }
 

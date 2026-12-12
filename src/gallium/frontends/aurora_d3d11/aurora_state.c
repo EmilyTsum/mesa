@@ -350,10 +350,11 @@ aurora_SetBlendState(D3D10DDI_HDEVICE hDevice, D3D10DDI_HBLENDSTATE hState,
       return;
 
    aurora_lock(dev);
-   if (BlendFactor &&
-       (!dev->blend_color_valid ||
-        memcmp(dev->blend_color.color, BlendFactor, sizeof(float) * 4u) != 0)) {
-      memcpy(dev->blend_color.color, BlendFactor, sizeof(float) * 4u);
+   const FLOAT default_blend_factor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+   const FLOAT *bf = BlendFactor ? BlendFactor : default_blend_factor;
+   if (!dev->blend_color_valid ||
+       memcmp(dev->blend_color.color, bf, sizeof(float) * 4u) != 0) {
+      memcpy(dev->blend_color.color, bf, sizeof(float) * 4u);
       dev->blend_color_valid = true;
       dev->pctx->set_blend_color(dev->pctx, &dev->blend_color);
    }
@@ -831,6 +832,8 @@ aurora_CreateSampler(D3D10DDI_HDEVICE hDevice,
       s->reduction_mode = PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
    }
    memcpy(s->border_color.f, pDesc->BorderColor, sizeof(float) * 4u);
+   s->border_color_format =
+      (reduction == 1u) ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
 
    aurora_lock(dev);
    st->cso = dev->pctx->create_sampler_state(dev->pctx, s);
