@@ -70,6 +70,12 @@ enum agx_bo_flags {
     * (AGXW_ALLOC_NO_CPU_MAP), so CPU maps/subdata must stage via GPU blit.
     */
    AGX_BO_NO_CPU_MAP = 1 << 11,
+
+   /* Windows D3DKMT only: VM-private command-memory BO whose CPU writes are
+    * explicitly declared in submit v6 read_ranges (AGXW_ALLOC_EXPLICIT_CPU_SYNC)
+    * so KMD does not resync idle pooled command BOs on every submit.
+    */
+   AGX_BO_EXPLICIT_CPU_SYNC = 1 << 12,
 };
 
 enum agx_va_flags {

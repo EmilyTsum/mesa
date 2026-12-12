@@ -785,6 +785,10 @@ agx_d3dkmt_agxw_alloc_flags(uint32_t agx_bo_flags)
    if (agx_bo_flags & AGX_D3DKMT_BO_SCANOUT_DONOR)
       flags |= AGXW_ALLOC_SCANOUT_DONOR;
 
+   if ((agx_bo_flags & AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC) &&
+       !(agx_bo_flags & AGX_D3DKMT_BO_SHAREABLE))
+      flags |= AGXW_ALLOC_EXPLICIT_CPU_SYNC;
+
    return flags;
 }
 

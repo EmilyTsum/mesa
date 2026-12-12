@@ -117,12 +117,23 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
       [HK_CMD_BO_ROOT] = "Root descriptor pool",
       [HK_CMD_BO_STREAM] = "Stream command pool",
    };
+   const enum agx_bo_flags explicit_sync =
+#ifdef _WIN32
+      (dev->dev.primary_write_contract &&
+       (type == HK_CMD_BO_USC || type == HK_CMD_BO_ROOT ||
+        type == HK_CMD_BO_STREAM))
+         ? AGX_BO_EXPLICIT_CPU_SYNC
+         : 0;
+#else
+      0;
+#endif
    const enum agx_bo_flags flags =
       (type == HK_CMD_BO_USC      ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
        : type == HK_CMD_BO_ROOT   ? ((util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
                                      AGX_BO_READONLY)
        : type == HK_CMD_BO_STREAM ? AGX_BO_READONLY
                                   : 0) |
+      explicit_sync |
       (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
 
    bo->bo = agx_bo_create(&dev->dev, HK_CMD_BO_SIZE, 0, flags, labels[type]);
@@ -200,12 +211,23 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       [HK_CMD_SLAB_DATA_GPU] = "GPU indirect data slab",
    };
    const bool gpu_only = hk_cmd_slab_is_gpu_only(class);
+   const enum agx_bo_flags explicit_sync =
+#ifdef _WIN32
+      (dev->dev.primary_write_contract &&
+       (class == HK_CMD_SLAB_USC || class == HK_CMD_SLAB_VDM ||
+        class == HK_CMD_SLAB_IOTO))
+         ? AGX_BO_EXPLICIT_CPU_SYNC
+         : 0;
+#else
+      0;
+#endif
    const enum agx_bo_flags flags =
       (class == HK_CMD_SLAB_USC ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_VDM ? AGX_BO_READONLY
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
                                        : 0) |
+      explicit_sync |
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 

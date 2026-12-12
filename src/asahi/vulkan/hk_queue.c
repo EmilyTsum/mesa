@@ -876,11 +876,16 @@ static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
                     unsigned ring_idx, bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_primary_write_range *cpu_reads,
+                    uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool defer_submit)
 {
    struct agx_submit_virt virt = {
       .ring_idx = ring_idx,
       .primary_writes = writes,
+      .cpu_read_ranges = cpu_reads,
+      .cpu_read_count = cpu_read_count,
+      .cpu_reads_overflow = cpu_reads_overflow,
       .defer_submit = defer_submit,
    };
 
@@ -940,6 +945,8 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending, bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_primary_write_range *cpu_reads,
+                    uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool can_defer_tail)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
@@ -1131,7 +1138,9 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          can_defer_tail && last && count < max_batch;
       VkResult result = queue_submit_single(
          dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL,
-         chunk_writes_ptr, defer_chunk);
+         chunk_writes_ptr, first ? cpu_reads : NULL,
+         first ? cpu_read_count : 0u, first ? cpu_reads_overflow : false,
+         defer_chunk);
       if (restore_slot)
          *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
@@ -3935,6 +3944,25 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          }
       }
    }
+   struct util_dynarray explicit_reads = UTIL_DYNARRAY_INIT;
+   bool explicit_reads_overflow = false;
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract) {
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         if (!hk_cmd_buffer_collect_explicit_cpu_ranges(
+                (const struct hk_cmd_buffer *)original->command_buffers[i],
+                &explicit_reads)) {
+            explicit_reads_overflow = true;
+            break;
+         }
+      }
+   }
+#endif
+   const struct agx_primary_write_range *cpu_reads =
+      util_dynarray_begin(&explicit_reads);
+   const uint32_t cpu_read_count = util_dynarray_num_elements(
+      &explicit_reads, struct agx_primary_write_range);
+
    struct agx_primary_write_set single_writes;
    const bool single_fits =
       command_count <= max_commands_per_submit(dev) &&
@@ -3961,6 +3989,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          dev, &submit_ioctl, queue->drm.virt_ring_idx,
          may_refuse ? &refused : NULL,
          dev->dev.primary_write_contract ? &single_writes : NULL,
+         cpu_reads, cpu_read_count, explicit_reads_overflow,
          can_defer);
    } else {
       result = queue_submit_looped(
@@ -3969,8 +3998,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          anatomy, pending, may_refuse ? &refused : NULL,
          dev->dev.primary_write_contract ? util_dynarray_begin(&primary_sets)
                                          : NULL,
+         cpu_reads, cpu_read_count, explicit_reads_overflow,
          can_defer_tail);
    }
+   util_dynarray_fini(&explicit_reads);
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */

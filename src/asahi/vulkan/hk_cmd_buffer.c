@@ -916,12 +916,23 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
     * for statically allocated vertex output buffers with geometry shaders.
     */
    if (size > HK_CMD_BO_SIZE) {
+      const enum agx_bo_flags explicit_sync =
+#ifdef _WIN32
+         (dev->dev.primary_write_contract &&
+          (type == HK_CMD_BO_USC || type == HK_CMD_BO_ROOT ||
+           type == HK_CMD_BO_STREAM))
+            ? AGX_BO_EXPLICIT_CPU_SYNC
+            : 0;
+#else
+         0;
+#endif
       enum agx_bo_flags flags =
-         type == HK_CMD_BO_USC      ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
-         : type == HK_CMD_BO_ROOT   ? ((util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
-                                       AGX_BO_READONLY)
-         : type == HK_CMD_BO_STREAM ? AGX_BO_READONLY
-                                    : 0;
+         (type == HK_CMD_BO_USC      ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
+          : type == HK_CMD_BO_ROOT   ? ((util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
+                                        AGX_BO_READONLY)
+          : type == HK_CMD_BO_STREAM ? AGX_BO_READONLY
+                                     : 0) |
+         explicit_sync;
       struct agx_bo *bo =
          agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
 
@@ -1626,6 +1637,113 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       return false;
 
    util_post_flush_fence();
+   return true;
+}
+
+static bool
+hk_explicit_range_append(struct util_dynarray *ranges, uint64_t addr,
+                         uint64_t size)
+{
+   if (!addr || !size || size > UINT64_MAX - addr)
+      return true;
+   const uint64_t page_mask = AGX_PRIMARY_WRITE_PAGE_SIZE - 1u;
+   const uint64_t start = addr & ~page_mask;
+   const uint64_t raw_end = addr + size;
+   if (raw_end > UINT64_MAX - page_mask)
+      return false;
+   const uint64_t end = (raw_end + page_mask) & ~page_mask;
+   const uint64_t aligned_size = end - start;
+
+   const unsigned n =
+      util_dynarray_num_elements(ranges, struct agx_primary_write_range);
+   if (n > 0) {
+      struct agx_primary_write_range *prev =
+         util_dynarray_element(ranges, struct agx_primary_write_range, n - 1);
+      const uint64_t pstart = prev->address;
+      const uint64_t pend = pstart + prev->size;
+      if (start <= pend && end >= pstart) {
+         const uint64_t mstart = MIN2(pstart, start);
+         const uint64_t mend = MAX2(pend, end);
+         prev->address = mstart;
+         prev->size = mend - mstart;
+         return true;
+      }
+   }
+
+   struct agx_primary_write_range *slot =
+      util_dynarray_grow(ranges, struct agx_primary_write_range, 1);
+   if (unlikely(!slot))
+      return false;
+   *slot = (struct agx_primary_write_range){
+      .address = start,
+      .size = aligned_size,
+   };
+   return true;
+}
+
+/* Collect the exact page-aligned GPU VA ranges written by this command buffer
+ * into AGX_BO_EXPLICIT_CPU_SYNC command memory (streams, root descriptors, USC
+ * uploads, VDM slabs, Ioto arenas) so the D3DKMT winsys can pass them in v6
+ * read_ranges without KMD resyncing idle pooled command BOs on every submit.
+ * Returns false on allocation failure so the caller falls back cleanly to a
+ * full explicit-sync sweep for this submission. */
+bool
+hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
+                                          struct util_dynarray *ranges)
+{
+   if (!cmd || !ranges)
+      return true;
+
+   const struct hk_uploader *const uploaders[3] = {
+      &cmd->uploader.streams,
+      &cmd->uploader.root,
+      &cmd->uploader.usc,
+   };
+   for (unsigned u = 0; u < ARRAY_SIZE(uploaders); ++u) {
+      const struct hk_uploader *up = uploaders[u];
+      if (!up->bos.next)
+         continue;
+      list_for_each_entry(const struct hk_cmd_bo, bo, &up->bos, link) {
+         if (bo->bo && !(bo->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+            continue;
+         size_t size = MIN2(bo->used_size, bo->size);
+         if (up->current_bo == bo || (up->map && up->map == bo->map))
+            size = MIN2((size_t)bo->size, MAX2(size, (size_t)up->offset));
+         if (size && !hk_explicit_range_append(ranges, bo->addr, size))
+            return false;
+      }
+   }
+
+   if (cmd->vdm_allocations.next) {
+      list_for_each_entry(const struct hk_vdm_allocation, allocation,
+                          &cmd->vdm_allocations, link) {
+         size_t size =
+            MIN2((size_t)allocation->used_size, (size_t)allocation->size);
+         if (allocation == cmd->uploader.vdm.current_vdm ||
+             (cmd->uploader.vdm.map &&
+              cmd->uploader.vdm.base == allocation->addr))
+            size = MIN2((size_t)allocation->size,
+                        MAX2(size, (size_t)cmd->uploader.vdm.offset));
+         if (size && !hk_explicit_range_append(ranges, allocation->addr, size))
+            return false;
+      }
+   }
+
+   if (cmd->ioto.span && cmd->ioto.cursor &&
+       !hk_explicit_range_append(ranges, cmd->ioto.base, cmd->ioto.cursor))
+      return false;
+
+   util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bop) {
+      const struct agx_bo *bo = *bop;
+      if (!bo || !bo->va || !(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+         continue;
+      size_t size = bo->size;
+      if (bo == cmd->ioto.bo && cmd->ioto.cursor < bo->size)
+         size = cmd->ioto.cursor;
+      if (size && !hk_explicit_range_append(ranges, bo->va->addr, size))
+         return false;
+   }
+
    return true;
 }
 

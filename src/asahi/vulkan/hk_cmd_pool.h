@@ -69,11 +69,18 @@ static inline unsigned
 hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
                          enum hk_cmd_bo_type type)
 {
+#ifdef _WIN32
+   /* Under WDDM dynamic UMA without a static Local carveout, retaining 256
+    * idle 128 KiB BOs per VkCommandPool across multi-pool apps (e.g. Zink)
+    * pins hundreds of MiB of resident Aperture memory and shadow slabs. */
+   return 16;
+#else
    return !dev->is_virtio &&
              (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT ||
               type == HK_CMD_BO_STREAM)
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
+#endif
 }
 
 static inline unsigned
@@ -96,7 +103,11 @@ hk_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 static inline unsigned
 hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
 {
+#ifdef _WIN32
+   return 32;
+#else
    return hk_cmd_pool_ioto_span_cache_max(dev);
+#endif
 }
 
 /* Recyclable command buffer BO, used for both push buffers and upload */

@@ -5238,6 +5238,8 @@ void hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                                   VkCommandBufferResetFlags flags,
                                   bool already_reaped);
 bool hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd);
+bool hk_cmd_buffer_collect_explicit_cpu_ranges(
+   const struct hk_cmd_buffer *cmd, struct util_dynarray *ranges);
 
 bool hk_defer_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_resolve_pending_oq_available(struct hk_cmd_buffer *cmd);

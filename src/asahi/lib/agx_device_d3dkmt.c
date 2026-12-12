@@ -247,6 +247,8 @@ static_assert(offsetof(struct agx_d3dkmt_vm_status, vm_id) ==
               "VM status escape payload layout");
 static_assert(AGX_D3DKMT_BO_SCANOUT_DONOR == AGX_BO_SCANOUT_DONOR,
               "BO_SCANOUT_DONOR");
+static_assert(AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC == AGX_BO_EXPLICIT_CPU_SYNC,
+              "BO_EXPLICIT_CPU_SYNC");
 static_assert(AGXW_GET_TIME_SIZE == sizeof(struct drm_asahi_get_time),
               "GET_TIME escape payload size");
 static_assert((int)AGXW_SYNC_BINARY == (int)DRM_ASAHI_SYNC_SYNCOBJ,
@@ -2444,7 +2446,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
       const bool mapped = bo->_map != NULL;
       const bool shared = (bo->flags & AGX_BO_SHARED) != 0;
       const bool shareable = (bo->flags & AGX_BO_SHAREABLE) != 0;
-      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC)) == 0 &&
+      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC |
+                        AGX_BO_EXPLICIT_CPU_SYNC)) == 0 &&
           (mapped || shared || shareable)) {
          if (!d3dkmt_cached_range_push(&ws->cached_writable_cpu,
                                        &ws->cached_writable_cpu_count,
@@ -2454,7 +2457,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
             return false;
          }
       }
-      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC)) == 0 &&
+      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC |
+                        AGX_BO_EXPLICIT_CPU_SYNC)) == 0 &&
           (mapped || shared)) {
          if ((bo->flags & AGX_BO_WRITEBACK) != 0) {
             const bool private_wb =
@@ -2602,16 +2606,20 @@ static int
 d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                       const struct agx_primary_write_set *primary_reads,
                       const struct agx_primary_write_range *cpu_reads,
-                      uint32_t cpu_read_count,
+                      uint32_t cpu_read_count, bool cpu_reads_overflow,
                       struct agxw_submit_read_range *ranges,
                       uint32_t *range_count, uint32_t *named_bos,
                       struct d3dkmt_wb_sync_entry *wb_syncs,
-                      uint32_t *wb_sync_count, uint32_t wb_sync_cap)
+                      uint32_t *wb_sync_count, uint32_t wb_sync_cap,
+                      bool *explicit_sync_fallback)
 {
    const bool v6 = dev->primary_write_contract;
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    uint32_t count = 0, named = 0;
    uint64_t staging_va = staging->va->addr;
+
+   if (explicit_sync_fallback)
+      *explicit_sync_fallback = cpu_reads_overflow;
 
    if (v6) {
       const bool have_primaries =
@@ -2679,6 +2687,18 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                named++;
          }
       } else {
+         /* Explicit-sync command-memory ranges take priority over ambient WC/WB
+          * data BOs so command streams, VDM slabs, root tables, USC, and Ioto
+          * arenas for this submit are never starved. On overflow, fall back to
+          * a full explicit-sync sweep in KMD for this submission. */
+         for (uint32_t i = 0; i < cpu_read_count; i++) {
+            if (d3dkmt_try_add_nonprimary_read(
+                   &ws->policy.layout, ranges, &count, &read_pages,
+                   cpu_reads[i].address, cpu_reads[i].size))
+               named++;
+            else if (explicit_sync_fallback)
+               *explicit_sync_fallback = true;
+         }
          simple_mtx_lock(&dev->bo_map_lock);
          if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
             for (uint32_t i = 0; i < ws->cached_mappable_wb_count; i++) {
@@ -2735,7 +2755,8 @@ d3dkmt_build_read_set(struct agx_device *dev, struct agx_bo *staging,
                   struct agx_bo *bo = agx_lookup_bo(dev, handle);
                   if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
                       (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP |
-                                    AGX_BO_READONLY | AGX_BO_EXEC)) != 0)
+                                    AGX_BO_READONLY | AGX_BO_EXEC |
+                                    AGX_BO_EXPLICIT_CPU_SYNC)) != 0)
                      continue;
                   if (bo->_map == NULL && (bo->flags & AGX_BO_SHARED) == 0)
                      continue;
@@ -3230,11 +3251,12 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    uint32_t named_bos = 0;
    struct d3dkmt_wb_sync_entry wb_syncs[64];
    uint32_t wb_sync_count = 0;
+   bool explicit_sync_fallback = false;
    if (d3dkmt_build_read_set(
           dev, staging, primary_reads.observed ? &primary_reads : NULL,
-          ctx->defer_cpu_reads, cpu_read_count,
+          ctx->defer_cpu_reads, cpu_read_count, false,
           read_ranges, &priv->read_range_count, &named_bos,
-          wb_syncs, &wb_sync_count, 64u) != 0) {
+          wb_syncs, &wb_sync_count, 64u, &explicit_sync_fallback) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
                             "or a range outside the user window)\n",
@@ -3253,7 +3275,8 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
    if (dev->primary_write_contract) {
       struct agxw_submit_private_v6 *v6 = (void *)priv;
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
-      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
+      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED |
+         (explicit_sync_fallback ? AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS : 0u);
       v6->primary_write_range_count = primary_writes.count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary_writes.count; i++)
@@ -3554,7 +3577,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                   struct agx_bo *bo = agx_lookup_bo(dev, handle);
                   if (bo->refcnt <= 0 || bo->va == NULL || bo->size == 0 ||
                       (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP |
-                                    AGX_BO_READONLY | AGX_BO_EXEC)) != 0)
+                                    AGX_BO_READONLY | AGX_BO_EXEC |
+                                    AGX_BO_EXPLICIT_CPU_SYNC)) != 0)
                      continue;
                   if (bo->_map == NULL &&
                       (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
@@ -3743,6 +3767,10 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       MIN2(dev->params.max_commands_per_submission, AGX_D3DKMT_DEFER_MAX_CMDS);
    const uint32_t hw_cmds =
       (virt && virt->defer_submit && max_cmds >= 2 &&
+       !virt->cpu_reads_overflow &&
+       (virt->cpu_read_count == 0u ||
+        d3dkmt_cpu_reads_can_merge(NULL, 0u, virt->cpu_read_ranges,
+                                   virt->cpu_read_count)) &&
        submit->cmdbuf_size > 0 &&
        submit->cmdbuf_size <= AGX_D3DKMT_DEFER_MAX_BYTES &&
        n_out <= AGX_D3DKMT_DEFER_MAX_OUT_SYNCS)
@@ -3864,19 +3892,21 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             if (dev->primary_write_contract && primary != NULL)
                agx_primary_write_merge(&merged_writes, primary);
             merged_reads = dctx->defer_primary_reads;
-            if (preads && preads->observed && !preads->conservative_primaries &&
-                !preads->incomplete && merged_reads.observed &&
-                !merged_reads.conservative_primaries && !merged_reads.incomplete) {
-               agx_primary_write_merge(&merged_reads, preads);
-               if (merged_reads.incomplete) {
+            if (preads && preads->observed && merged_reads.observed) {
+               if (!preads->conservative_primaries && !preads->incomplete &&
+                   !merged_reads.conservative_primaries &&
+                   !merged_reads.incomplete) {
+                  agx_primary_write_merge(&merged_reads, preads);
+                  if (merged_reads.incomplete) {
+                     merged_reads.conservative_primaries = true;
+                     merged_reads.incomplete = false;
+                  }
+               } else {
                   merged_reads.conservative_primaries = true;
                   merged_reads.incomplete = false;
                }
-            } else if (!preads || !preads->observed ||
-                       preads->conservative_primaries || preads->incomplete) {
-               merged_reads.observed = true;
-               merged_reads.conservative_primaries = true;
-               merged_reads.incomplete = false;
+            } else {
+               memset(&merged_reads, 0, sizeof(merged_reads));
             }
             if (dn_wait > 0 ||
                 dctx->defer_hw_cmds + hw_cmds > max_cmds ||
@@ -4170,12 +4200,14 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t named_bos = 0;
    struct d3dkmt_wb_sync_entry wb_syncs[64];
    uint32_t wb_sync_count = 0;
+   bool explicit_sync_fallback = false;
    if (d3dkmt_build_read_set(
           dev, staging, virt ? virt->primary_reads : NULL,
           virt ? virt->cpu_read_ranges : NULL,
           virt ? virt->cpu_read_count : 0u,
+          virt ? virt->cpu_reads_overflow : false,
           read_ranges, &priv->read_range_count, &named_bos,
-          wb_syncs, &wb_sync_count, 64u) != 0) {
+          wb_syncs, &wb_sync_count, 64u, &explicit_sync_fallback) != 0) {
       if (agx_d3dkmt_v6_first(ws, AGX_D3DKMT_V6_READ_SET))
          d3dkmt_log_flushed("agxw-v6: refused kind=read-set errno=%d (more than %u ranges, "
                             "or a range outside the user window)\n",
@@ -4203,7 +4235,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
       struct agxw_submit_private_v6 *v6 = (void *)priv;
       /* drivers/AppleAgxWddm/core/agxw_agreement.h, section 2. */
       v6->base.version = AGXW_AGREE_SUBMIT_VERSION;
-      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED;
+      v6->base.flags = AGXW_AGREE_V6_FLAGS | AGXW_SUBMIT_HOST_WRITES_RELEASED |
+         (explicit_sync_fallback ? AGXW_SUBMIT_SYNC_EXPLICIT_CPU_SHADOWS : 0u);
       v6->primary_write_range_count = primary->count;
       struct agxw_submit_read_range *writes = read_ranges + v6->read_range_count;
       for (unsigned i = 0; i < primary->count; i++)
