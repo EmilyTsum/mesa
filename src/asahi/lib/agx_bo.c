@@ -20,7 +20,11 @@
  * budgets, that lets the kernel's cgroup OOM kill arrive before bo_alloc()
  * can fail and trigger agx_bo_cache_evict_all().  Keep enough for ordinary
  * command/resource reuse while making the cache a bounded optimization. */
+#ifdef _WIN32
+#define AGX_BO_CACHE_MAX_SIZE (64ull * 1024 * 1024)
+#else
 #define AGX_BO_CACHE_MAX_SIZE (256ull * 1024 * 1024)
+#endif
 
 static bool
 agx_bo_cache_eligible(size_t size, uint32_t flags)
@@ -316,21 +320,18 @@ agx_bo_cache_has(struct agx_device *dev, size_t size, size_t align,
 
 static void
 agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
-                             struct list_head *evicted)
+                             struct list_head *evicted, unsigned max_evict)
 {
    simple_mtx_assert_locked(&dev->bo_cache.lock);
 
-#ifdef _WIN32
    unsigned count = 0;
-#endif
    list_for_each_entry_safe(struct agx_bo, entry, &dev->bo_cache.lru,
                             lru_link) {
 #ifdef _WIN32
-      /* Retain cached BOs across normal desktop pauses (up to 15 s, still
-       * capped by AGX_BO_CACHE_MAX_SIZE = 256 MiB) so idle frames do not
-       * churn D3DKMT allocation + VidMm paging tables.
-       */
-      if (now_sec - entry->last_used <= 15)
+      /* Retain cached BOs across short frame gaps (up to 5 s, capped by
+       * AGX_BO_CACHE_MAX_SIZE = 64 MiB) so steady-state frames reuse BOs
+       * without hoarding pinned VidMm allocations across idle windows. */
+      if (now_sec - entry->last_used <= 5)
          break;
 #else
       /* We want all entries that have been used more than 1 sec ago to be
@@ -346,12 +347,8 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
 
       agx_bo_cache_remove_locked(dev, entry);
       list_addtail(&entry->bucket_link, evicted);
-#ifdef _WIN32
-      /* Bound synchronous eviction on the render thread per put so a burst of
-       * aged BOs cannot stall a frame with dozens of DestroyAllocation calls. */
-      if (++count >= 2u)
+      if (max_evict != 0u && ++count >= max_evict)
          break;
-#endif
    }
 }
 
@@ -394,7 +391,13 @@ agx_bo_cache_idle_trim(void *data)
       simple_mtx_lock(&dev->bo_cache.lock);
       agx_bo_cache_evict_stale_bos(dev,
                                    os_time_get_nano() / INT64_C(1000000000),
-                                   &evicted);
+                                   &evicted,
+#ifdef _WIN32
+                                   16u
+#else
+                                   0u
+#endif
+      );
       bool pending = !list_is_empty(&dev->bo_cache.lru);
       simple_mtx_unlock(&dev->bo_cache.lock);
       agx_bo_cache_free_list(dev, &evicted);
@@ -412,9 +415,14 @@ agx_bo_cache_idle_trim(void *data)
 void
 agx_bo_cache_start_idle_trim(struct agx_device *dev)
 {
+#if defined(HAVE_LIBDRM) || defined(_WIN32)
 #ifdef HAVE_LIBDRM
    if (dev->ops.bo_free != agx_drm_bo_close && !dev->is_virtio)
       return;
+#else
+   if (dev->ops.bo_free == NULL)
+      return;
+#endif
    if (mtx_init(&dev->bo_cache.idle_lock, mtx_plain) != thrd_success)
       return;
    if (u_cnd_monotonic_init(&dev->bo_cache.idle_cond) != thrd_success) {
@@ -494,7 +502,13 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
 
    /* Collect stale BOs under bo_cache.lock; the caller frees them after
     * releasing bo_cache.lock (while still holding bo_map_lock). */
-   agx_bo_cache_evict_stale_bos(dev, now_sec, evicted);
+   agx_bo_cache_evict_stale_bos(dev, now_sec, evicted,
+#ifdef _WIN32
+                                2u
+#else
+                                0u
+#endif
+   );
 
    /* Fast-path check under bo_cache.lock avoids taking idle_lock on steady-
     * state puts. Race-free with agx_bo_cache_idle_trim():

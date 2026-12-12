@@ -825,7 +825,7 @@ aurora_d3d12_GetCaps(
       o->ResourceBindingTier = D3D12DDI_RESOURCE_BINDING_TIER_3;
       o->ConservativeRasterizationTier =
          D3D12DDI_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
-      o->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_NOT_SUPPORTED;
+      o->TiledResourcesTier = D3D12DDI_TILED_RESOURCES_TIER_2;
       o->CrossNodeSharingTier = D3D12DDI_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
       o->VPAndRTArrayIndexFromAnyShaderFeedingRasterizerSupportedWithoutGSEmulation = TRUE;
       o->OutputMergerLogicOp = TRUE;
@@ -838,7 +838,7 @@ aurora_d3d12_GetCaps(
       if (pArgs->DataSize < sizeof(D3D12DDI_3DPIPELINELEVEL)) {
          hr = E_INVALIDARG; break;
       }
-      *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData = D3D12DDI_3DPIPELINELEVEL_11_1;
+      *(D3D12DDI_3DPIPELINELEVEL *)pArgs->pData = D3D12DDI_3DPIPELINELEVEL_12_0;
       break;
    }
 
@@ -848,7 +848,7 @@ aurora_d3d12_GetCaps(
       }
       D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 *p =
          (D3D12DDI_3DPIPELINESUPPORT1_DATA_0081 *)pArgs->pData;
-      p->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_11_1;
+      p->MaximumDriverSupportedFeatureLevel = D3D12DDI_3DPIPELINELEVEL_12_0;
       break;
    }
 
@@ -927,6 +927,22 @@ aurora_d3d12_GetCaps(
          (D3D12DDICAPS_UMD_BASED_COMMAND_QUEUE_PRIORITY_DATA_0023 *)pArgs->pData;
       p->SupportedQueueFlagsForGlobalRealtimeQueues =
          D3D12DDI_COMMAND_QUEUE_FLAG_NONE;
+      break;
+   }
+
+   case 1066: /* D3D12DDICAPS_TYPE_0033_ADAPTER_COMPUTE_ONLY */
+   case 1069: /* D3D12DDICAPS_TYPE_EXECUTECOMMANDLISTS_PARALLELISM */
+   case 1071: /* D3D12DDICAPS_TYPE_0073_SUPPORT_BATCHED_MARKERS */ {
+      if (pArgs->DataSize < sizeof(BOOL)) {
+         hr = E_INVALIDARG; break;
+      }
+      *(BOOL *)pArgs->pData = FALSE;
+      break;
+   }
+
+   case 1067: /* D3D12DDICAPS_TYPE_0050_HARDWARE_SCHEDULING_CAPS */
+   case 1070: /* D3D12DDICAPS_TYPE_SAMPLER_FEEDBACK_0073 */ {
+      memset(pArgs->pData, 0, pArgs->DataSize);
       break;
    }
 

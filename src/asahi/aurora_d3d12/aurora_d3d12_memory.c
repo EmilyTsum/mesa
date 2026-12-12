@@ -474,8 +474,19 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
       if (use_linear)
          iflags = 0;
 
+      /* Tag shareable non-linear D3D12 textures with the Aurora runtime
+       * resource marker (HK_AURORA_RUNTIME_RESOURCE_STYPE = 0x7ff84159) so
+       * Honeykrisp keeps them plain tiled across creator/opener processes. */
+      VkBaseInStructure runtime_tag = {
+         .sType = (VkStructureType)0x7ff84159u,
+         .pNext = NULL,
+      };
       VkImageCreateInfo ici = {
          .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .pNext = (!use_linear &&
+                   (heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE))
+                     ? &runtime_tag
+                     : NULL,
          .flags = iflags,
          .imageType = itype,
          .format = res->vk_format,

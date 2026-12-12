@@ -1466,6 +1466,9 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
                                          cs->compute_attachments.list,
                                          cs->compute_attachments.count,
                                          att_limit)) &&
+          (!dev->dev.primary_write_contract ||
+           hk_primary_write_can_merge(&last->primary_writes,
+                                      &cs->primary_writes)) &&
           !hk_sync_merge_delays(cmd, last, cs)) {
 
          hk_sync_merge(cmd, last, cs);
@@ -1939,6 +1942,21 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
  *     instead of forcing every ZERO_INITIALIZED_EXT image uncompressed.
  *
  * Of an ownership transfer, only the acquire initializes (*acquire). */
+static inline uint32_t
+hk_image_range_mip_mask(const struct hk_image *image,
+                        const VkImageSubresourceRange *range)
+{
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   uint32_t mask = 0;
+   for (uint32_t l = 0; l < level_count; ++l) {
+      const uint32_t mip = range->baseMipLevel + l;
+      if (mip < 32u)
+         mask |= (1u << mip);
+   }
+   return mask;
+}
+
 static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
@@ -1957,6 +1975,24 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
           image->planes[0].layout.compressed &&
           !hk_chip_supports_compressed_storage_pbe(chip)) {
          needs_init = true;
+      } else if (!hk_chip_zeroed_compression_reads_zero(chip) &&
+                 hk_image_range_has_compressed_level(image,
+                                                     &bar->subresourceRange)) {
+         /* On Gen9/HAL200 (e.g. G15S M3 Pro) and AGX2, zeroed or recycled BO
+          * compression metadata bytes (0x00 or stale) do NOT decode as solid
+          * zero or uncompressed; partial/scissored draws and texture atlas
+          * uploads after UNDEFINED -> * transitions read corrupted pink tiles
+          * unless compressed metadata is initialized once per image mip. Once
+          * initialized, subsequent GPU writes maintain valid metadata, so
+          * per-frame UNDEFINED -> * discards skip redundant CDM clears. */
+         const uint32_t mip_mask =
+            hk_image_range_mip_mask(image, &bar->subresourceRange);
+         const uint32_t init_mips = __atomic_load_n(
+            &image->compression_meta_init_mips, __ATOMIC_RELAXED);
+         if ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+             mip_mask == 0u || (init_mips & mip_mask) != mip_mask) {
+            needs_init = true;
+         }
       }
    } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
               bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
@@ -2006,7 +2042,10 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
        * stage is the compute shader). Order every later command after the
        * solid-zero metadata, as if the barrier named ALL_COMMANDS. */
       VkImageMemoryBarrier2 b = *bar;
-      if (b.oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+      if (b.oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT ||
+          (b.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+           !hk_chip_zeroed_compression_reads_zero(
+              hk_cmd_buffer_device(cmd)->dev.chip)))
          b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
       brl_sync_transition_kinds(info, &b, hk_sync_image_class(cmd), acquire,
@@ -2053,13 +2092,38 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
          continue;
 
       VK_FROM_HANDLE(hk_image, image, bar->image);
-      if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
-         hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
-      } else {
+      const bool storage_clear =
+         bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+         (image->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+         image->planes[0].layout.compressed &&
+         !hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
+      if (dev->dev.primary_write_contract) {
+         uint64_t lo, hi;
+         hk_image_va_range(image, &lo, &hi);
+         hk_sync_xfer_begin_dst_primary(
+            cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
+            hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+      }
+      if (storage_clear) {
          const uint32_t zero[4] = {0};
          hk_clear_image(cmd, image, PIPE_FORMAT_NONE, zero,
                         &bar->subresourceRange, true);
+      } else {
+         hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
+         if (bar->subresourceRange.baseArrayLayer == 0u &&
+             vk_image_subresource_layer_count(&image->vk,
+                                              &bar->subresourceRange) >=
+                image->vk.array_layers) {
+            const uint32_t mip_mask =
+               hk_image_range_mip_mask(image, &bar->subresourceRange);
+            if (mip_mask != 0u) {
+               __atomic_fetch_or(&image->compression_meta_init_mips, mip_mask,
+                                 __ATOMIC_RELAXED);
+            }
+         }
       }
+      if (dev->dev.primary_write_contract)
+         hk_sync_xfer_end(cmd);
    }
 
    /* The clears are device writes that the second scope reads, as an

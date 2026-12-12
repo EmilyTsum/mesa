@@ -3780,6 +3780,26 @@ hk_sync_xfer_begin(struct hk_cmd_buffer *cmd)
    }
 }
 
+static void hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd);
+
+static inline bool
+hk_primary_write_can_merge(const struct agx_primary_write_set *a,
+                           const struct agx_primary_write_set *b)
+{
+   struct agx_primary_write_set trial = *a;
+   agx_primary_write_merge(&trial, b);
+   if (trial.incomplete)
+      return false;
+   if (!trial.conservative_primaries) {
+      uint64_t pages = 0;
+      for (uint32_t i = 0; i < trial.count; ++i)
+         pages += trial.ranges[i].size / AGX_PRIMARY_WRITE_PAGE_SIZE;
+      if (pages > 16384u)
+         return false;
+   }
+   return true;
+}
+
 static inline void
 hk_sync_xfer_begin_dst_primary(struct hk_cmd_buffer *cmd, uint64_t lo,
                                uint64_t hi, bool device_address,
@@ -3792,6 +3812,15 @@ hk_sync_xfer_begin_dst_primary(struct hk_cmd_buffer *cmd, uint64_t lo,
          cmd->primary_xfer_writes = (struct agx_primary_write_set){0};
       if (!primary_private && lo < hi)
          agx_primary_write_add(&cmd->primary_xfer_writes, lo, hi - lo);
+      if (!cmd->sync.xfer_depth && !cmd->sync.in_pass && !cmd->sync.pin_cs &&
+          !primary_private && !primary_ambiguous && lo < hi &&
+          cmd->current_cs.cs != NULL &&
+          !cmd->current_cs.cs->primary_writes.incomplete &&
+          !cmd->current_cs.cs->primary_writes.conservative_primaries &&
+          !hk_primary_write_can_merge(&cmd->current_cs.cs->primary_writes,
+                                      &cmd->primary_xfer_writes)) {
+         hk_cmd_buffer_end_compute(cmd);
+      }
    }
    if (cmd->sync.xfer_depth++ == 0) {
       *dst = (struct hk_sync_xfer_dst){

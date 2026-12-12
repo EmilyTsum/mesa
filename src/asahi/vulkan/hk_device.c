@@ -581,31 +581,39 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 
 #define HK_CODE_CHUNK_SIZE (1024 * 1024)
 #define HK_CODE_ALIGNMENT  256
+/* Keep a mapped zeroed safety tail at the end of every executable shader BO so
+ * AGX3 USC I-cache / ldshdr_fetch_span prefetch (up to 3x128 B = 384 B) can
+ * never cross into the unmapped 64 KiB VA guard page. */
+#define HK_CODE_TAIL_PAD   4096
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
 
-   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
-    * outside heap->lock so we neither stall concurrent shader uploads nor
-    * discard the active chunk's remaining USC window space. */
-   if (size > HK_CODE_CHUNK_SIZE) {
+   /* Oversized allocations exceed a full chunk's usable range: allocate a
+    * dedicated BO outside heap->lock so we neither stall concurrent shader
+    * uploads nor discard the active chunk's remaining USC window space. */
+   if (size > HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD) {
+      size_t alloc_size = size + HK_CODE_TAIL_PAD;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+         agx_bo_create(&dev->dev, alloc_size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
                        "Shader code");
       if (!bo || !agx_bo_map(bo)) {
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
       }
+      memset((uint8_t *)agx_bo_map(bo) + size, 0, HK_CODE_TAIL_PAD);
       *offset = 0;
       return bo;
    }
 
    simple_mtx_lock(&heap->lock);
    uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (likely(heap->chunk && size <= heap->chunk->size &&
-              at <= heap->chunk->size - size)) {
+   if (likely(heap->chunk &&
+              heap->chunk->size > HK_CODE_TAIL_PAD &&
+              size <= heap->chunk->size - HK_CODE_TAIL_PAD &&
+              at <= heap->chunk->size - HK_CODE_TAIL_PAD - size)) {
       heap->offset = at + size;
       *offset = at;
       struct agx_bo *bo = heap->chunk;
@@ -624,13 +632,18 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
    }
+   memset((uint8_t *)agx_bo_map(new_chunk) +
+             (HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD),
+          0, HK_CODE_TAIL_PAD);
 
    struct agx_bo *drop_bo = NULL;
    struct agx_bo *bo = NULL;
    simple_mtx_lock(&heap->lock);
    at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (heap->chunk && size <= heap->chunk->size &&
-       at <= heap->chunk->size - size) {
+   if (heap->chunk &&
+       heap->chunk->size > HK_CODE_TAIL_PAD &&
+       size <= heap->chunk->size - HK_CODE_TAIL_PAD &&
+       at <= heap->chunk->size - HK_CODE_TAIL_PAD - size) {
       /* Another thread installed a fresh chunk while we were allocating. */
       heap->offset = at + size;
       *offset = at;

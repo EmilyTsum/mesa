@@ -130,6 +130,11 @@ struct hk_image {
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
    struct agx_bo *ax03_shadow;
+
+   /* Bitmask of mip levels whose compression metadata has been initialized to
+    * valid solid-zero state on Gen9/HAL200 / AGX2 chips. Avoids repeating a
+    * CDM metadata clear on every per-frame UNDEFINED -> * discard barrier. */
+   uint32_t compression_meta_init_mips;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

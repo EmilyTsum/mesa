@@ -704,6 +704,21 @@ d3dkmt_wait_pending_va(struct agx_d3dkmt_winsys *ws)
  * GEM_CREATE / GEM_CLOSE.
  * ------------------------------------------------------------------------- */
 static void
+d3dkmt_evict(struct agx_d3dkmt_winsys *ws, agx_kmt_handle allocation)
+{
+   if (!ws->policy.needs_residency || ws->fns.Evict == NULL || allocation == 0)
+      return;
+
+   const agx_kmt_handle list[1] = {allocation};
+   struct agx_kmt_evict ev = {
+      .hDevice = ws->device,
+      .NumAllocations = 1,
+      .AllocationList = list,
+   };
+   (void)ws->fns.Evict(&ev);
+}
+
+static void
 d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
                       const struct agx_d3dkmt_allocation_record *record)
 {
@@ -712,11 +727,15 @@ d3dkmt_destroy_record(struct agx_d3dkmt_winsys *ws,
       return;
 
    /* The outer D3D runtime owns same-process imports. This winsys owns only
-    * the BO wrapper and GPUVA binding, so every unwind/free path must stop
-    * before DestroyAllocation2 (and must not Evict allocations whose residency
-    * and teardown are managed by d3d11/DXGI). */
-   if (record->borrowed)
+    * the BO wrapper, GPUVA binding, and its own MakeResident ref (if taken),
+    * so balance MakeResident with Evict and stop before DestroyAllocation2. */
+   if (record->borrowed) {
+      if (record->made_resident && record->allocation != 0) {
+         (void)d3dkmt_wait_pending_va(ws);
+         d3dkmt_evict(ws, record->allocation);
+      }
       return;
+   }
 
    (void)d3dkmt_wait_pending_va(ws);
 
@@ -1390,6 +1409,7 @@ agx_d3dkmt_bo_import_local_known(struct agx_device *dev,
               (unsigned)allocation, errno);
       return NULL;
    }
+   record.made_resident = true;
 
    enum agx_bo_flags flags = AGX_BO_SHARED | AGX_BO_SHAREABLE;
    if (kmd_flags & (AGXW_ALLOC_PRIMARY | AGXW_ALLOC_DIRECT_SCANOUT))
@@ -1455,6 +1475,7 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
               (unsigned)allocation, errno);
       return NULL;
    }
+   record.made_resident = true;
 
    enum agx_bo_flags flags = AGX_BO_SHARED;
    if (kmd.flags & AGXW_ALLOC_SHAREABLE)
@@ -2213,7 +2234,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
       const bool mapped = bo->_map != NULL;
       const bool shared = (bo->flags & AGX_BO_SHARED) != 0;
       const bool shareable = (bo->flags & AGX_BO_SHAREABLE) != 0;
-      if (mapped || shared || shareable) {
+      if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC)) == 0 &&
+          (mapped || shared || shareable)) {
          if (!d3dkmt_cached_range_push(&ws->cached_writable_cpu,
                                        &ws->cached_writable_cpu_count,
                                        &ws->cached_writable_cpu_cap,
