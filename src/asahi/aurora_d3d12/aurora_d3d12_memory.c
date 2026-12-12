@@ -422,16 +422,42 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
           rdesc->Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
           rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
           rdesc->Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
-      if (bgra_primary) {
-         kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
-         kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY;
-         uint64_t row_bytes = rdesc->Width * 4u;
+      if (rdesc && rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D) {
+         if (bgra_primary) {
+            kmd_flags &= ~AURORA_AGXW_ALLOC_WRITEBACK;
+            kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY;
+         }
+         /* build_vk_image_ci creates ALL primary/row-major 2D textures with
+          * VK_IMAGE_TILING_LINEAR, which Honeykrisp/ail aligns to AIL_CACHELINE
+          * (128 B). Advertise PITCH_ALIGN128 for non-BGRA primaries (e.g.
+          * R8G8B8A8_UNORM, R10G10B10A2_UNORM, R16G16B16A16_FLOAT) too so DWM
+          * (aurora_d3d11 OpenResource) imports the exact same row pitch. */
+         uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
+         if (bpp == 0u)
+            bpp = 4u;
+         uint64_t row_bytes = rdesc->Width * bpp;
          if ((row_bytes & 127u) != 0u) {
             kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
             row_bytes = align_up_u64(row_bytes, 128u);
          }
          byte_size = align_up_u64(row_bytes * rdesc->Height, 65536u);
          heap->size = byte_size;
+      }
+   } else if ((kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) && rdesc &&
+              rdesc->ResourceType == D3D12DDI_RT_TEXTURE2D &&
+              rdesc->Layout == D3D12DDI_TL_ROW_MAJOR) {
+      uint64_t bpp = aurora_d3d12_format_block_bytes(rdesc->Format);
+      if (bpp == 0u)
+         bpp = 4u;
+      uint64_t row_bytes = rdesc->Width * bpp;
+      if ((row_bytes & 127u) != 0u) {
+         kmd_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
+         row_bytes = align_up_u64(row_bytes, 128u);
+         uint64_t min_sz = align_up_u64(row_bytes * rdesc->Height, 65536u);
+         if (byte_size < min_sz) {
+            byte_size = min_sz;
+            heap->size = byte_size;
+         }
       }
    }
    heap->kmd_flags = kmd_flags;
@@ -445,11 +471,14 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
        rdesc->Format > 0 && rdesc->Format <= 0xffffu) {
       uint32_t d3d9_fmt = 21u; /* D3DFMT_A8R8G8B8 */
       if (rdesc->Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
-          rdesc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+          rdesc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+          rdesc->Format == DXGI_FORMAT_R8G8B8A8_TYPELESS)
          d3d9_fmt = 32u;
-      else if (rdesc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+      else if (rdesc->Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+               rdesc->Format == DXGI_FORMAT_R16G16B16A16_TYPELESS)
          d3d9_fmt = 113u;
-      else if (rdesc->Format == DXGI_FORMAT_R10G10B10A2_UNORM)
+      else if (rdesc->Format == DXGI_FORMAT_R10G10B10A2_UNORM ||
+               rdesc->Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
          d3d9_fmt = 31u;
       standard_desc = (AURORA_AGXW_STD_DESC_TAG << 56) |
                       ((uint64_t)(d3d9_fmt & 0xffffu) << 40) |
