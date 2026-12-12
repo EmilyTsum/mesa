@@ -454,14 +454,23 @@ zink_fence_wait_flushed(struct pipe_fence_handle *pfence, uint64_t timeout_ns)
    struct zink_tc_fence *mfence = (struct zink_tc_fence *)pfence;
    if (!mfence)
       return true;
-   int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
-   if (!util_queue_fence_wait_timeout(&mfence->ready, abs_timeout))
+   const int64_t abs_timeout = os_time_get_absolute_timeout(timeout_ns);
+   if (timeout_ns == OS_TIMEOUT_INFINITE) {
+      util_queue_fence_wait(&mfence->ready);
+   } else if (!util_queue_fence_wait_timeout(&mfence->ready, abs_timeout)) {
       return false;
+   }
    struct zink_fence *fence = p_atomic_read(&mfence->fence);
-   if (!fence || fence->completed)
+   if (!fence)
       return true;
    struct zink_batch_state *bs = zink_batch_state(fence);
-   if (batch_state_target_completed(bs, mfence->target_flush_id))
-      return true;
-   return util_queue_fence_wait_timeout(&bs->flush_completed, abs_timeout);
+   mtx_lock(&bs->usage.mtx);
+   while (bs->usage.submit_count == mfence->submit_count && !fence->submitted) {
+      if (!fence_wait_submit(bs, timeout_ns, abs_timeout)) {
+         mtx_unlock(&bs->usage.mtx);
+         return false;
+      }
+   }
+   mtx_unlock(&bs->usage.mtx);
+   return true;
 }
