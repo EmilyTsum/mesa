@@ -18,6 +18,14 @@ project(
   ],
 )
 
+# Temporary paired test build for the hosted ARM64 runner.
+test_deps = [meson.get_compiler('c').find_library('vulkan'), dependency('threads')]
+foreach item : [['borealis-sync', 'borealis_sync.c'], ['borealis-sync-base', 'borealis_sync_base.c']]
+  executable(item[0], 'src/asahi/vulkan/tests/' + item[1],
+             dependencies : test_deps, install : true)
+endforeach
+subdir_done()
+
 project_version = meson.project_version()
 
 if host_machine.system() == 'darwin'
