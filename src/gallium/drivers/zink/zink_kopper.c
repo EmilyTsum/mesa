@@ -398,6 +398,20 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
           */
          cswap->scci.imageExtent.width = w;
          cswap->scci.imageExtent.height = h;
+      } else if (cdt->type == KOPPER_WIN32 &&
+                 (cdt->caps.currentExtent.width == 0 || cdt->caps.currentExtent.height == 0)) {
+         /* Minimized Win32 windows report 0x0 client rects. When recreating an
+          * existing swapchain, defer cleanly with VK_NOT_READY so
+          * is_swapchain_kill() does not permanently destroy the swapchain. */
+         if (cdt->swapchain) {
+            util_queue_fence_destroy(&cswap->present_fence);
+            simple_mtx_destroy(&cswap->lock);
+            free(cswap);
+            *result = VK_NOT_READY;
+            return NULL;
+         }
+         cswap->scci.imageExtent.width = MAX2(w, 1u);
+         cswap->scci.imageExtent.height = MAX2(h, 1u);
       } else {
          cswap->scci.imageExtent.width = cdt->caps.currentExtent.width;
          cswap->scci.imageExtent.height = cdt->caps.currentExtent.height;
@@ -799,6 +813,17 @@ kill_swapchain(struct zink_context *ctx, struct zink_resource *res)
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    /* dead swapchain */
    mesa_loge("zink: swapchain killed %p\n", res);
+#ifdef _WIN32
+   {
+      FILE *f = fopen("C:\\Temp\\wsi_win32_diag.log", "a");
+      if (f) {
+         fprintf(f, "[pid=%lu] zink: kill_swapchain res=%p size=%ux%u\n",
+                 (unsigned long)GetCurrentProcessId(), (void *)res,
+                 res->base.b.width0, res->base.b.height0);
+         fclose(f);
+      }
+   }
+#endif
    zink_batch_reference_resource(ctx, res);
    struct pipe_resource *pres = screen->base.resource_create(&screen->base, &res->base.b);
    zink_resource_object_reference(screen, &res->obj, zink_resource(pres)->obj);
