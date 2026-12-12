@@ -150,19 +150,34 @@ agx_d3dkmt_device_vm_key(const struct agx_device *dev)
 }
 
 bool
-agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size, uint32_t bind_flags)
+agx_d3dkmt_device_bo_alive(struct agx_device *dev, struct agx_bo *bo)
 {
-   (void)vm_key, (void)addr, (void)size, (void)bind_flags;
-   return true;
+   (void)dev, (void)bo;
+   return false;
 }
 
-bool
-agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size)
+int
+agx_d3dkmt_proc_bootstrap_register(uint64_t vm_key, uint64_t addr,
+                                   uint64_t size, uint32_t bind_flags,
+                                   uint64_t token,
+                                   agx_proc_boot_rebind_fn rebind_fn,
+                                   agx_proc_boot_alive_fn alive_fn,
+                                   void *ctx)
 {
-   (void)vm_key, (void)addr, (void)size;
-   return true;
+   (void)vm_key, (void)addr, (void)size, (void)bind_flags, (void)token,
+      (void)alive_fn;
+   return rebind_fn ? rebind_fn(ctx) : -1;
+}
+
+void
+agx_d3dkmt_proc_bootstrap_unregister(uint64_t vm_key, uint64_t addr,
+                                     uint64_t size, uint64_t token,
+                                     agx_proc_boot_rebind_fn unbind_fn,
+                                     void *ctx)
+{
+   (void)vm_key, (void)addr, (void)size, (void)token;
+   if (unbind_fn)
+      (void)unbind_fn(ctx);
 }
 
 void

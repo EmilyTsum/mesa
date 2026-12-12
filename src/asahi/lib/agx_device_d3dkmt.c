@@ -67,8 +67,18 @@ struct agx_d3dkmt_va_lease {
 
 #define AGX_D3DKMT_PROC_VA_MAX 8u
 #define AGX_D3DKMT_PROC_BOOT_MAX 16u
+#define AGX_D3DKMT_PROC_BOOT_CLAIMANTS 128u
 #define AGX_D3DKMT_PROC_SHARED_MAGIC 0x41475856u /* 'AGXV' */
-#define AGX_D3DKMT_PROC_SHARED_VERSION 1u
+#define AGX_D3DKMT_PROC_SHARED_VERSION 2u
+
+struct agx_d3dkmt_proc_boot_claimant {
+   uint32_t in_use;
+   uint32_t pad;
+   uint64_t token;
+   uint64_t rebind_fn;
+   uint64_t alive_fn;
+   uint64_t ctx;
+};
 
 struct agx_d3dkmt_proc_boot_entry {
    uint32_t in_use;
@@ -77,12 +87,15 @@ struct agx_d3dkmt_proc_boot_entry {
    uint64_t addr;
    uint64_t size;
    uint32_t refs;
+   uint32_t active_idx; /* index into claimants[] backing TTBR0, or UINT32_MAX */
+   struct agx_d3dkmt_proc_boot_claimant
+      claimants[AGX_D3DKMT_PROC_BOOT_CLAIMANTS];
 };
 
 /* Process-shared flat POD table mapped via Local\AuroraAgxProcVa_<PID> so
- * independent Mesa DLLs in the same process (e.g. vulkan_asahi.dll and
- * AuroraD3D11.dll under Win32 WSI DXGI) share one WDDM VA reservation lease
- * and fixed bootstrap mapping refcount without cross-DLL function pointers. */
+ * independent Mesa DLLs in the same process (e.g. vulkan_asahi.dll,
+ * AuroraD3D11.dll, and AuroraD3D12.dll) share one WDDM VA reservation lease
+ * and fixed bootstrap PTE ownership/handover across device lifecycles. */
 struct agx_d3dkmt_proc_shared {
    uint32_t magic;
    uint32_t version;
@@ -4591,64 +4604,216 @@ agx_d3dkmt_device_vm_key(const struct agx_device *dev)
 }
 
 bool
-agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size, uint32_t bind_flags)
+agx_d3dkmt_device_bo_alive(struct agx_device *dev, struct agx_bo *bo)
 {
+   if (dev == NULL || bo == NULL || !dev->is_d3dkmt || dev->hdev == NULL ||
+       bo->uapi_handle == 0)
+      return false;
+
+   struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
+   simple_mtx_lock(&ws->lock);
+   bool ok = !ws->device_lost && ws->va_context != 0 && ws->va_fence != 0;
+   simple_mtx_unlock(&ws->lock);
+   if (!ok)
+      return false;
+
+   if (ws->fns.Escape != NULL) {
+      struct agx_d3dkmt_allocation_info info;
+      if (d3dkmt_query_allocation(ws, bo->uapi_handle, &info) != 0)
+         return false;
+   }
+   return true;
+}
+
+int
+agx_d3dkmt_proc_bootstrap_register(uint64_t vm_key, uint64_t addr,
+                                   uint64_t size, uint32_t bind_flags,
+                                   uint64_t token,
+                                   agx_proc_boot_rebind_fn rebind_fn,
+                                   agx_proc_boot_alive_fn alive_fn,
+                                   void *ctx)
+{
+   if (rebind_fn == NULL) {
+      errno = EINVAL;
+      return -1;
+   }
    if (vm_key == 0 || size == 0)
-      return true;
+      return rebind_fn(ctx);
+
    bool used_mutex = false;
    struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
-   int free_idx = -1;
+   struct agx_d3dkmt_proc_boot_entry *e = NULL;
+   int free_entry = -1;
    for (uint32_t i = 0; i < AGX_D3DKMT_PROC_BOOT_MAX; ++i) {
-      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[i];
-      if (e->in_use) {
-         if (e->vm_key == vm_key && e->addr == addr && e->size == size) {
-            e->refs++;
-            d3dkmt_proc_unlock(used_mutex);
-            return false; /* Already bound in this process's TTBR0 */
+      if (tbl->boot[i].in_use) {
+         if (tbl->boot[i].vm_key == vm_key && tbl->boot[i].addr == addr &&
+             tbl->boot[i].size == size) {
+            e = &tbl->boot[i];
+            break;
          }
-      } else if (free_idx < 0) {
-         free_idx = (int)i;
+      } else if (free_entry < 0) {
+         free_entry = (int)i;
       }
    }
-   if (free_idx >= 0) {
-      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[free_idx];
+
+   bool created = false;
+   if (e == NULL) {
+      if (free_entry < 0) {
+         d3dkmt_proc_unlock(used_mutex);
+         return rebind_fn(ctx);
+      }
+      e = &tbl->boot[free_entry];
+      memset(e, 0, sizeof(*e));
       e->in_use = 1u;
+      e->bind_flags = bind_flags;
       e->vm_key = vm_key;
       e->addr = addr;
       e->size = size;
-      e->bind_flags = bind_flags;
-      e->refs = 1u;
+      e->active_idx = UINT32_MAX;
+      created = true;
    }
+
+   int slot = -1;
+   for (uint32_t j = 0; j < AGX_D3DKMT_PROC_BOOT_CLAIMANTS; ++j) {
+      if (e->claimants[j].in_use && e->claimants[j].token == token) {
+         slot = (int)j;
+         break;
+      }
+      if (!e->claimants[j].in_use && slot < 0)
+         slot = (int)j;
+   }
+   if (slot < 0) {
+      if (created)
+         memset(e, 0, sizeof(*e));
+      d3dkmt_proc_unlock(used_mutex);
+      errno = ENOSPC;
+      return -1;
+   }
+
+   /* Check whether an existing active TTBR0 owner is still healthy.
+    * Keeping a healthy owner in place avoids PTE churn, TLB shootdowns, and
+    * cross-DLL overwrite-then-destroy unmaps (e.g. a short-lived D3D11
+    * TextureCooker device unmapping 0x100_0000_0000 out from under a live
+    * D3D12 device in the same process). If the prior owner was TDR-removed or
+    * revoked, take over immediately so the new device gets a valid PTE. */
+   bool need_bind = true;
+   if (e->active_idx < AGX_D3DKMT_PROC_BOOT_CLAIMANTS &&
+       e->claimants[e->active_idx].in_use) {
+      struct agx_d3dkmt_proc_boot_claimant *cur =
+         &e->claimants[e->active_idx];
+      if (cur->token == token) {
+         need_bind = false;
+      } else if (cur->alive_fn != 0) {
+         agx_proc_boot_alive_fn cur_alive =
+            (agx_proc_boot_alive_fn)(uintptr_t)cur->alive_fn;
+         if (cur_alive((void *)(uintptr_t)cur->ctx))
+            need_bind = false;
+      } else {
+         need_bind = false;
+      }
+   }
+
+   if (need_bind) {
+      int ret = rebind_fn(ctx);
+      if (ret != 0) {
+         if (created)
+            memset(e, 0, sizeof(*e));
+         d3dkmt_proc_unlock(used_mutex);
+         return ret;
+      }
+   }
+
+   if (!e->claimants[slot].in_use) {
+      e->claimants[slot] = (struct agx_d3dkmt_proc_boot_claimant){
+         .in_use = 1u,
+         .token = token,
+         .rebind_fn = (uint64_t)(uintptr_t)rebind_fn,
+         .alive_fn = (uint64_t)(uintptr_t)alive_fn,
+         .ctx = (uint64_t)(uintptr_t)ctx,
+      };
+      e->refs++;
+   }
+   if (need_bind)
+      e->active_idx = (uint32_t)slot;
+
    d3dkmt_proc_unlock(used_mutex);
-   return true; /* Caller must bind */
+   return 0;
 }
 
-bool
-agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size)
+void
+agx_d3dkmt_proc_bootstrap_unregister(uint64_t vm_key, uint64_t addr,
+                                     uint64_t size, uint64_t token,
+                                     agx_proc_boot_rebind_fn unbind_fn,
+                                     void *ctx)
 {
-   if (vm_key == 0 || size == 0)
-      return true;
+   if (vm_key == 0 || size == 0) {
+      if (unbind_fn != NULL)
+         (void)unbind_fn(ctx);
+      return;
+   }
+
    bool used_mutex = false;
    struct agx_d3dkmt_proc_shared *tbl = d3dkmt_proc_lock(&used_mutex);
-   bool last = true;
+   struct agx_d3dkmt_proc_boot_entry *e = NULL;
    for (uint32_t i = 0; i < AGX_D3DKMT_PROC_BOOT_MAX; ++i) {
-      struct agx_d3dkmt_proc_boot_entry *e = &tbl->boot[i];
-      if (e->in_use && e->vm_key == vm_key && e->addr == addr &&
-          e->size == size) {
-         if (e->refs > 1u) {
-            e->refs--;
-            last = false;
-         } else {
-            memset(e, 0, sizeof(*e));
-            last = true;
-         }
+      if (tbl->boot[i].in_use && tbl->boot[i].vm_key == vm_key &&
+          tbl->boot[i].addr == addr && tbl->boot[i].size == size) {
+         e = &tbl->boot[i];
          break;
       }
    }
+   if (e == NULL) {
+      d3dkmt_proc_unlock(used_mutex);
+      return;
+   }
+
+   int my_slot = -1;
+   for (uint32_t j = 0; j < AGX_D3DKMT_PROC_BOOT_CLAIMANTS; ++j) {
+      if (e->claimants[j].in_use && e->claimants[j].token == token) {
+         my_slot = (int)j;
+         break;
+      }
+   }
+   if (my_slot < 0) {
+      d3dkmt_proc_unlock(used_mutex);
+      return;
+   }
+
+   bool was_active = (e->active_idx == (uint32_t)my_slot);
+   memset(&e->claimants[my_slot], 0, sizeof(e->claimants[my_slot]));
+   if (e->refs > 0u)
+      e->refs--;
+
+   if (e->refs == 0u) {
+      memset(e, 0, sizeof(*e));
+      if (was_active && unbind_fn != NULL)
+         (void)unbind_fn(ctx);
+      d3dkmt_proc_unlock(used_mutex);
+      return;
+   }
+
+   if (was_active) {
+      /* Hand over the shared TTBR0 PTE to a surviving claimant (across any
+       * DLL in this process) BEFORE returning to the caller that is about to
+       * destroy this allocation. */
+      e->active_idx = UINT32_MAX;
+      bool handed_over = false;
+      for (uint32_t j = 0; j < AGX_D3DKMT_PROC_BOOT_CLAIMANTS; ++j) {
+         if (!e->claimants[j].in_use || e->claimants[j].rebind_fn == 0)
+            continue;
+         agx_proc_boot_rebind_fn succ_rebind =
+            (agx_proc_boot_rebind_fn)(uintptr_t)e->claimants[j].rebind_fn;
+         if (succ_rebind((void *)(uintptr_t)e->claimants[j].ctx) == 0) {
+            e->active_idx = j;
+            handed_over = true;
+            break;
+         }
+      }
+      if (!handed_over && unbind_fn != NULL)
+         (void)unbind_fn(ctx);
+   }
+
    d3dkmt_proc_unlock(used_mutex);
-   return last;
 }
 
 static int
