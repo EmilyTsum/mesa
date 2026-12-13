@@ -9070,7 +9070,7 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
 static void
 hk_lower_atomic64_nir(const struct hk_device *dev, nir_shader *nir)
 {
-   if (!nir || dev->dev.chip != AGX_CHIP_G17P)
+   if (!nir || !agx_chip_has_global_int64_atomics(dev->dev.chip))
       return;
 
    bool progress = false;

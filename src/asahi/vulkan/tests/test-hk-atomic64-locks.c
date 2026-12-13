@@ -101,9 +101,13 @@ main(void)
                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                .pNext = &v12,
             });
-   if (!v12.shaderBufferInt64Atomics || !ia64.shaderImageInt64Atomics) {
-      printf("SKIP: no 64-bit buffer and image atomics\n");
-      return 77;
+   if (!v12.shaderBufferInt64Atomics || !v12.shaderSharedInt64Atomics ||
+       !ia64.shaderImageInt64Atomics) {
+      fprintf(stderr,
+              "missing 64-bit atomic support: buffer=%u shared=%u image=%u\n",
+              v12.shaderBufferInt64Atomics, v12.shaderSharedInt64Atomics,
+              ia64.shaderImageInt64Atomics);
+      return 1;
    }
 
    int failures = 0;
