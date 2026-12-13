@@ -2121,7 +2121,11 @@ should_gpu_blit_copy(struct aurora_device *dev,
     * samplable copies on the GPU instead of stalling + CPU detiling/retiling. */
    if (dst_lvl != 0u || src_lvl != 0u || dst_lyr != 0u || src_lyr != 0u || depth != 1u)
       return false;
-   if (dst->usage == D3D10_DDI_USAGE_STAGING || src->usage == D3D10_DDI_USAGE_STAGING)
+   /* Allow GPU-side blit for 2D STAGING -> DEFAULT uploads (staging textures
+    * already carry PIPE_BIND_SAMPLER_VIEW from build_pipe_template) to avoid
+    * stalling the CPU on in-flight GPU work touching dst. Keep DEFAULT ->
+    * STAGING readbacks on the existing path unless src is shared/scanout. */
+   if (dst->usage == D3D10_DDI_USAGE_STAGING)
       return false;
    return true;
 }
@@ -2313,7 +2317,16 @@ aurora_ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
 
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, src);
-   aurora_flush_pending_clears_for_res_locked(dev, dst);
+   if (dst != src && dst->dim != D3D10DDIRESOURCE_BUFFER &&
+       src->width >= dst->width && src->height >= dst->height &&
+       MAX2(src->mip_levels, 1u) >= MAX2(dst->mip_levels, 1u) &&
+       ((dst->dim == D3D10DDIRESOURCE_TEXTURE3D)
+           ? (src->depth >= dst->depth)
+           : (MAX2(src->array_size, 1u) >= MAX2(dst->array_size, 1u)))) {
+      aurora_cancel_pending_clears_for_res_locked(dev, dst);
+   } else {
+      aurora_flush_pending_clears_for_res_locked(dev, dst);
+   }
    if (dst->dim == D3D10DDIRESOURCE_BUFFER) {
       struct pipe_box box = { .x = 0, .y = 0, .z = 0,
                               .width = (int)MIN2(dst->width, src->width),
@@ -2561,6 +2574,12 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
 
    aurora_lock(dev);
    aurora_flush_pending_clears_for_res_locked(dev, src);
+   if (dst != src && dst->dim != D3D10DDIRESOURCE_BUFFER && !any_ds &&
+       DstX == 0u && DstY == 0u && box.depth == 1 &&
+       (UINT)box.width >= u_minify(dst->width, dst_lvl) &&
+       (UINT)box.height >= u_minify(dst->height, dst_lvl)) {
+      aurora_cancel_pending_clear_subres_locked(dev, dst, false, dst_lvl, dst_lyr);
+   }
    aurora_flush_pending_clears_for_res_locked(dev, dst);
    if (should_gpu_blit_copy(dev, dst, src, dst_lvl, src_lvl, dst_lyr,
                             (UINT)box.z, (UINT)box.depth)) {

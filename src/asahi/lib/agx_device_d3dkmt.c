@@ -1920,6 +1920,33 @@ d3dkmt_va_update_init(struct agx_d3dkmt_winsys *ws)
    return 0;
 }
 
+static uint64_t
+d3dkmt_uop_base_addr(const struct agx_kmt_updategpuva_op *op)
+{
+   switch (op->OperationType) {
+   case AGX_KMT_UPDATEGPUVA_MAP:
+      return op->Map.BaseAddress;
+   case AGX_KMT_UPDATEGPUVA_MAP_PROTECT:
+      return op->MapProtect.BaseAddress;
+   case AGX_KMT_UPDATEGPUVA_UNMAP:
+      return op->Unmap.BaseAddress;
+   case AGX_KMT_UPDATEGPUVA_COPY:
+      return op->Copy.DestAddress;
+   default:
+      return 0;
+   }
+}
+
+static int
+d3dkmt_va_range_index(const struct agx_d3dkmt_winsys *ws, uint64_t addr)
+{
+   for (uint32_t r = 0; r < ws->va_count; ++r) {
+      if (addr >= ws->va[r].base && addr - ws->va[r].base < ws->va[r].size)
+         return (int)r;
+   }
+   return -1;
+}
+
 static int
 d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
                uint32_t count)
@@ -2059,40 +2086,118 @@ d3dkmt_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
       goto out;
    }
    if (ws->device_lost || ws->va_context == 0 || ws->va_fence == 0 ||
-       ws->va_fence_next == UINT64_MAX) {
+       ws->va_fence_next >= UINT64_MAX - (AGX_D3DKMT_MAX_VA_LEASE_RANGES + 2u)) {
       simple_mtx_unlock(&ws->lock);
       errno = ws->device_lost ? EIO : EINVAL;
       goto out;
    }
-   uint64_t fence_value = ws->va_fence_next;
-   uint64_t completion_value = fence_value + 1;
+
+   /* WDDM VidMm requires every operation in a single UpdateGpuVirtualAddress
+    * call to fall within one ReserveGpuVirtualAddress range. Fast path when
+    * all ops share one reservation; otherwise partition by reservation index
+    * (e.g. M5 data heap 0x40.. vs USC shader heap 0x100..) and wait once on
+    * the final fence. */
+   int first_range = d3dkmt_va_range_index(ws, d3dkmt_uop_base_addr(&uops[0]));
+   bool multi_range = false;
+   for (uint32_t i = 1; i < nops; ++i) {
+      if (d3dkmt_va_range_index(ws, d3dkmt_uop_base_addr(&uops[i])) != first_range) {
+         multi_range = true;
+         break;
+      }
+   }
+
+   bool wait_now = has_non_map || ws->va_fence_cpu == NULL;
+   agx_kmt_status st = 0;
+   uint64_t completion_value = 0;
    struct agx_kmt_updategpuva update = {
       .hDevice = ws->device,
       .hContext = ws->va_context,
       .hFenceObject = ws->va_fence,
       .NumOperations = nops,
       .Operations = uops,
-      .FenceValue = fence_value,
+      .FenceValue = ws->va_fence_next,
       .Flags = 1u, /* D3DKMT_UPDATEGPUVIRTUALADDRESS::DoNotWait */
    };
-   bool wait_now = has_non_map || ws->va_fence_cpu == NULL;
-   agx_kmt_status st = ws->fns.UpdateGpuVirtualAddress(&update);
-   if (AGX_KMT_SUCCESS(st)) {
-      ws->va_fence_next = completion_value;
-      /* Always publish completion_value under ws->lock so concurrent submit
-       * threads cannot race ahead of an in-flight UpdateGpuVirtualAddress even
-       * when this thread is about to wait on it synchronously. */
-      __atomic_store_n(&ws->pending_va_fence, completion_value,
-                       __ATOMIC_RELEASE);
-      if (!wait_now) {
-         const uint64_t done = *ws->va_fence_cpu;
-         if (completion_value > done && completion_value - done >= 32u)
-            wait_now = true;
+
+   if (!multi_range) {
+      uint64_t fence_value = ws->va_fence_next;
+      uint64_t next_completion = fence_value + 1;
+      update.FenceValue = fence_value;
+      st = ws->fns.UpdateGpuVirtualAddress(&update);
+      if (AGX_KMT_SUCCESS(st)) {
+         ws->va_fence_next = next_completion;
+         completion_value = next_completion;
+         __atomic_store_n(&ws->pending_va_fence, completion_value,
+                          __ATOMIC_RELEASE);
       }
+   } else {
+      struct agx_kmt_updategpuva_op sub_stack[64];
+      struct agx_kmt_updategpuva_op *sub_ops = sub_stack;
+      if (nops > ARRAY_SIZE(sub_stack)) {
+         sub_ops = malloc((size_t)nops * sizeof(*sub_ops));
+         if (!sub_ops) {
+            simple_mtx_unlock(&ws->lock);
+            errno = ENOMEM;
+            goto out;
+         }
+      }
+      int seen_ranges[AGX_D3DKMT_MAX_VA_LEASE_RANGES + 1];
+      uint32_t num_ranges = 0;
+      for (uint32_t i = 0; i < nops; ++i) {
+         int r = d3dkmt_va_range_index(ws, d3dkmt_uop_base_addr(&uops[i]));
+         bool found = false;
+         for (uint32_t j = 0; j < num_ranges; ++j) {
+            if (seen_ranges[j] == r) {
+               found = true;
+               break;
+            }
+         }
+         if (!found && num_ranges < ARRAY_SIZE(seen_ranges))
+            seen_ranges[num_ranges++] = r;
+      }
+      for (uint32_t ri = 0; ri < num_ranges; ++ri) {
+         uint32_t sub_n = 0;
+         for (uint32_t i = 0; i < nops; ++i) {
+            if (d3dkmt_va_range_index(ws, d3dkmt_uop_base_addr(&uops[i])) ==
+                seen_ranges[ri])
+               sub_ops[sub_n++] = uops[i];
+         }
+         if (sub_n == 0)
+            continue;
+         uint64_t fence_value = ws->va_fence_next;
+         uint64_t next_completion = fence_value + 1;
+         update.NumOperations = sub_n;
+         update.Operations = sub_ops;
+         update.FenceValue = fence_value;
+         st = ws->fns.UpdateGpuVirtualAddress(&update);
+         if (!AGX_KMT_SUCCESS(st))
+            break;
+         ws->va_fence_next = next_completion;
+         completion_value = next_completion;
+         __atomic_store_n(&ws->pending_va_fence, completion_value,
+                          __ATOMIC_RELEASE);
+      }
+      if (sub_ops != sub_stack)
+         free(sub_ops);
+   }
+
+   if (AGX_KMT_SUCCESS(st) && !wait_now && completion_value > 0) {
+      const uint64_t done = *ws->va_fence_cpu;
+      if (completion_value > done && completion_value - done >= 32u)
+         wait_now = true;
    }
    simple_mtx_unlock(&ws->lock);
 
    if (!AGX_KMT_SUCCESS(st)) {
+      /* Preserve Rule A for any earlier range sub-batch that succeeded. */
+      if (wait_now && completion_value > 0 &&
+          (ws->va_fence_cpu == NULL || *ws->va_fence_cpu < completion_value)) {
+         (void)d3dkmt_wait_fence_for(ws,
+                                     has_non_map ? AGX_PERF_WAIT_VA_UNMAP
+                                                 : AGX_PERF_WAIT_VA_MAP,
+                                     ws->va_fence, ws->va_fence_cpu,
+                                     completion_value, AGX_D3DKMT_INFINITE);
+      }
       d3dkmt_log_flushed(
               "D3DKMTUpdateGpuVirtualAddress failed status=0x%08x "
               "device=0x%08x context=0x%08x fence=0x%08x "
@@ -3082,15 +3187,15 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size,
          return NULL;
    }
 
-   if (size <= AIL_PAGESIZE) {
+   if (size <= AGX_D3DKMT_STAGING_SLOT_SIZE) {
       if (ctx->staging_ring == NULL) {
          ctx->staging_ring = agx_bo_create(
-            dev, (size_t)AGX_D3DKMT_STAGING_RING * AIL_PAGESIZE, 0, 0,
-            "D3DKMT cmdbuf ring");
+            dev, (size_t)AGX_D3DKMT_STAGING_RING * AGX_D3DKMT_STAGING_SLOT_SIZE,
+            0, 0, "D3DKMT cmdbuf ring");
          if (ctx->staging_ring == NULL)
             return NULL;
       }
-      *out_offset = (size_t)slot * AIL_PAGESIZE;
+      *out_offset = (size_t)slot * AGX_D3DKMT_STAGING_SLOT_SIZE;
       return ctx->staging_ring;
    }
 
@@ -4074,7 +4179,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
           * whenever any thread is already waiting on one of our out_syncs. */
          const bool flush_now =
             has_waiter || (dctx->defer_hw_cmds >= kick_cmds) ||
-            (dctx->defer_cmdbuf_size >= (AIL_PAGESIZE - 1024u));
+            (dctx->defer_cmdbuf_size >= (AGX_D3DKMT_STAGING_SLOT_SIZE - 1024u));
          if (unlikely(agx_perfstats_on) && flush_now) {
             if (has_waiter)
                p_atomic_inc(&agx_perfstats.defer_waiter);
@@ -5535,8 +5640,8 @@ out:
        * GPU is idle so pipelined submits never trigger mid-frame UpdateGpuVA
        * drains or wraparound fence waits. */
       struct agx_bo *ring = agx_bo_create(
-         dev, (size_t)AGX_D3DKMT_STAGING_RING * AIL_PAGESIZE, 0, 0,
-         "D3DKMT cmdbuf ring");
+         dev, (size_t)AGX_D3DKMT_STAGING_RING * AGX_D3DKMT_STAGING_SLOT_SIZE,
+         0, 0, "D3DKMT cmdbuf ring");
       if (ring != NULL) {
          (void)agx_bo_map(ring);
          simple_mtx_lock(&ws->lock);

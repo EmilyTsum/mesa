@@ -619,6 +619,7 @@ agx_batch_init(struct agx_context *ctx,
    batch->fs_scratch = false;
    batch->cs_scratch = false;
    memset(&batch->g18, 0, sizeof(batch->g18));
+   memset(&batch->g17g_state, 0, sizeof(batch->g17g_state));
    batch->vs_preamble_scratch = 0;
    batch->fs_preamble_scratch = 0;
    batch->cs_preamble_scratch = 0;
@@ -631,10 +632,17 @@ agx_batch_init(struct agx_context *ctx,
    /* We need to emit prim state at the start. Max collides with all. */
    batch->reduced_prim = MESA_PRIM_COUNT;
 
+#ifdef _WIN32
+   if (!dev->is_d3dkmt && !batch->syncobj) {
+      int ret = agx_syncobj_create(screen, 0, &batch->syncobj);
+      assert(!ret && batch->syncobj);
+   }
+#else
    if (!batch->syncobj) {
       int ret = agx_syncobj_create(screen, 0, &batch->syncobj);
       assert(!ret && batch->syncobj);
    }
+#endif
 
    agx_batch_mark_active(batch);
 }
@@ -780,7 +788,14 @@ agx_batch_cleanup(struct agx_context *ctx, struct agx_batch *batch, bool reset)
          }
 
          p_atomic_cmpxchg(&bo->writer,
-                          agx_bo_writer(ctx->queue_id, batch->syncobj), 0);
+                          agx_bo_writer(ctx->queue_id,
+#ifdef _WIN32
+                                        dev->is_d3dkmt ? 1u : batch->syncobj
+#else
+                                        batch->syncobj
+#endif
+                          ),
+                          0);
 
          agx_bo_unreference(dev, bo);
       }
@@ -875,6 +890,44 @@ agx_cleanup_batches(struct agx_context *ctx)
    struct agx_screen *screen = agx_screen(ctx->base.screen);
 
    unsigned i;
+#ifdef _WIN32
+   /* On D3DKMT, all batches advance screen->flush_syncobj monotonically in
+    * FIFO order. Read its CPU-visible monitored fence once without flushing
+    * Wave C deferred work and retire every completed batch in one O(N) pass. */
+   if (screen->dev.is_d3dkmt && screen->flush_syncobj) {
+      bool any_submitted = false;
+      foreach_submitted(ctx, i) {
+         if (!ctx->batches.slots[i].submit_quarantined) {
+            any_submitted = true;
+            break;
+         }
+      }
+      if (!any_submitted)
+         return -1;
+
+      uint64_t done_seq = 0;
+      uint32_t handle = screen->flush_syncobj;
+      if (agx_syncobj_query_flags(screen, &handle, &done_seq, 1,
+                                  AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH) != 0)
+         return -1;
+
+      int freed = -1;
+      foreach_submitted(ctx, i) {
+         struct agx_batch *slot = &ctx->batches.slots[i];
+         if (slot->submit_quarantined)
+            continue;
+         if ((slot->exported_fence &&
+              p_atomic_read(&slot->exported_fence->signaled)) ||
+             (slot->submit_seq != 0 && slot->submit_seq <= done_seq)) {
+            if (freed < 0)
+               freed = (int)i;
+            agx_retire_batch(ctx, slot, true);
+         }
+      }
+      return freed;
+   }
+#endif
+
    unsigned count = 0;
    struct agx_batch *batches[AGX_MAX_BATCHES];
    uint32_t syncobjs[AGX_MAX_BATCHES];
@@ -1811,8 +1864,10 @@ agx_publish_batch_query_state(struct agx_context *ctx, struct agx_batch *batch,
    simple_mtx_lock(&ctx->query_lock);
    ctx->batches.query_state[idx].generation = ctx->batches.generation[idx];
    ctx->batches.query_state[idx].fallback_end_ts = 0;
-   if (!quarantined)
+   if (!quarantined) {
       ctx->batches.query_state[idx].syncobj = batch->syncobj;
+      ctx->batches.query_state[idx].submit_seq = batch->submit_seq;
+   }
    ctx->batches.query_state[idx].submitted = true;
    ctx->batches.query_state[idx].quarantined = quarantined;
    ctx->batches.query_state[idx].has_cdm =
@@ -1935,7 +1990,7 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
        * ctx->syncobj may name this one. A later wait on it would fail as a
        * cancelled dependency, so replace it with a clean signalled fence:
        * the slot's earlier work has completed and this batch ran nothing. */
-      if ((g17 && (refused || g17_refused)) || untouched)
+      if (batch->syncobj && ((g17 && (refused || g17_refused)) || untouched))
          agx_syncobj_signal(screen, &batch->syncobj, 1);
       agx_batch_cleanup(ctx, batch, false);
    } else {
@@ -2951,8 +3006,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
             batch_debug(
                batch, "Waits on inter-context BO @ 0x%" PRIx64 " from queue %u",
                bo->va->addr, queue_id);
-
-            agx_add_sync(syncs, &in_sync_count, agx_bo_writer_syncobj(writer));
+#ifdef _WIN32
+            if (dev->is_d3dkmt) {
+               uint64_t latest = p_atomic_read(&screen->flush_cur_seqid);
+               if (latest > wait_seqid && latest < seqid)
+                  wait_seqid = latest;
+            } else
+#endif
+               agx_add_sync(syncs, &in_sync_count, agx_bo_writer_syncobj(writer));
          }
       }
    }
@@ -3175,6 +3236,34 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
    struct drm_asahi_sync *out_syncs = syncs + in_sync_count;
    assert(in_sync_count + 4 <= sync_capacity);
 
+#ifdef _WIN32
+   const bool late_point = false;
+   unsigned out_sync_count;
+   if (dev->is_d3dkmt) {
+      /* On D3DKMT, batches on a context execute strictly FIFO and advance the
+       * screen's monitored-fence timeline (flush_syncobj). Signaling only the
+       * timeline avoids per-batch binary syncobjs overflowing Wave C's
+       * 31-syncobj cap (sg flushes) and cuts GPU fence signals per flush from
+       * 32 down to 2 (flush_syncobj + ctx->fence). */
+      out_syncs[0] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = screen->flush_syncobj,
+         .timeline_value = seqid,
+      };
+      out_sync_count = 1;
+   } else {
+      out_syncs[0] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+         .handle = batch->syncobj,
+      };
+      out_syncs[1] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = screen->flush_syncobj,
+         .timeline_value = seqid,
+      };
+      out_sync_count = 2;
+   }
+#else
    out_syncs[0] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
       .handle = batch->syncobj,
@@ -3186,15 +3275,6 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       .timeline_value = seqid,
    };
 
-   /* A G17 refusal fills every output with an error fence, and another
-    * context's timeline wait can find it. Add the screen point only once the
-    * kernel has accepted the batch. On Windows D3DKMT, d3dkmt_submit() only
-    * signals out_syncs after D3DKMTSubmitCommand succeeds, so neither
-    * late_point nor the private submit_syncobj publication fence is needed. */
-#ifdef _WIN32
-   const bool late_point = false;
-   unsigned out_sync_count = 2;
-#else
    out_syncs[2] = (struct drm_asahi_sync){
       .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
       .handle = submit_syncobj,
@@ -3771,7 +3851,14 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
                    bo->va->addr, agx_batch_idx(writer));
       }
       assert(writer == batch && "exclusive writer");
-      p_atomic_set(&bo->writer, agx_bo_writer(ctx->queue_id, batch->syncobj));
+      p_atomic_set(&bo->writer,
+                   agx_bo_writer(ctx->queue_id,
+#ifdef _WIN32
+                                 dev->is_d3dkmt ? 1u : batch->syncobj
+#else
+                                 batch->syncobj
+#endif
+                   ));
       batch_debug(batch, "Writes to BO @ 0x%" PRIx64, bo->va->addr);
    }
 
@@ -3785,8 +3872,16 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       }
 
       /* Wait so we can get errors reported back */
-      int ret = agx_syncobj_wait_retry(screen, &batch->syncobj, 1, INT64_MAX,
-                                       0, NULL);
+      int ret;
+#ifdef _WIN32
+      if (dev->is_d3dkmt && screen->flush_syncobj) {
+         uint32_t h = screen->flush_syncobj;
+         uint64_t pt = seqid;
+         ret = agx_syncobj_timeline_wait(screen, &h, &pt, 1, INT64_MAX, 0, NULL);
+      } else
+#endif
+         ret = agx_syncobj_wait_retry(screen, &batch->syncobj, 1, INT64_MAX,
+                                      0, NULL);
       if (ret)
          agx_msg("sync batch wait failed: %s\n", strerror(agx_drm_error(ret)));
 
@@ -3881,7 +3976,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
       agx_batch_mark_submitted(batch);
 
       if (complete) {
-         if ((g17 && (refused || g17_refused)) || untouched)
+         if (batch->syncobj && ((g17 && (refused || g17_refused)) || untouched))
             agx_syncobj_signal(screen, &batch->syncobj, 1);
          agx_batch_cleanup(ctx, batch, false);
       } else {
@@ -4180,20 +4275,30 @@ agx_submit_pending(struct agx_context *ctx)
 #else
    const bool late_point = false;
    struct drm_asahi_sync *out_syncs = syncs + in_sync_count;
-   const unsigned out_sync_count = count + 1;
-   assert(in_sync_count + out_sync_count <= sync_capacity);
+   unsigned out_sync_count;
+   if (dev->is_d3dkmt) {
+      out_syncs[0] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = screen->flush_syncobj,
+         .timeline_value = seqid,
+      };
+      out_sync_count = 1;
+   } else {
+      out_sync_count = count + 1;
+      assert(in_sync_count + out_sync_count <= sync_capacity);
 
-   for (unsigned k = 0; k < count; ++k) {
-      out_syncs[k] = (struct drm_asahi_sync){
-         .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
-         .handle = entries[k].batch->syncobj,
+      for (unsigned k = 0; k < count; ++k) {
+         out_syncs[k] = (struct drm_asahi_sync){
+            .sync_type = DRM_ASAHI_SYNC_SYNCOBJ,
+            .handle = entries[k].batch->syncobj,
+         };
+      }
+      out_syncs[count] = (struct drm_asahi_sync){
+         .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
+         .handle = screen->flush_syncobj,
+         .timeline_value = seqid,
       };
    }
-   out_syncs[count] = (struct drm_asahi_sync){
-      .sync_type = DRM_ASAHI_SYNC_TIMELINE_SYNCOBJ,
-      .handle = screen->flush_syncobj,
-      .timeline_value = seqid,
-   };
 #endif
 
    const bool untracked_submit = in_sync_count > 0 || shared_bo_count > 0 ||
@@ -4380,7 +4485,14 @@ agx_submit_pending(struct agx_context *ctx)
       struct agx_batch *batch = entries[k].batch;
       util_dynarray_foreach(&batch->bo_list.written, struct agx_bo *, entry) {
          struct agx_bo *bo = *entry;
-         p_atomic_set(&bo->writer, agx_bo_writer(ctx->queue_id, batch->syncobj));
+         p_atomic_set(&bo->writer,
+                   agx_bo_writer(ctx->queue_id,
+#ifdef _WIN32
+                                 dev->is_d3dkmt ? 1u : batch->syncobj
+#else
+                                 batch->syncobj
+#endif
+                   ));
          batch_debug(batch, "Writes to BO @ 0x%" PRIx64, bo->va->addr);
       }
 
@@ -4514,6 +4626,18 @@ agx_poll_batch(struct agx_context *ctx, struct agx_batch *batch)
       return true;
 
    struct agx_screen *screen = agx_screen(ctx->base.screen);
+#ifdef _WIN32
+   if (screen->dev.is_d3dkmt && screen->flush_syncobj && batch->submit_seq) {
+      uint32_t handle = screen->flush_syncobj;
+      uint64_t done_seq = 0;
+      if (agx_syncobj_query_flags(screen, &handle, &done_seq, 1,
+                                  AGX_D3DKMT_SYNCOBJ_QUERY_NO_FLUSH) != 0 ||
+          done_seq < batch->submit_seq)
+         return false;
+      agx_retire_batch(ctx, batch, true);
+      return true;
+   }
+#endif
    unsigned wait_flags = 0;
 #ifdef _WIN32
    if (screen->dev.is_d3dkmt)
@@ -4545,9 +4669,21 @@ agx_sync_batch(struct agx_context *ctx, struct agx_batch *batch)
    if (batch->submit_quarantined)
       return;
 
-   assert(batch->syncobj);
-   int ret =
-      agx_syncobj_wait_retry(screen, &batch->syncobj, 1, INT64_MAX, 0, NULL);
+   int ret;
+#ifdef _WIN32
+   if (screen->dev.is_d3dkmt && screen->flush_syncobj && batch->submit_seq) {
+      uint32_t handle = screen->flush_syncobj;
+      uint64_t pt = batch->submit_seq;
+      do {
+         ret = agx_syncobj_timeline_wait(screen, &handle, &pt, 1, INT64_MAX,
+                                         0, NULL);
+      } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+   } else
+#endif
+   {
+      assert(batch->syncobj);
+      ret = agx_syncobj_wait_retry(screen, &batch->syncobj, 1, INT64_MAX, 0, NULL);
+   }
    if (ret) {
       agx_msg("batch sync wait failed (%s); quarantining context resources\n",
               strerror(agx_drm_error(ret)));
