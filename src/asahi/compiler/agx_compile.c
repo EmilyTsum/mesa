@@ -12183,14 +12183,775 @@ agx_calc_stats(agx_context *ctx, const struct util_dynarray *binary,
    }
 }
 
-static bool
-agx_lower_sincos_filter(const nir_instr *instr, UNUSED const void *_)
+struct agx_fp_range {
+   float lo;
+   float hi;
+};
+
+static inline float
+agx_fp_widen_lo(double v)
 {
-   if (instr->type != nir_instr_type_alu)
+   if (v == 0.0)
+      return 0.0f;
+   if (!isfinite(v) || fabs(v) > (double)FLT_MAX)
+      return v < 0.0 ? -INFINITY : INFINITY;
+   float f = (float)v;
+   return ((double)f > v) ? nextafterf(f, -INFINITY) : f;
+}
+
+static inline float
+agx_fp_widen_hi(double v)
+{
+   if (v == 0.0)
+      return 0.0f;
+   if (!isfinite(v) || fabs(v) > (double)FLT_MAX)
+      return v < 0.0 ? -INFINITY : INFINITY;
+   float f = (float)v;
+   return ((double)f < v) ? nextafterf(f, INFINITY) : f;
+}
+
+static struct agx_fp_range
+agx_fp_range_add(struct agx_fp_range a, struct agx_fp_range b)
+{
+   float lo = (isfinite(a.lo) && isfinite(b.lo))
+                 ? agx_fp_widen_lo((double)a.lo + (double)b.lo)
+                 : -INFINITY;
+   float hi = (isfinite(a.hi) && isfinite(b.hi))
+                 ? agx_fp_widen_hi((double)a.hi + (double)b.hi)
+                 : INFINITY;
+   return (struct agx_fp_range){lo, hi};
+}
+
+static struct agx_fp_range
+agx_fp_range_mul(struct agx_fp_range a, struct agx_fp_range b)
+{
+   if ((a.lo == 0.0f && a.hi == 0.0f) || (b.lo == 0.0f && b.hi == 0.0f))
+      return (struct agx_fp_range){0.0f, 0.0f};
+
+   if (isfinite(a.lo) && isfinite(a.hi) && isfinite(b.lo) && isfinite(b.hi)) {
+      double p0 = (double)a.lo * (double)b.lo;
+      double p1 = (double)a.lo * (double)b.hi;
+      double p2 = (double)a.hi * (double)b.lo;
+      double p3 = (double)a.hi * (double)b.hi;
+      double mn = fmin(fmin(p0, p1), fmin(p2, p3));
+      double mx = fmax(fmax(p0, p1), fmax(p2, p3));
+      return (struct agx_fp_range){agx_fp_widen_lo(mn), agx_fp_widen_hi(mx)};
+   }
+
+   /* Handle sign-definite half-bounded products (e.g. fsqrt(x) * 2.0 >= 0). */
+   if (a.lo >= 0.0f && b.lo >= 0.0f) {
+      float lo = (isfinite(a.lo) && isfinite(b.lo))
+                    ? agx_fp_widen_lo((double)a.lo * (double)b.lo)
+                    : 0.0f;
+      return (struct agx_fp_range){lo, INFINITY};
+   }
+   if (a.hi <= 0.0f && b.hi <= 0.0f) {
+      float lo = (isfinite(a.hi) && isfinite(b.hi))
+                    ? agx_fp_widen_lo((double)a.hi * (double)b.hi)
+                    : 0.0f;
+      return (struct agx_fp_range){lo, INFINITY};
+   }
+   if (a.lo >= 0.0f && b.hi <= 0.0f) {
+      float hi = (isfinite(a.lo) && isfinite(b.hi))
+                    ? agx_fp_widen_hi((double)a.lo * (double)b.hi)
+                    : 0.0f;
+      return (struct agx_fp_range){-INFINITY, hi};
+   }
+   if (a.hi <= 0.0f && b.lo >= 0.0f) {
+      float hi = (isfinite(a.hi) && isfinite(b.lo))
+                    ? agx_fp_widen_hi((double)a.hi * (double)b.lo)
+                    : 0.0f;
+      return (struct agx_fp_range){-INFINITY, hi};
+   }
+
+   return (struct agx_fp_range){-INFINITY, INFINITY};
+}
+
+static bool
+agx_match_floor_of(nir_scalar s, nir_scalar x)
+{
+   if (!nir_scalar_is_alu(s))
+      return false;
+   if (nir_scalar_alu_op(s) != nir_op_ffloor)
+      return false;
+   return nir_scalar_equal(nir_scalar_chase_alu_src(s, 0), x);
+}
+
+static bool
+agx_match_neg_floor_of(nir_scalar s, nir_scalar x)
+{
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fneg)
+      return false;
+   return agx_match_floor_of(nir_scalar_chase_alu_src(s, 0), x);
+}
+
+static bool
+agx_scalar_is_const_f32(nir_scalar s, float val)
+{
+   s = nir_scalar_chase_movs(s);
+   return nir_scalar_is_const(s) && s.def->bit_size == 32 &&
+          nir_scalar_as_float(s) == val;
+}
+
+static bool
+agx_scalar_is_fneg_of(nir_scalar s, nir_scalar x)
+{
+   s = nir_scalar_chase_movs(s);
+   x = nir_scalar_chase_movs(x);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_fneg)
+      return false;
+   return nir_scalar_equal(nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0)),
+                           x);
+}
+
+static bool
+agx_match_fsub_scalars(nir_scalar expr, nir_scalar lhs, nir_scalar rhs)
+{
+   expr = nir_scalar_chase_movs(expr);
+   lhs = nir_scalar_chase_movs(lhs);
+   rhs = nir_scalar_chase_movs(rhs);
+   if (!nir_scalar_is_alu(expr))
+      return false;
+   nir_op op = nir_scalar_alu_op(expr);
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 1));
+   if (op == nir_op_fsub)
+      return nir_scalar_equal(s0, lhs) && nir_scalar_equal(s1, rhs);
+   if (op == nir_op_fadd) {
+      return (nir_scalar_equal(s0, lhs) && agx_scalar_is_fneg_of(s1, rhs)) ||
+             (nir_scalar_equal(s1, lhs) && agx_scalar_is_fneg_of(s0, rhs));
+   }
+   return false;
+}
+
+static bool
+agx_match_one_minus(nir_scalar expr, nir_scalar t)
+{
+   expr = nir_scalar_chase_movs(expr);
+   t = nir_scalar_chase_movs(t);
+   if (!nir_scalar_is_alu(expr))
+      return false;
+   nir_op op = nir_scalar_alu_op(expr);
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 1));
+   if (op == nir_op_fsub)
+      return agx_scalar_is_const_f32(s0, 1.0f) && nir_scalar_equal(s1, t);
+   if (op == nir_op_fadd) {
+      return (agx_scalar_is_const_f32(s0, 1.0f) && agx_scalar_is_fneg_of(s1, t)) ||
+             (agx_scalar_is_const_f32(s1, 1.0f) && agx_scalar_is_fneg_of(s0, t));
+   }
+   return false;
+}
+
+static bool
+agx_match_minus_one(nir_scalar expr, nir_scalar t)
+{
+   expr = nir_scalar_chase_movs(expr);
+   t = nir_scalar_chase_movs(t);
+   if (!nir_scalar_is_alu(expr))
+      return false;
+   nir_op op = nir_scalar_alu_op(expr);
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 1));
+   if (op == nir_op_fsub)
+      return nir_scalar_equal(s0, t) && agx_scalar_is_const_f32(s1, 1.0f);
+   if (op == nir_op_fadd) {
+      return (nir_scalar_equal(s0, t) && agx_scalar_is_const_f32(s1, -1.0f)) ||
+             (nir_scalar_equal(s1, t) && agx_scalar_is_const_f32(s0, -1.0f));
+   }
+   return false;
+}
+
+static struct agx_fp_range
+agx_nir_float_range(nir_scalar s, unsigned depth);
+
+/* Check whether `s` represents `1 / denom` for a piecewise-linear ratio, where
+ * `kind == 0` checks `denom = t` (either `inv_t` when `t = frcp(inv_t)` or
+ * `frcp(t)`), `kind == 1` checks `frcp(1.0 - t)`, and `kind == 2` checks
+ * `frcp(t - 1.0)`. */
+static bool
+agx_match_ratio_inv(nir_scalar s, nir_scalar t, nir_scalar inv_t, unsigned kind)
+{
+   s = nir_scalar_chase_movs(s);
+   if (kind == 0 && inv_t.def && nir_scalar_equal(s, inv_t))
+      return true;
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_frcp)
+      return false;
+   nir_scalar arg = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   if (kind == 0)
+      return nir_scalar_equal(arg, t);
+   if (kind == 1)
+      return agx_match_one_minus(arg, t);
+   return agx_match_minus_one(arg, t);
+}
+
+static bool
+agx_match_ratio_num(nir_scalar s, nir_scalar f, nir_scalar t, unsigned kind)
+{
+   s = nir_scalar_chase_movs(s);
+   if (kind == 0)
+      return nir_scalar_equal(s, f);
+   if (kind == 1)
+      return agx_match_fsub_scalars(s, f, t);
+   return agx_match_fsub_scalars(s, t, f);
+}
+
+static bool
+agx_match_ratio_denom(nir_scalar s, nir_scalar t, unsigned kind)
+{
+   s = nir_scalar_chase_movs(s);
+   if (kind == 0)
+      return nir_scalar_equal(s, t);
+   if (kind == 1)
+      return agx_match_one_minus(s, t);
+   return agx_match_minus_one(s, t);
+}
+
+/* Match `a * b` as `scale * (num / denom)` for a ratio proven in [0, 1]. */
+static bool
+agx_match_ratio_prod(nir_scalar a, nir_scalar b, nir_scalar f, nir_scalar t,
+                     nir_scalar inv_t, unsigned kind,
+                     struct agx_fp_range *scale_out, unsigned depth)
+{
+   a = nir_scalar_chase_movs(a);
+   b = nir_scalar_chase_movs(b);
+
+   if ((agx_match_ratio_num(a, f, t, kind) &&
+        agx_match_ratio_inv(b, t, inv_t, kind)) ||
+       (agx_match_ratio_num(b, f, t, kind) &&
+        agx_match_ratio_inv(a, t, inv_t, kind))) {
+      *scale_out = (struct agx_fp_range){1.0f, 1.0f};
+      return true;
+   }
+
+   for (unsigned swap = 0; swap < 2; ++swap) {
+      nir_scalar x = swap ? b : a;
+      nir_scalar y = swap ? a : b;
+
+      /* num * (C * inv) or num * (C / denom) */
+      if (agx_match_ratio_num(x, f, t, kind) && nir_scalar_is_alu(y)) {
+         nir_op yop = nir_scalar_alu_op(y);
+         if (yop == nir_op_fmul) {
+            nir_scalar y0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+            nir_scalar y1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+            nir_scalar c = {NULL, 0};
+            if (agx_match_ratio_inv(y0, t, inv_t, kind))
+               c = y1;
+            else if (agx_match_ratio_inv(y1, t, inv_t, kind))
+               c = y0;
+            if (c.def) {
+               struct agx_fp_range rc = agx_nir_float_range(c, depth + 1);
+               if (isfinite(rc.lo) && isfinite(rc.hi)) {
+                  *scale_out = rc;
+                  return true;
+               }
+            }
+         } else if (yop == nir_op_fdiv) {
+            nir_scalar y0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+            nir_scalar y1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+            if (agx_match_ratio_denom(y1, t, kind)) {
+               struct agx_fp_range rc = agx_nir_float_range(y0, depth + 1);
+               if (isfinite(rc.lo) && isfinite(rc.hi)) {
+                  *scale_out = rc;
+                  return true;
+               }
+            }
+         }
+      }
+
+      /* inv * (C * num) */
+      if (agx_match_ratio_inv(x, t, inv_t, kind) && nir_scalar_is_alu(y) &&
+          nir_scalar_alu_op(y) == nir_op_fmul) {
+         nir_scalar y0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+         nir_scalar y1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+         nir_scalar c = {NULL, 0};
+         if (agx_match_ratio_num(y0, f, t, kind))
+            c = y1;
+         else if (agx_match_ratio_num(y1, f, t, kind))
+            c = y0;
+         if (c.def) {
+            struct agx_fp_range rc = agx_nir_float_range(c, depth + 1);
+            if (isfinite(rc.lo) && isfinite(rc.hi)) {
+               *scale_out = rc;
+               return true;
+            }
+         }
+      }
+
+      /* C * (num * inv) or C * (num / denom) */
+      if (nir_scalar_is_alu(y)) {
+         nir_op yop = nir_scalar_alu_op(y);
+         bool y_is_ratio = false;
+         if (yop == nir_op_fmul) {
+            nir_scalar y0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+            nir_scalar y1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+            y_is_ratio = (agx_match_ratio_num(y0, f, t, kind) &&
+                          agx_match_ratio_inv(y1, t, inv_t, kind)) ||
+                         (agx_match_ratio_num(y1, f, t, kind) &&
+                          agx_match_ratio_inv(y0, t, inv_t, kind));
+         } else if (yop == nir_op_fdiv) {
+            nir_scalar y0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 0));
+            nir_scalar y1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(y, 1));
+            y_is_ratio = agx_match_ratio_num(y0, f, t, kind) &&
+                         agx_match_ratio_denom(y1, t, kind);
+         }
+         if (y_is_ratio) {
+            struct agx_fp_range rc = agx_nir_float_range(x, depth + 1);
+            if (isfinite(rc.lo) && isfinite(rc.hi)) {
+               *scale_out = rc;
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx_match_ratio_expr(nir_scalar expr, nir_scalar f, nir_scalar t,
+                     nir_scalar inv_t, unsigned kind,
+                     struct agx_fp_range *scale_out, unsigned depth)
+{
+   expr = nir_scalar_chase_movs(expr);
+   if (!nir_scalar_is_alu(expr))
+      return false;
+   nir_op op = nir_scalar_alu_op(expr);
+   if (op == nir_op_fmul) {
+      return agx_match_ratio_prod(nir_scalar_chase_alu_src(expr, 0),
+                                  nir_scalar_chase_alu_src(expr, 1), f, t,
+                                  inv_t, kind, scale_out, depth);
+   }
+   if (op == nir_op_fdiv) {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(expr, 1));
+      if (!agx_match_ratio_denom(s1, t, kind))
+         return false;
+      if (agx_match_ratio_num(s0, f, t, kind)) {
+         *scale_out = (struct agx_fp_range){1.0f, 1.0f};
+         return true;
+      }
+      if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == nir_op_fmul) {
+         nir_scalar m0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s0, 0));
+         nir_scalar m1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s0, 1));
+         nir_scalar c = {NULL, 0};
+         if (agx_match_ratio_num(m0, f, t, kind))
+            c = m1;
+         else if (agx_match_ratio_num(m1, f, t, kind))
+            c = m0;
+         if (c.def) {
+            struct agx_fp_range rc = agx_nir_float_range(c, depth + 1);
+            if (isfinite(rc.lo) && isfinite(rc.hi)) {
+               *scale_out = rc;
+               return true;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+agx_match_affine_ratio_arm(nir_scalar arm, nir_scalar f, nir_scalar t,
+                           nir_scalar inv_t, unsigned kind,
+                           struct agx_fp_range *out_rng, unsigned depth)
+{
+   arm = nir_scalar_chase_movs(arm);
+   struct agx_fp_range scale = {0};
+   struct agx_fp_range bias = {0.0f, 0.0f};
+   bool matched = false;
+
+   if (agx_match_ratio_expr(arm, f, t, inv_t, kind, &scale, depth)) {
+      matched = true;
+   } else if (nir_scalar_is_alu(arm)) {
+      nir_op op = nir_scalar_alu_op(arm);
+      if (op == nir_op_ffma) {
+         struct agx_fp_range rb =
+            agx_nir_float_range(nir_scalar_chase_alu_src(arm, 2), depth + 1);
+         if (isfinite(rb.lo) && isfinite(rb.hi) &&
+             agx_match_ratio_prod(nir_scalar_chase_alu_src(arm, 0),
+                                  nir_scalar_chase_alu_src(arm, 1), f, t, inv_t,
+                                  kind, &scale, depth)) {
+            bias = rb;
+            matched = true;
+         }
+      } else if (op == nir_op_fadd || op == nir_op_fsub) {
+         nir_scalar s0 = nir_scalar_chase_alu_src(arm, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(arm, 1);
+         if (agx_match_ratio_expr(s0, f, t, inv_t, kind, &scale, depth)) {
+            struct agx_fp_range rb = agx_nir_float_range(s1, depth + 1);
+            if (isfinite(rb.lo) && isfinite(rb.hi)) {
+               bias = op == nir_op_fsub
+                         ? (struct agx_fp_range){-rb.hi, -rb.lo}
+                         : rb;
+               matched = true;
+            }
+         } else if (op == nir_op_fadd &&
+                    agx_match_ratio_expr(s1, f, t, inv_t, kind, &scale, depth)) {
+            struct agx_fp_range rb = agx_nir_float_range(s0, depth + 1);
+            if (isfinite(rb.lo) && isfinite(rb.hi)) {
+               bias = rb;
+               matched = true;
+            }
+         }
+      }
+   }
+
+   if (!matched)
       return false;
 
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   return alu->op == nir_op_fsin || alu->op == nir_op_fcos;
+   /* The ratio lies in [0, 1] mathematically (up to ~1e-5 frcp rounding). */
+   struct agx_fp_range unit = {0.0f, 1.001f};
+   *out_rng = agx_fp_range_add(agx_fp_range_mul(unit, scale), bias);
+   return isfinite(out_rng->lo) && isfinite(out_rng->hi);
+}
+
+/* Recognize piecewise-linear unit-interval warps such as GGX VNDF azimuth:
+ *   bcsel(f < t,  C1 * (f / t) + B1,  C2 * ((f - t) / (1 - t)) + B2)
+ * where f is proven in [0, 1] and t is arbitrary (typically frcp(1 + k)):
+ *  - When f < t:  t > 0 so 0 <= f / t <= 1.
+ *  - When f >= t: t <= f <= 1 so 0 <= (f - t) / (1 - t) <= 1 (or NaN if t == 1).
+ * Both arms are therefore bounded in B + [0, 1] * C for every finite/infinite
+ * value of t, proving e.g. [0, 2*pi] or [-2*pi, 2*pi] for Tier 2 1-term
+ * Cody-Waite trig lowering. */
+static bool
+agx_bcsel_piecewise_unit_range(nir_scalar s, struct agx_fp_range a_rng,
+                               struct agx_fp_range b_rng,
+                               struct agx_fp_range *out_rng, unsigned depth)
+{
+   nir_scalar cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar arm_t = nir_scalar_chase_alu_src(s, 1);
+   nir_scalar arm_f = nir_scalar_chase_alu_src(s, 2);
+
+   if (nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_inot) {
+      cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+      nir_scalar tmp = arm_t;
+      arm_t = arm_f;
+      arm_f = tmp;
+      struct agx_fp_range tr = a_rng;
+      a_rng = b_rng;
+      b_rng = tr;
+   }
+
+   if (!nir_scalar_is_alu(cond))
+      return false;
+   nir_op cop = nir_scalar_alu_op(cond);
+   if (cop != nir_op_flt && cop != nir_op_fge)
+      return false;
+
+   nir_scalar c0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar c1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   struct agx_fp_range r0 = agx_nir_float_range(c0, depth + 1);
+   struct agx_fp_range r1 = agx_nir_float_range(c1, depth + 1);
+
+   const bool c0_unit = isfinite(r0.lo) && isfinite(r0.hi) &&
+                        r0.lo >= 0.0f && r0.hi <= 1.0f;
+   const bool c1_unit = isfinite(r1.lo) && isfinite(r1.hi) &&
+                        r1.lo >= 0.0f && r1.hi <= 1.0f;
+   if (!c0_unit && !c1_unit)
+      return false;
+
+   nir_scalar f, t, lo_arm, hi_arm;
+   struct agx_fp_range lo_rng, hi_rng;
+   if (c0_unit) {
+      f = c0;
+      t = c1;
+      if (cop == nir_op_flt) {
+         lo_arm = arm_t; lo_rng = a_rng;
+         hi_arm = arm_f; hi_rng = b_rng;
+      } else {
+         hi_arm = arm_t; hi_rng = a_rng;
+         lo_arm = arm_f; lo_rng = b_rng;
+      }
+   } else {
+      f = c1;
+      t = c0;
+      if (cop == nir_op_flt) {
+         hi_arm = arm_t; hi_rng = a_rng;
+         lo_arm = arm_f; lo_rng = b_rng;
+      } else {
+         lo_arm = arm_t; lo_rng = a_rng;
+         hi_arm = arm_f; hi_rng = b_rng;
+      }
+   }
+
+   nir_scalar inv_t = {NULL, 0};
+   if (nir_scalar_is_alu(t) && nir_scalar_alu_op(t) == nir_op_frcp)
+      inv_t = nir_scalar_chase_movs(nir_scalar_chase_alu_src(t, 0));
+
+   bool used_unbounded_inv = false;
+   if (!isfinite(lo_rng.lo) || !isfinite(lo_rng.hi)) {
+      if (!agx_match_affine_ratio_arm(lo_arm, f, t, inv_t, 0, &lo_rng, depth + 1))
+         return false;
+      used_unbounded_inv = inv_t.def != NULL;
+   }
+
+   if (!isfinite(hi_rng.lo) || !isfinite(hi_rng.hi)) {
+      if (!agx_match_affine_ratio_arm(hi_arm, f, t, inv_t, 1, &hi_rng, depth + 1) &&
+          !agx_match_affine_ratio_arm(hi_arm, f, t, inv_t, 2, &hi_rng, depth + 1))
+         return false;
+   }
+
+   struct agx_fp_range res = {fminf(lo_rng.lo, hi_rng.lo),
+                              fmaxf(lo_rng.hi, hi_rng.hi)};
+   /* When t = frcp(s) for unbounded s, huge s can overflow C * s to +-Inf;
+    * Tier 2 (1-term Cody-Waite) maps +-Inf to NaN natively, whereas Tier 1
+    * ([-pi/2, pi/2]) skips Cody-Waite. Keep the range outside Tier 1 unless s
+    * is itself bounded. */
+   if (used_unbounded_inv && fmaxf(fabsf(res.lo), fabsf(res.hi)) <= 1.57079625f) {
+      struct agx_fp_range rs = agx_nir_float_range(inv_t, depth + 1);
+      if (!isfinite(rs.lo) || !isfinite(rs.hi))
+         res.hi = fmaxf(res.hi, 1.6f);
+   }
+
+   *out_rng = res;
+   return true;
+}
+
+/* Lightweight sound float interval analysis: every non-NaN value produced by
+ * `s` lies in [lo, hi] (with +-INFINITY denoting unbounded sides). NaN
+ * propagates natively through fsinc_agx3(r) * r so we only need to bound
+ * finite values and exclude +-Inf whenever isfinite(lo) && isfinite(hi). */
+static struct agx_fp_range
+agx_nir_float_range(nir_scalar s, unsigned depth)
+{
+   const struct agx_fp_range unknown = {-INFINITY, INFINITY};
+   if (depth > 16 || !s.def)
+      return unknown;
+
+   if (nir_scalar_is_const(s)) {
+      if (s.def->bit_size == 32) {
+         float v = nir_scalar_as_float(s);
+         return isfinite(v) ? (struct agx_fp_range){v, v} : unknown;
+      } else if (s.def->bit_size == 16) {
+         float v = _mesa_half_to_float(nir_scalar_as_uint(s));
+         return isfinite(v) ? (struct agx_fp_range){v, v} : unknown;
+      }
+      return unknown;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return unknown;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+   case nir_op_f2f32:
+      return agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      if (isfinite(a.lo) && isfinite(a.hi) && fabsf(a.lo) <= 65504.0f &&
+          fabsf(a.hi) <= 65504.0f) {
+         /* Widen slightly for fp16 rounding (<= 2^-10 relative, 2^-24 abs). */
+         float pad = fmaxf(fabsf(a.lo), fabsf(a.hi)) * 0x1p-9f + 0x1p-14f;
+         return (struct agx_fp_range){a.lo - pad, a.hi + pad};
+      }
+      return unknown;
+   }
+
+   case nir_op_fsat: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      float lo = fmaxf(0.0f, fminf(1.0f, a.lo));
+      float hi = fmaxf(0.0f, fminf(1.0f, a.hi));
+      return (struct agx_fp_range){lo, hi};
+   }
+
+   case nir_op_ffract:
+      /* fract(+-Inf) is NaN; every finite input maps to [0, 1]. */
+      return (struct agx_fp_range){0.0f, 1.0f};
+
+   case nir_op_fsin:
+   case nir_op_fcos:
+   case nir_op_fsin_agx:
+      return (struct agx_fp_range){-1.0f, 1.0f};
+
+   case nir_op_fabs: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      if (a.lo >= 0.0f)
+         return a;
+      if (a.hi <= 0.0f)
+         return (struct agx_fp_range){-a.hi, -a.lo};
+      return (struct agx_fp_range){0.0f, fmaxf(-a.lo, a.hi)};
+   }
+
+   case nir_op_fneg: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return (struct agx_fp_range){-a.hi, -a.lo};
+   }
+
+   case nir_op_fsqrt: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      float lo = (a.lo > 0.0f && isfinite(a.lo))
+                    ? agx_fp_widen_lo(sqrt((double)a.lo))
+                    : 0.0f;
+      float hi = (a.hi >= 0.0f && isfinite(a.hi))
+                    ? agx_fp_widen_hi(sqrt((double)a.hi))
+                    : INFINITY;
+      return (struct agx_fp_range){lo, hi};
+   }
+
+   case nir_op_fmin:
+   case nir_op_fmin_agx: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      struct agx_fp_range b =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 1), depth + 1);
+      return (struct agx_fp_range){fminf(a.lo, b.lo), fminf(a.hi, b.hi)};
+   }
+
+   case nir_op_fmax:
+   case nir_op_fmax_agx: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      struct agx_fp_range b =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 1), depth + 1);
+      return (struct agx_fp_range){fmaxf(a.lo, b.lo), fmaxf(a.hi, b.hi)};
+   }
+
+   case nir_op_fadd: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      /* Recognize lowered fract: x + (-floor(x)) in [0, 1] (NaN on +-Inf). */
+      if (agx_match_neg_floor_of(s1, s0) || agx_match_neg_floor_of(s0, s1))
+         return (struct agx_fp_range){0.0f, 1.0f};
+      return agx_fp_range_add(agx_nir_float_range(s0, depth + 1),
+                              agx_nir_float_range(s1, depth + 1));
+   }
+
+   case nir_op_fsub: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      /* Recognize lowered fract: x - floor(x) in [0, 1] (NaN on +-Inf). */
+      if (agx_match_floor_of(s1, s0))
+         return (struct agx_fp_range){0.0f, 1.0f};
+      struct agx_fp_range b = agx_nir_float_range(s1, depth + 1);
+      return agx_fp_range_add(agx_nir_float_range(s0, depth + 1),
+                              (struct agx_fp_range){-b.hi, -b.lo});
+   }
+
+   case nir_op_fmul: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_equal(s0, s1)) {
+         struct agx_fp_range a = agx_nir_float_range(s0, depth + 1);
+         if (isfinite(a.lo) && isfinite(a.hi)) {
+            float m = fmaxf(fabsf(a.lo), fabsf(a.hi));
+            float lo = (a.lo <= 0.0f && a.hi >= 0.0f)
+                          ? 0.0f
+                          : agx_fp_widen_lo(
+                               (double)fminf(fabsf(a.lo), fabsf(a.hi)) *
+                               (double)fminf(fabsf(a.lo), fabsf(a.hi)));
+            return (struct agx_fp_range){lo,
+                                         agx_fp_widen_hi((double)m * (double)m)};
+         }
+         return (struct agx_fp_range){0.0f, INFINITY};
+      }
+      return agx_fp_range_mul(agx_nir_float_range(s0, depth + 1),
+                              agx_nir_float_range(s1, depth + 1));
+   }
+
+   case nir_op_ffma: {
+      struct agx_fp_range p =
+         agx_fp_range_mul(agx_nir_float_range(nir_scalar_chase_alu_src(s, 0),
+                                              depth + 1),
+                          agx_nir_float_range(nir_scalar_chase_alu_src(s, 1),
+                                              depth + 1));
+      return agx_fp_range_add(
+         p, agx_nir_float_range(nir_scalar_chase_alu_src(s, 2), depth + 1));
+   }
+
+   case nir_op_frcp: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      if (a.lo > 0.0f) {
+         float lo = isfinite(a.hi) ? agx_fp_widen_lo(1.0 / (double)a.hi) : 0.0f;
+         float hi = agx_fp_widen_hi(1.0 / (double)a.lo);
+         return (struct agx_fp_range){lo, hi};
+      }
+      if (a.hi < 0.0f) {
+         float lo = agx_fp_widen_lo(1.0 / (double)a.hi);
+         float hi = isfinite(a.lo) ? agx_fp_widen_hi(1.0 / (double)a.lo) : 0.0f;
+         return (struct agx_fp_range){lo, hi};
+      }
+      return unknown;
+   }
+
+   case nir_op_bcsel: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 1), depth + 1);
+      struct agx_fp_range b =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 2), depth + 1);
+      if (isfinite(a.lo) && isfinite(a.hi) && isfinite(b.lo) && isfinite(b.hi))
+         return (struct agx_fp_range){fminf(a.lo, b.lo), fmaxf(a.hi, b.hi)};
+      struct agx_fp_range pw;
+      if (agx_bcsel_piecewise_unit_range(s, a, b, &pw, depth))
+         return pw;
+      return (struct agx_fp_range){fminf(a.lo, b.lo), fmaxf(a.hi, b.hi)};
+   }
+
+   case nir_op_u2f32:
+   case nir_op_u2f16: {
+      unsigned src_bits = nir_scalar_chase_alu_src(s, 0).def->bit_size;
+      float hi = src_bits <= 8 ? 255.0f
+                 : src_bits <= 16 ? 65535.0f
+                                  : INFINITY;
+      return (struct agx_fp_range){0.0f, hi};
+   }
+
+   case nir_op_i2f32:
+   case nir_op_i2f16: {
+      unsigned src_bits = nir_scalar_chase_alu_src(s, 0).def->bit_size;
+      if (src_bits <= 8)
+         return (struct agx_fp_range){-128.0f, 127.0f};
+      if (src_bits <= 16)
+         return (struct agx_fp_range){-32768.0f, 32767.0f};
+      return unknown;
+   }
+
+   case nir_op_ffloor: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return (struct agx_fp_range){isfinite(a.lo) ? floorf(a.lo) : -INFINITY,
+                                   isfinite(a.hi) ? floorf(a.hi) : INFINITY};
+   }
+
+   case nir_op_fceil: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return (struct agx_fp_range){isfinite(a.lo) ? ceilf(a.lo) : -INFINITY,
+                                   isfinite(a.hi) ? ceilf(a.hi) : INFINITY};
+   }
+
+   case nir_op_ftrunc: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      return (struct agx_fp_range){isfinite(a.lo) ? truncf(a.lo) : -INFINITY,
+                                   isfinite(a.hi) ? truncf(a.hi) : INFINITY};
+   }
+
+   case nir_op_fexp2: {
+      struct agx_fp_range a =
+         agx_nir_float_range(nir_scalar_chase_alu_src(s, 0), depth + 1);
+      float lo = (a.lo > -150.0f && isfinite(a.lo))
+                    ? agx_fp_widen_lo(exp2((double)a.lo))
+                    : 0.0f;
+      float hi = (a.hi < 127.0f && isfinite(a.hi))
+                    ? agx_fp_widen_hi(exp2((double)a.hi))
+                    : INFINITY;
+      return (struct agx_fp_range){lo, hi};
+   }
+
+   default:
+      return unknown;
+   }
 }
 
 /* Sine and cosine are implemented via the sin_pt_1 and sin_pt_2 opcodes for
@@ -12203,106 +12964,256 @@ agx_lower_sincos_filter(const nir_instr *instr, UNUSED const void *_)
  */
 
 static nir_def *
-agx_lower_sincos_impl(struct nir_builder *b, nir_instr *instr, void *data)
+agx_lower_sincos_agx3_select(nir_builder *b, unsigned native, bool cosine,
+                             nir_def *quadrant, nir_def *r, nir_def *complement,
+                             nir_def *odd, nir_def *negative)
 {
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   nir_def *x = nir_mov_alu(b, alu->src[0], 1);
+   nir_def *q;
+   if (native == 2) {
+      q = nir_bcsel(b, odd, cosine ? nir_fneg(b, r) : complement,
+                    cosine ? complement : r);
+      q = nir_bcsel(b, negative, nir_fneg(b, q), q);
+   } else {
+      q = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 1),
+                                  cosine ? nir_fneg(b, r) : complement,
+                                  cosine ? complement : r);
+      q = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 2),
+                                  nir_fneg(b, q), q);
+   }
+   return nir_fmul(b, nir_fsinc_agx3(b, q), q);
+}
 
-   if ((uintptr_t)data && x->bit_size <= 32) {
-      /* Native G17P sin/cos use three non-overlapping pieces of 2/pi.
-       * The magic rounding add retains the quadrant in its low two bits.
-       * Keep the explicit FMAs and subtraction order, including low pieces.
-       * Native trig-fast text hashes are retained with the focused tests. */
-      const unsigned bits = x->bit_size;
-      const uint32_t saved_ctrl = b->fp_math_ctrl;
-      b->fp_math_ctrl = nir_fp_no_fast_math;
-      x = nir_f2f32(b, x);
-      nir_def *hi = nir_imm_float(b, uif(0x3f22f983));
+static void
+agx_lower_sincos_agx3_pair(nir_builder *b, nir_alu_instr *first,
+                           nir_alu_instr *partner, unsigned native,
+                           nir_def **sin_out, nir_def **cos_out)
+{
+   const unsigned bits = first->def.bit_size;
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   const nir_scalar x_scalar =
+      nir_get_scalar(first->src[0].src.ssa, first->src[0].swizzle[0]);
+   const struct agx_fp_range rng = agx_nir_float_range(x_scalar, 0);
+   const bool finite = isfinite(rng.lo) && isfinite(rng.hi);
+   const float max_abs = finite ? fmaxf(fabsf(rng.lo), fabsf(rng.hi)) : INFINITY;
+
+   const bool need_sin = first->op == nir_op_fsin ||
+                         (partner && partner->op == nir_op_fsin);
+   const bool need_cos = first->op == nir_op_fcos ||
+                         (partner && partner->op == nir_op_fcos);
+   const nir_alu_instr *sin_alu =
+      first->op == nir_op_fsin ? first : (partner && partner->op == nir_op_fsin ? partner : NULL);
+   const bool denorm_ftz_32 =
+      bits == 32 &&
+      nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode,
+                                  32);
+   const bool denorm_preserve_32 =
+      bits == 32 &&
+      nir_is_denorm_preserve(b->shader->info.float_controls_execution_mode, 32);
+   const bool sin_preserve_sz =
+      sin_alu && (sin_alu->fp_math_ctrl & nir_fp_preserve_signed_zero);
+
+   nir_def *x = nir_f2f32(b, nir_mov_alu(b, first->src[0], 1));
+   nir_def *hi = nir_imm_float(b, uif(0x3f22f983));
+
+   nir_def *sin_res = NULL;
+   nir_def *cos_res = NULL;
+
+   /* Tier 1: Statically proven single-quadrant input in [-pi/2, pi/2].
+    * r = x * (2/pi) lies strictly in [-1, 1], so fsinc_agx3(r) * r evaluates
+    * sin(x) directly (< 1 ULP, preserves +-0.0 and NaN, flushes denorms under
+    * FTZ) and cos(x) = fsinc_agx3(1 - |r|) * (1 - |r|) (< 2 ULP). */
+   if (finite && max_abs <= 1.57079625f) {
+      nir_def *s = nir_fmul(b, x, hi);
+      if (need_sin) {
+         sin_res = nir_fmul(b, nir_fsinc_agx3(b, s), s);
+         if (denorm_preserve_32 && rng.lo <= 0x1p-12f && rng.hi >= -0x1p-12f) {
+            sin_res = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-12f),
+                                x, sin_res);
+         }
+      }
+      if (need_cos) {
+         nir_def *abs_s = (rng.lo >= 0.0f) ? s : nir_fabs(b, s);
+         nir_def *c = nir_fsub(b, nir_imm_float(b, 1.0f), abs_s);
+         cos_res = nir_fmul(b, nir_fsinc_agx3(b, c), c);
+      }
+   } else {
+      /* Tier 2 (|x| <= 16*pi): 1-term Cody-Waite has max error < 2.1e-6
+       * (0.004 * Vulkan's 2^-11 tolerance) and skips inf / >2^21*pi guards.
+       * Tier 3 (|x| <= 65536): 2-term Cody-Waite has < 1 ULP error and skips
+       * the 3rd term and inf / >2^21*pi guards.
+       * Tier 4 (unbounded): full 3-term Cody-Waite + small-angle + inf/range
+       * guards, still shared once across a same-block sin/cos pair. */
+      const bool cw_1term = finite && max_abs <= 50.26548f;
+      const bool cw_2term = !cw_1term && finite && max_abs <= 65536.0f;
+      const bool bounded_finite = cw_1term || cw_2term;
+
       nir_def *magic = nir_imm_float(b, uif(0x4b400000));
       nir_def *quadrant = nir_ffma(b, x, hi, magic);
       nir_def *r = nir_ffma(b, x, hi, nir_fsub(b, magic, quadrant));
-      r = nir_ffma(b, x, nir_imm_float(b, uif(0x32dc9c88)), r);
-      r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
+      if (!cw_1term)
+         r = nir_ffma(b, x, nir_imm_float(b, uif(0x32dc9c88)), r);
+      if (!bounded_finite)
+         r = nir_ffma(b, x, nir_imm_float(b, uif(0x25a94fe1)), r);
       nir_def *complement = nir_fsub(b, nir_imm_float(b, 1), nir_fabs(b, r));
-      const bool cosine = alu->op == nir_op_fcos;
-      if ((uintptr_t)data == 2) {
-         nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0);
-         nir_def *negative = nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0);
-         r = nir_bcsel(b, odd, cosine ? nir_fneg(b, r) : complement,
-                       cosine ? complement : r);
-         r = nir_bcsel(b, negative, nir_fneg(b, r), r);
-      } else {
-         r = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 1),
-                                 cosine ? nir_fneg(b, r) : complement,
-                                 cosine ? complement : r);
-         r = nir_bittest_select_agx3(b, quadrant, nir_imm_int(b, 2),
-                                 nir_fneg(b, r), r);
+
+      nir_def *odd = NULL, *negative = NULL;
+      if (native == 2) {
+         odd = nir_ine_imm(b, nir_iand_imm(b, quadrant, 1), 0);
+         negative = nir_ine_imm(b, nir_iand_imm(b, quadrant, 2), 0);
       }
-      nir_def *result = nir_fmul(b, nir_fsinc_agx3(b, r), r);
-      nir_def *small = cosine ? nir_imm_float(b, 1) : x;
 
-      /* sin x ~= x near zero, but handing the argument back verbatim performs
-       * no arithmetic, so nothing ever flushes it.  Every fp32 denormal is far
-       * below this threshold, so under DenormFlushToZero the passthrough
-       * returns the very denormal the execution mode promises to flush --
-       * dEQP-VK.spirv_assembly.instruction.compute.float_controls.fp32
-       * .input_args.sin_denorm_flush_to_zero and its _vert/_frag twins.
-       * Cosine is immune because its small-angle value is the constant 1.0.
-       *
-       * Canonicalize instead of selecting zero: sin x ~= x is a real
-       * approximation for normal small arguments and must be kept.  NIR drops
-       * the canonicalize when the mode is off, or when a consumer would flush
-       * the value anyway, and lowers what is left to a multiply by one, which
-       * the ALU flushes like any other arithmetic.
-       *
-       * This flushes at fp32.  A 16-bit sine is widened from fp16 above and
-       * narrowed back to fp16 below, where agx_nir_lower_fp16_ftz() flushes
-       * both the f2f32 input and the f2f16 output under DenormFlushToZero(16).
-       */
-      if (!cosine && bits == 32 &&
-          nir_is_denorm_flush_to_zero(
-             b->shader->info.float_controls_execution_mode, 32))
-         small = nir_fcanonicalize(b, small);
+      if (need_sin)
+         sin_res = agx_lower_sincos_agx3_select(b, native, false, quadrant, r,
+                                                complement, odd, negative);
+      if (need_cos)
+         cos_res = agx_lower_sincos_agx3_select(b, native, true, quadrant, r,
+                                                complement, odd, negative);
 
-      result = nir_bcsel(b, nir_flt_imm(b, nir_fabs(b, x), 0x1p-12f),
-                        small, result);
-      /* Past the range the three-piece reduction can resolve there is no
-       * quadrant left to recover and Apple's sequence answers zero.  An
-       * infinite argument is not merely a large finite one: sin and cos of
-       * an infinity are NaN, and a shader compiled without the NotInf or
-       * NotNaN fast-math decorations is entitled to that NaN.  Separate the
-       * two with an exact equality against infinity rather than letting the
-       * range test fold them together.  A NaN argument never reaches this
-       * select -- the comparison is false for it and the reduction above
-       * already propagates it. */
-      nir_def *magnitude = nir_fabs(b, x);
-      nir_def *out_of_range =
-         nir_flt(b, nir_imm_float(b, uif(0x4ac90fdb)), magnitude);
-      nir_def *out_of_range_value =
-         nir_bcsel(b, nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000))),
-                   nir_imm_float(b, uif(0x7fc00000)), nir_imm_float(b, 0));
-      result = nir_bcsel(b, out_of_range, out_of_range_value, result);
-      if (bits != 32)
-         result = nir_f2fN(b, result, bits);
-      b->fp_math_ctrl = saved_ctrl;
-      return result;
+      const bool zero_in_range =
+         !finite || (rng.lo <= 0x1p-12f && rng.hi >= -0x1p-12f);
+      const bool need_small_sin =
+         need_sin &&
+         (!bounded_finite ||
+          (zero_in_range &&
+           (denorm_preserve_32 || (rng.lo <= 0.0f && sin_preserve_sz))));
+      const bool need_small_cos = need_cos && !bounded_finite;
+
+      nir_def *magnitude = NULL;
+      if (need_small_sin || need_small_cos || !bounded_finite)
+         magnitude = nir_fabs(b, x);
+
+      if (need_small_sin || need_small_cos) {
+         nir_def *is_small = nir_flt_imm(b, magnitude, 0x1p-12f);
+         if (need_small_sin) {
+            /* Under DenormFlushToZero, canonicalize the passthrough so fp32
+             * denormals are flushed instead of returned verbatim. */
+            nir_def *small = denorm_ftz_32 ? nir_fcanonicalize(b, x) : x;
+            sin_res = nir_bcsel(b, is_small, small, sin_res);
+         }
+         if (need_small_cos) {
+            cos_res = nir_bcsel(b, is_small, nir_imm_float(b, 1), cos_res);
+         }
+      }
+
+      if (!bounded_finite) {
+         /* Past the range the three-piece reduction can resolve there is no
+          * quadrant left to recover and Apple's sequence answers zero. An
+          * infinite argument must still yield NaN. */
+         nir_def *out_of_range =
+            nir_flt(b, nir_imm_float(b, uif(0x4ac90fdb)), magnitude);
+         nir_def *out_of_range_value =
+            nir_bcsel(b, nir_feq(b, magnitude, nir_imm_float(b, uif(0x7f800000))),
+                      nir_imm_float(b, uif(0x7fc00000)), nir_imm_float(b, 0));
+         if (need_sin)
+            sin_res = nir_bcsel(b, out_of_range, out_of_range_value, sin_res);
+         if (need_cos)
+            cos_res = nir_bcsel(b, out_of_range, out_of_range_value, cos_res);
+      }
    }
 
-   nir_def *turns = nir_fmul_imm(b, x, M_1_PI * 0.5f);
+   if (bits != 32) {
+      if (sin_res)
+         sin_res = nir_f2fN(b, sin_res, bits);
+      if (cos_res)
+         cos_res = nir_f2fN(b, cos_res, bits);
+   }
 
-   if (alu->op == nir_op_fcos)
-      turns = nir_fadd_imm(b, turns, 0.25f);
-
-   nir_def *quadrants = nir_fmul_imm(b, nir_ffract(b, turns), 4.0);
-   return nir_fsin_agx(b, quadrants);
+   b->fp_math_ctrl = saved_ctrl;
+   *sin_out = sin_res;
+   *cos_out = cos_res;
 }
 
 static bool
 agx_lower_sincos(nir_shader *shader, unsigned native)
 {
-   return nir_shader_lower_instructions(shader, agx_lower_sincos_filter,
-                                        agx_lower_sincos_impl,
-                                        (void *)(uintptr_t)native);
+   bool progress = false;
+   nir_shader_clear_pass_flags(shader);
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->pass_flags) {
+               nir_instr_remove(instr);
+               continue;
+            }
+            if (instr->type != nir_instr_type_alu)
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fsin && alu->op != nir_op_fcos)
+               continue;
+
+            b.cursor = nir_before_instr(instr);
+
+            if (native && alu->def.bit_size <= 32 &&
+                alu->def.num_components == 1) {
+               /* Combine a same-block sin/cos partner on the same scalar
+                * argument so range reduction is emitted once instead of twice. */
+               const nir_op partner_op =
+                  alu->op == nir_op_fsin ? nir_op_fcos : nir_op_fsin;
+               const nir_scalar key =
+                  nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+               nir_alu_instr *partner = NULL;
+
+               for (nir_instr *next = nir_instr_next(instr); next;
+                    next = nir_instr_next(next)) {
+                  if (next->pass_flags || next->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *cand = nir_instr_as_alu(next);
+                  if (cand->op == partner_op &&
+                      cand->def.bit_size == alu->def.bit_size &&
+                      cand->def.num_components == 1 &&
+                      nir_scalar_equal(
+                         nir_get_scalar(cand->src[0].src.ssa,
+                                        cand->src[0].swizzle[0]),
+                         key)) {
+                     partner = cand;
+                     break;
+                  }
+               }
+
+               nir_def *sin_res = NULL, *cos_res = NULL;
+               agx_lower_sincos_agx3_pair(&b, alu, partner, native,
+                                          &sin_res, &cos_res);
+               nir_def_rewrite_uses(&alu->def,
+                                    alu->op == nir_op_fsin ? sin_res : cos_res);
+               if (partner) {
+                  nir_def_rewrite_uses(
+                     &partner->def,
+                     partner->op == nir_op_fsin ? sin_res : cos_res);
+                  partner->instr.pass_flags = 1;
+               }
+               nir_instr_remove(instr);
+               impl_progress = true;
+               continue;
+            }
+
+            nir_def *x = nir_mov_alu(&b, alu->src[0], 1);
+            nir_def *turns = nir_fmul_imm(&b, x, M_1_PI * 0.5f);
+            if (alu->op == nir_op_fcos)
+               turns = nir_fadd_imm(&b, turns, 0.25f);
+            nir_def *quadrants = nir_fmul_imm(&b, nir_ffract(&b, turns), 4.0);
+            nir_def *res = nir_fsin_agx(&b, quadrants);
+            nir_def_rewrite_uses(&alu->def, res);
+            nir_instr_remove(instr);
+            impl_progress = true;
+         }
+      }
+
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
+
+   return progress;
 }
 
 static bool

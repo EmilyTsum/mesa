@@ -920,6 +920,7 @@ if with_tests
          'test/test-sampled-compute-register-cap.cpp',
          'test/test-uniform-remat.cpp',
          'test/test-lower-pseudo.cpp',
+         'test/test-agx3-trig-range.cpp',
          'test/test-lower-parallel-copy.cpp',
          'test/test-lower-spill.cpp',
          'test/test-repair-ssa.cpp',
