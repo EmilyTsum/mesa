@@ -1642,7 +1642,8 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
 
 static bool
 hk_explicit_range_append(struct util_dynarray *ranges, uint64_t addr,
-                         uint64_t size)
+                         uint64_t size, uint64_t bo_va, uint64_t bo_end,
+                         bool explicit_sync)
 {
    if (!addr || !size || size > UINT64_MAX - addr)
       return true;
@@ -1653,40 +1654,53 @@ hk_explicit_range_append(struct util_dynarray *ranges, uint64_t addr,
       return false;
    const uint64_t end = (raw_end + page_mask) & ~page_mask;
    const uint64_t aligned_size = end - start;
+   const bool valid_bo = bo_end > bo_va && bo_va <= start && bo_end >= end;
+   const uint64_t norm_bo_va = valid_bo ? (bo_va & ~page_mask) : start;
+   const uint64_t norm_bo_end =
+      valid_bo ? ((bo_end + page_mask) & ~page_mask) : end;
 
    const unsigned n =
-      util_dynarray_num_elements(ranges, struct agx_primary_write_range);
+      util_dynarray_num_elements(ranges, struct agx_cpu_read_range);
    if (n > 0) {
-      struct agx_primary_write_range *prev =
-         util_dynarray_element(ranges, struct agx_primary_write_range, n - 1);
+      struct agx_cpu_read_range *prev =
+         util_dynarray_element(ranges, struct agx_cpu_read_range, n - 1);
       const uint64_t pstart = prev->address;
       const uint64_t pend = pstart + prev->size;
       if (start <= pend && end >= pstart) {
          const uint64_t mstart = MIN2(pstart, start);
          const uint64_t mend = MAX2(pend, end);
+         const bool same_bo =
+            prev->bo_end > prev->bo_va && prev->bo_va == norm_bo_va &&
+            prev->bo_end == norm_bo_end;
          prev->address = mstart;
          prev->size = mend - mstart;
+         prev->bo_va = same_bo ? norm_bo_va : mstart;
+         prev->bo_end = same_bo ? norm_bo_end : mend;
+         prev->explicit_sync = prev->explicit_sync || explicit_sync;
          return true;
       }
    }
 
-   struct agx_primary_write_range *slot =
-      util_dynarray_grow(ranges, struct agx_primary_write_range, 1);
+   struct agx_cpu_read_range *slot =
+      util_dynarray_grow(ranges, struct agx_cpu_read_range, 1);
    if (unlikely(!slot))
       return false;
-   *slot = (struct agx_primary_write_range){
+   *slot = (struct agx_cpu_read_range){
       .address = start,
       .size = aligned_size,
+      .bo_va = norm_bo_va,
+      .bo_end = norm_bo_end,
+      .explicit_sync = explicit_sync,
    };
    return true;
 }
 
 /* Collect the exact page-aligned GPU VA ranges written by this command buffer
  * into AGX_BO_EXPLICIT_CPU_SYNC command memory (streams, root descriptors, USC
- * uploads, VDM slabs, Ioto arenas) so the D3DKMT winsys can pass them in v6
- * read_ranges without KMD resyncing idle pooled command BOs on every submit.
- * Returns false on allocation failure so the caller falls back cleanly to a
- * full explicit-sync sweep for this submission. */
+ * uploads, VDM slabs, Ioto arenas) and main pool uploads so the D3DKMT winsys
+ * can pass them in v6 read_ranges without KMD resyncing idle pooled command BOs
+ * on every submit. Returns false on allocation failure so the caller falls back
+ * cleanly to a full explicit-sync sweep for this submission. */
 bool
 hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
                                           struct util_dynarray *ranges)
@@ -1694,22 +1708,33 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
    if (!cmd || !ranges)
       return true;
 
-   const struct hk_uploader *const uploaders[3] = {
+   const struct hk_uploader *const uploaders[4] = {
       &cmd->uploader.streams,
       &cmd->uploader.root,
       &cmd->uploader.usc,
+      &cmd->uploader.main,
    };
    for (unsigned u = 0; u < ARRAY_SIZE(uploaders); ++u) {
       const struct hk_uploader *up = uploaders[u];
+      const bool require_explicit = (up != &cmd->uploader.main);
       if (!up->bos.next)
          continue;
       list_for_each_entry(const struct hk_cmd_bo, bo, &up->bos, link) {
-         if (bo->bo && !(bo->bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
+         const struct agx_bo *span_bo = hk_vdm_allocation_bo(bo->span);
+         const struct agx_bo *backing = span_bo ? span_bo : bo->bo;
+         const bool is_explicit =
+            backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
+         if (require_explicit && backing && !is_explicit)
             continue;
          size_t size = MIN2(bo->used_size, bo->size);
          if (up->current_bo == bo || (up->map && up->map == bo->map))
             size = MIN2((size_t)bo->size, MAX2(size, (size_t)up->offset));
-         if (size && !hk_explicit_range_append(ranges, bo->addr, size))
+         const uint64_t bo_va =
+            (backing && backing->va) ? backing->va->addr : bo->addr;
+         const uint64_t bo_end =
+            (backing && backing->va) ? (bo_va + backing->size) : (bo->addr + size);
+         if (size && !hk_explicit_range_append(ranges, bo->addr, size, bo_va,
+                                               bo_end, is_explicit))
             return false;
       }
    }
@@ -1717,6 +1742,9 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
    if (cmd->vdm_allocations.next) {
       list_for_each_entry(const struct hk_vdm_allocation, allocation,
                           &cmd->vdm_allocations, link) {
+         const struct agx_bo *backing = hk_vdm_allocation_bo(allocation);
+         const bool is_explicit =
+            backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
          size_t size =
             MIN2((size_t)allocation->used_size, (size_t)allocation->size);
          if (allocation == cmd->uploader.vdm.current_vdm ||
@@ -1724,14 +1752,30 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
               cmd->uploader.vdm.base == allocation->addr))
             size = MIN2((size_t)allocation->size,
                         MAX2(size, (size_t)cmd->uploader.vdm.offset));
-         if (size && !hk_explicit_range_append(ranges, allocation->addr, size))
+         const uint64_t bo_va =
+            (backing && backing->va) ? backing->va->addr : allocation->addr;
+         const uint64_t bo_end = (backing && backing->va)
+                                    ? (bo_va + backing->size)
+                                    : (allocation->addr + size);
+         if (size && !hk_explicit_range_append(ranges, allocation->addr, size,
+                                               bo_va, bo_end, is_explicit))
             return false;
       }
    }
 
-   if (cmd->ioto.span && cmd->ioto.cursor &&
-       !hk_explicit_range_append(ranges, cmd->ioto.base, cmd->ioto.cursor))
-      return false;
+   if (cmd->ioto.span && cmd->ioto.cursor) {
+      const struct agx_bo *backing = hk_vdm_allocation_bo(cmd->ioto.span);
+      const bool is_explicit =
+         backing ? ((backing->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0) : true;
+      const uint64_t bo_va =
+         (backing && backing->va) ? backing->va->addr : cmd->ioto.base;
+      const uint64_t bo_end = (backing && backing->va)
+                                 ? (bo_va + backing->size)
+                                 : (cmd->ioto.base + cmd->ioto.cursor);
+      if (!hk_explicit_range_append(ranges, cmd->ioto.base, cmd->ioto.cursor,
+                                    bo_va, bo_end, is_explicit))
+         return false;
+   }
 
    util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bop) {
       const struct agx_bo *bo = *bop;
@@ -1740,7 +1784,9 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
       size_t size = bo->size;
       if (bo == cmd->ioto.bo && cmd->ioto.cursor < bo->size)
          size = cmd->ioto.cursor;
-      if (size && !hk_explicit_range_append(ranges, bo->va->addr, size))
+      if (size && !hk_explicit_range_append(ranges, bo->va->addr, size,
+                                            bo->va->addr,
+                                            bo->va->addr + bo->size, true))
          return false;
    }
 
@@ -7007,6 +7053,238 @@ hk_agx3_indirect_ioto_prepare(
    return true;
 }
 
+static bool
+hk_agx3_indirect_state_loader_fits(
+   const struct hk_g17p_gfx_loader *l, const uint8_t *sources,
+   const struct agx3_ioto_uniform_range *first,
+   const struct agx3_ioto_uniform_range *last)
+{
+   if (!l || l->length == 0 || l->length > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+      return false;
+
+   if (!hk_g17p_patch_plan_fits(&l->plan, first) ||
+       !hk_g17p_patch_plan_fits(&l->plan, last))
+      return false;
+
+   unsigned varying = 0;
+   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+      const uint8_t src = sources[rel->range];
+      if (src != HK_G17P_RANGE_SOURCE_DRAW_PARAMS &&
+          src != HK_G17P_RANGE_SOURCE_DRAW_ID &&
+          src != HK_G17P_RANGE_SOURCE_PUSH &&
+          src != HK_G17P_RANGE_SOURCE_ROOT)
+         continue;
+
+      if ((rel->offset & 1u) != 0)
+         return false;
+
+      const uint64_t base_first = first[rel->range].address + rel->delta;
+      const uint64_t base_last = last[rel->range].address + rel->delta;
+      if (base_last < base_first)
+         return false;
+
+      if ((rel->short_mask & 1u) && (base_first >> 32) != (base_last >> 32))
+         return false;
+
+      if (++varying > LIBAGX_INDIRECT_STATE_MAX_RELOCS)
+         return false;
+   }
+
+   return true;
+}
+
+bool
+hk_agx3_indirect_state_probe_stage(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   const struct hk_linked_shader *linked,
+   struct hk_agx3_indirect_stage_ranges *out)
+{
+   if (!cmd || !s || !linked || !out || s->info.agx3_gen1_fragment_rq)
+      return false;
+
+   memset(out, 0, sizeof(*out));
+   if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked, cmd->state.gfx.root,
+                                        out->ranges, &out->count, out->sources))
+      return false;
+
+   for (size_t i = 0; i < out->count; ++i) {
+      switch (out->sources[i]) {
+      case HK_G17P_RANGE_SOURCE_PUSH:
+         out->needs_push = true;
+         break;
+      case HK_G17P_RANGE_SOURCE_ROOT:
+         out->needs_full_root = true;
+         break;
+      case HK_G17P_RANGE_SOURCE_DRAW_PARAMS:
+         out->needs_draw_params = true;
+         break;
+      case HK_G17P_RANGE_SOURCE_DRAW_ID:
+         out->needs_draw_id = true;
+         break;
+      default:
+         break;
+      }
+   }
+
+   return true;
+}
+
+bool
+hk_agx3_indirect_state_ioto_prepare(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct hk_agx3_indirect_stage_ranges *probed,
+   uint64_t draw_op_in_va, uint32_t stride_B, uint32_t param_offset_B,
+   uint64_t draw_ids_va, uint64_t root_out_va, uint32_t root_stride_B,
+   bool is_push_only, uint32_t max_draw_count, uint64_t *ioto_template_gpu,
+   uint32_t *ioto_copy_dwords, uint32_t *ioto_stride_B,
+   struct libagx_indirect_ioto_reloc *relocs, uint32_t *reloc_count)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+   if (!max_draw_count || !s || !linked || !probed ||
+       (s->info.stage != MESA_SHADER_VERTEX &&
+        s->info.stage != MESA_SHADER_FRAGMENT) ||
+       s->info.agx3_gen1_fragment_rq ||
+       probed->count > HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+      return false;
+
+   const size_t count = probed->count;
+   struct agx3_ioto_uniform_range first[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_ioto_uniform_range last[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint32_t range_root_off[HK_AGX3_G17P_GRAPHICS_MAX_RANGES] = {0};
+   memcpy(first, probed->ranges, count * sizeof(first[0]));
+   memcpy(last, probed->ranges, count * sizeof(last[0]));
+
+   const uint64_t last_idx = max_draw_count - 1;
+   const uint64_t push_lo = hk_root_descriptor_offset(push);
+   for (size_t i = 0; i < count; ++i) {
+      const uint8_t src = probed->sources[i];
+      if (src == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+         first[i].address = draw_op_in_va + param_offset_B;
+         last[i].address = draw_op_in_va + last_idx * stride_B + param_offset_B;
+      } else if (src == HK_G17P_RANGE_SOURCE_DRAW_ID) {
+         if (!draw_ids_va)
+            return false;
+         first[i].address = draw_ids_va;
+         last[i].address = draw_ids_va + last_idx * sizeof(uint32_t);
+      } else if (src == HK_G17P_RANGE_SOURCE_PUSH ||
+                 src == HK_G17P_RANGE_SOURCE_ROOT) {
+         if (!root_out_va || !gfx->root || first[i].address < gfx->root)
+            return false;
+         const uint64_t off_in_root = first[i].address - gfx->root;
+         if (is_push_only &&
+             (src != HK_G17P_RANGE_SOURCE_PUSH || off_in_root < push_lo))
+            return false;
+         const uint64_t off_in_dst =
+            is_push_only ? (off_in_root - push_lo) : off_in_root;
+         if (off_in_dst >= root_stride_B)
+            return false;
+         range_root_off[i] = (uint32_t)off_in_dst;
+         first[i].address = root_out_va + off_in_dst;
+         last[i].address =
+            root_out_va + last_idx * root_stride_B + off_in_dst;
+      }
+   }
+
+   const struct agx_tilebuffer_layout *tib = &gfx->render.tilebuffer;
+   const struct agx_ioto_g17p_imageblock imageblock = {
+      .sample_size_B = tib->sample_size_B,
+      .nr_samples = tib->nr_samples,
+      .tile_size_px = tib->tile_size,
+   };
+   const bool has_constant_program =
+      s->b.info.has_preamble &&
+      !(s->info.stage == MESA_SHADER_VERTEX &&
+        gfx->g17p_hoisted_preamble_va != 0);
+
+   const struct hk_g17p_gfx_loader *l = NULL;
+   for (struct hk_g17p_gfx_loader *it = p_atomic_read(&linked->g17p_gfx_loaders);
+        it; it = it->next) {
+      if (hk_g17p_gfx_loader_matches(it, s, &imageblock, first, count,
+                                     has_constant_program, 0) &&
+          hk_agx3_indirect_state_loader_fits(it, probed->sources, first,
+                                             last)) {
+         l = it;
+         break;
+      }
+   }
+
+   if (!l) {
+      struct hk_agx3_g17p_graphics_program_desc desc;
+      if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, first, count,
+                                              &desc))
+         return false;
+
+      struct hk_g17p_gfx_loader *created =
+         hk_g17p_gfx_loader_create(dev, s, &desc, true);
+      if (!created)
+         return false;
+
+      while (true) {
+         struct hk_g17p_gfx_loader *head =
+            p_atomic_read(&linked->g17p_gfx_loaders);
+         created->next = head;
+         if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+             head)
+            break;
+      }
+
+      if (!hk_agx3_indirect_state_loader_fits(created, probed->sources, first,
+                                              last))
+         return false;
+      l = created;
+   }
+
+   const uint32_t copy_B = ALIGN_POT(l->length, 16);
+   struct agx_ptr tmpl = hk_pool_alloc(cmd, copy_B, 16);
+   if (!tmpl.cpu)
+      return false;
+
+   if (copy_B > l->length)
+      memset((uint8_t *)tmpl.cpu + l->length, 0, copy_B - l->length);
+   memcpy(tmpl.cpu, l->bytes, l->length);
+   hk_g17p_patch_plan_apply(&l->plan, first, tmpl.cpu);
+
+   uint32_t nrelocs = 0;
+   for (unsigned r = 0; r < l->plan.reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &l->plan.relocs[r];
+      const uint8_t src = probed->sources[rel->range];
+      uint8_t kind;
+      uint32_t delta = rel->delta;
+      if (src == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+         kind = 0u;
+      } else if (src == HK_G17P_RANGE_SOURCE_DRAW_ID) {
+         kind = 1u;
+      } else if (src == HK_G17P_RANGE_SOURCE_PUSH ||
+                 src == HK_G17P_RANGE_SOURCE_ROOT) {
+         kind = 2u;
+         delta = range_root_off[rel->range] + rel->delta;
+      } else {
+         continue;
+      }
+
+      if (nrelocs >= LIBAGX_INDIRECT_STATE_MAX_RELOCS)
+         return false;
+      relocs[nrelocs++] = (struct libagx_indirect_ioto_reloc){
+         .dest_lo = rel->dest[0],
+         .dest_hi = rel->dest[1],
+         .delta = delta,
+         .offset = rel->offset,
+         .kind = kind,
+         .short_mask = rel->short_mask,
+      };
+   }
+
+   *ioto_template_gpu = tmpl.gpu;
+   *ioto_copy_dwords = copy_B / 4u;
+   *ioto_stride_B = ALIGN_POT(l->length, AGX_IOTO_PROGRAM_ALIGNMENT);
+   *reloc_count = nrelocs;
+   return true;
+}
+
 /* Per-thread storage for the G18G graphics program cache (about 26 KiB).
  * Only a pointer lives in static TLS; the cache is allocated on first use and
  * freed on thread exit through tss_t. libvulkan_asahi builds with the
@@ -8615,18 +8893,21 @@ hk_primary_note_render(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!dev->dev.primary_write_contract)
       return;
-   struct hk_drm_attachment_set set;
-   hk_drm_attachment_set_init(&set);
-   hk_cs_capture_fragment_attachments(dev, &cmd->state.gfx.render, &set, true);
-   cs->primary_writes.observed = true;
-   if (!set.complete)
-      agx_primary_write_refuse(&cs->primary_writes, AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
+   if (!cs->primary_writes_attachments_captured) {
+      struct hk_drm_attachment_set set;
+      hk_drm_attachment_set_init(&set);
+      hk_cs_capture_fragment_attachments(dev, &cmd->state.gfx.render, &set, true);
+      cs->primary_writes.observed = true;
+      if (!set.complete)
+         agx_primary_write_refuse(&cs->primary_writes, AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
+      for (unsigned i = 0; i < set.count; i++)
+         agx_primary_write_add(&cs->primary_writes, set.list[i].pointer, set.list[i].size);
+      cs->primary_writes_attachments_captured = true;
+   }
    if (cs->m5_shader_writes_memory)
       agx_primary_write_refuse(&cs->primary_writes, AGX_PRIMARY_WRITE_CAUSE_SHADER_WRITES);
    if (!cmd->in_meta && cmd->state.gfx.xfb_enabled)
       agx_primary_write_refuse(&cs->primary_writes, AGX_PRIMARY_WRITE_CAUSE_XFB);
-   for (unsigned i = 0; i < set.count; i++)
-      agx_primary_write_add(&cs->primary_writes, set.list[i].pointer, set.list[i].size);
 }
 
 bool

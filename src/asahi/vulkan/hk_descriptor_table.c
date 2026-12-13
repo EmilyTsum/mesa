@@ -60,9 +60,14 @@ hk_descriptor_table_alloc_single(struct hk_device *dev,
    const uint32_t new_alloc = table->max_alloc;
    const uint64_t new_bo_size = (uint64_t)new_alloc * table->desc_size;
 
+   const enum agx_bo_flags ro_flags =
+      table->gpu_writable
+         ? 0
+         : (AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0));
    struct agx_bo *new_bo = agx_bo_create(
       &dev->dev, new_bo_size, 0,
-      AGX_BO_ZERO_ON_REUSE | (table->gpu_writable ? 0 : AGX_BO_READONLY),
+      AGX_BO_ZERO_ON_REUSE | ro_flags,
       "Descriptor table");
    if (new_bo == NULL) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -118,9 +123,14 @@ hk_descriptor_table_add_chunk_locked(struct hk_device *dev,
    if (result != VK_SUCCESS)
       return result;
 
+   const enum agx_bo_flags ro_flags =
+      table->gpu_writable
+         ? 0
+         : (AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0));
    struct agx_bo *bo = agx_bo_create(
       &dev->dev, chunk_B, 0,
-      AGX_BO_ZERO_ON_REUSE | (table->gpu_writable ? 0 : AGX_BO_READONLY),
+      AGX_BO_ZERO_ON_REUSE | ro_flags,
       "Descriptor table");
    if (bo == NULL) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
@@ -376,6 +386,8 @@ hk_descriptor_table_add_locked(struct hk_device *dev,
 #ifdef _WIN32
    util_post_flush_fence();
 #endif
+   hk_descriptor_table_mark_dirty(&dev->dev, table, *index_out,
+                                  table->desc_size);
 
    return VK_SUCCESS;
 }
@@ -481,6 +493,8 @@ hk_descriptor_table_add_at(struct hk_device *dev,
 #ifdef _WIN32
          util_post_flush_fence();
 #endif
+         hk_descriptor_table_mark_dirty(&dev->dev, table, index,
+                                        table->desc_size);
       }
    }
 
@@ -547,6 +561,8 @@ hk_descriptor_table_add_replay(struct hk_device *dev,
 #ifdef _WIN32
             util_post_flush_fence();
 #endif
+            hk_descriptor_table_mark_dirty(&dev->dev, table, index,
+                                           table->desc_size);
             result = VK_SUCCESS;
          }
       }
@@ -576,8 +592,14 @@ hk_descriptor_table_remove_replay(struct hk_device *dev,
    }
 
    void *entry = hk_descriptor_table_entry(table, index);
-   if (entry)
+   if (entry) {
       memset(entry, 0, table->desc_size);
+#ifdef _WIN32
+      util_post_flush_fence();
+#endif
+      hk_descriptor_table_mark_dirty(&dev->dev, table, index,
+                                     table->desc_size);
+   }
    table->replay_free_table[table->replay_free_count++] = index;
 
    simple_mtx_unlock(&table->mutex);
@@ -600,8 +622,14 @@ hk_descriptor_table_remove(struct hk_device *dev,
    }
 
    void *entry = hk_descriptor_table_entry(table, index);
-   if (entry)
+   if (entry) {
       memset(entry, 0, table->desc_size);
+#ifdef _WIN32
+      util_post_flush_fence();
+#endif
+      hk_descriptor_table_mark_dirty(&dev->dev, table, index,
+                                     table->desc_size);
+   }
    table->free_table[table->free_count++] = index;
 
    simple_mtx_unlock(&table->mutex);

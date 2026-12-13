@@ -41,7 +41,7 @@ _Static_assert(sizeof(D3D12DDIARG_BARRIER_0094) == 72u, "BARRIER_0094 stride");
 static SRWLOCK g_log_lock = SRWLOCK_INIT;
 static uint32_t g_log_lines = 0;
 static volatile LONG g_log_enabled = -1; /* -1=uninit, 0=off, 1=on */
-#define AURORA_D3D12_MAX_LOG_LINES 4096u
+#define AURORA_D3D12_MAX_LOG_LINES 16384u
 
 void
 aurora_d3d12_log(const char *fmt, ...)
@@ -584,7 +584,12 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    if (qf_count > 0) {
       bool distinct_comp = (fam_compute != fam_direct);
       bool distinct_copy = (fam_copy != fam_direct && fam_copy != fam_compute);
-      uint32_t want_dir = (distinct_comp || distinct_copy) ? 4u : 8u;
+      /* Keep total requested queues <= Honeykrisp's independent kernel queue
+       * budget (6 on D3DKMT: max_queues=32 / (1 + HK_QUEUE_SIBLINGS_MAX=4))
+       * so Direct, Compute, and Copy queues each get a dedicated hardware
+       * WDDM context instead of spilling Copy queues onto emulated sharing. */
+      uint32_t want_dir = (distinct_comp && distinct_copy) ? 2u
+                        : (distinct_comp || distinct_copy) ? 4u : 6u;
       uint32_t want_comp = distinct_comp ? 2u : 0u;
       uint32_t want_copy = distinct_copy ? 2u : 0u;
 
@@ -807,6 +812,9 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
       chain_pnext((VkBaseOutStructure *)&props2, &sl_props);
 
    hk_pdev->vk.dispatch_table.GetPhysicalDeviceProperties2(dev->vk_pdev, &props2);
+   caps->max_bound_descriptor_sets = props2.properties.limits.maxBoundDescriptorSets;
+   if (caps->max_bound_descriptor_sets == 0)
+      caps->max_bound_descriptor_sets = 8u;
    if (sg_props.subgroupSize > 0)
       caps->subgroup_size = sg_props.subgroupSize;
    if (caps->ext_ray_tracing_pipeline) {
@@ -1199,14 +1207,22 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
          VkQueue vkq = VK_NULL_HANDLE;
          dev->vkt->GetDeviceQueue(dev->vk_device, fam, q, &vkq);
          dev->vk_queues[c][q] = vkq;
-         /* When Honeykrisp exposes a single queue family/queue, multiple D3D12
-          * queue classes (Direct, Compute, Copy) alias the exact same VkQueue.
-          * Share ONE SRWLOCK per distinct VkQueue so concurrent DirectQueue +
-          * CopyQueue submissions never race inside hk_queue_submit/d3dkmt_flush. */
+         /* When Honeykrisp exposes a single queue family/queue or shares a
+          * backing kernel queue via vk_queue_set_emulated(), multiple D3D12
+          * queue classes (Direct, Compute, Copy) can alias the same underlying
+          * real_queue. Share ONE SRWLOCK per distinct real_queue so concurrent
+          * submissions never race inside hk_queue_submit/d3dkmt_flush. */
+         struct vk_queue *vk_q = vk_queue_from_handle(vkq);
+         struct vk_queue *real_q = (vk_q && vk_q->real_queue) ? vk_q->real_queue : vk_q;
          SRWLOCK *shared_lock = NULL;
-         for (uint32_t pc = 0; pc < c && !shared_lock; pc++) {
-            for (uint32_t pq = 0; pq < dev->qcount[pc]; pq++) {
-               if (dev->vk_queues[pc][pq] == vkq && dev->vk_queue_lock_ptrs[pc][pq]) {
+         for (uint32_t pc = 0; pc <= c && !shared_lock; pc++) {
+            uint32_t limit = (pc < c) ? dev->qcount[pc] : q;
+            for (uint32_t pq = 0; pq < limit; pq++) {
+               if (!dev->vk_queues[pc][pq] || !dev->vk_queue_lock_ptrs[pc][pq])
+                  continue;
+               struct vk_queue *pvk_q = vk_queue_from_handle(dev->vk_queues[pc][pq]);
+               struct vk_queue *preal_q = (pvk_q && pvk_q->real_queue) ? pvk_q->real_queue : pvk_q;
+               if (preal_q == real_q) {
                   shared_lock = dev->vk_queue_lock_ptrs[pc][pq];
                   break;
                }
@@ -1269,6 +1285,61 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    dev->vkt->CreateDescriptorSetLayout(dev->vk_device, &dsl_ci, NULL,
                                        &dev->empty_dsl);
 
+   if (caps->descriptor_indexing) {
+      static const VkDescriptorType kBindlessTypes[AURORA_BINDLESS_SLOT_COUNT] = {
+         [AURORA_BINDLESS_UBO]           = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         [AURORA_BINDLESS_SSBO]          = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         [AURORA_BINDLESS_SAMPLED_IMAGE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         [AURORA_BINDLESS_STORAGE_IMAGE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+         [AURORA_BINDLESS_SAMPLER]       = VK_DESCRIPTOR_TYPE_SAMPLER,
+         [AURORA_BINDLESS_UTB]           = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+         [AURORA_BINDLESS_STB]           = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+         [AURORA_BINDLESS_ACCEL]         = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+      };
+      VkShaderStageFlags all_stages =
+         VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+      if (caps->ext_mesh_shader)
+         all_stages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+      if (caps->ext_ray_tracing_pipeline) {
+         all_stages |= VK_SHADER_STAGE_RAYGEN_BIT_KHR |
+                       VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
+                       VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+                       VK_SHADER_STAGE_MISS_BIT_KHR |
+                       VK_SHADER_STAGE_INTERSECTION_BIT_KHR |
+                       VK_SHADER_STAGE_CALLABLE_BIT_KHR;
+      }
+      VkDescriptorBindingFlags bf =
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+         VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+         VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+      VkDescriptorSetLayoutBindingFlagsCreateInfo bf_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindingFlags = &bf,
+      };
+      for (uint32_t s = 0; s < AURORA_BINDLESS_SLOT_COUNT; s++) {
+         if (s == AURORA_BINDLESS_ACCEL && !caps->ext_accel_struct)
+            continue;
+         VkDescriptorSetLayoutBinding b = {
+            .binding = 0,
+            .descriptorType = kBindlessTypes[s],
+            .descriptorCount = AURORA_D3D12_MAX_BINDLESS_COUNT,
+            .stageFlags = all_stages,
+            .pImmutableSamplers = NULL,
+         };
+         VkDescriptorSetLayoutCreateInfo bdsl_ci = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = &bf_ci,
+            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+            .bindingCount = 1,
+            .pBindings = &b,
+         };
+         dev->vkt->CreateDescriptorSetLayout(dev->vk_device, &bdsl_ci, NULL,
+                                             &dev->bindless_dsl[s]);
+      }
+   }
+
    VkSamplerCreateInfo sci = {
       .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
       .magFilter = VK_FILTER_LINEAR,
@@ -1308,6 +1379,15 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    };
    dev->vkt->CreateDescriptorPool(dev->vk_device, &dp_ci, NULL,
                                   &dev->fallback_desc_pool);
+   if (dev->fallback_desc_pool && dev->empty_dsl) {
+      VkDescriptorSetAllocateInfo eai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = dev->fallback_desc_pool,
+         .descriptorSetCount = 1,
+         .pSetLayouts = &dev->empty_dsl,
+      };
+      dev->vkt->AllocateDescriptorSets(dev->vk_device, &eai, &dev->empty_dset);
+   }
 
    /* Zeroed 256-byte dummy buffer for null VBVs (test_null_vbv) and fallback reads */
    VkBufferCreateInfo zb_ci = {
@@ -1404,6 +1484,8 @@ aurora_d3d12_CreateDevice(
    InitializeSRWLock(&dev->desc_lock);
    InitializeSRWLock(&dev->as_lock);
    InitializeSRWLock(&dev->queue_lock);
+   InitializeSRWLock(&dev->ww_lock);
+   dev->ww_addrs = (void **)malloc(16384u * sizeof(void *));
 
    const D3D12DDI_CORELAYER_DEVICECALLBACKS_0062 *um = &dev->rt_callbacks;
    aurora_d3d12_log("CreateDevice iface=0x%x ver=0x%x full=0x%016llx hRTDev=%p",
@@ -1495,6 +1577,11 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
                                         dev->pipeline_cache, NULL);
       if (dev->default_sampler)
          dev->vkt->DestroySampler(dev->vk_device, dev->default_sampler, NULL);
+      for (uint32_t s = 0; s < AURORA_BINDLESS_SLOT_COUNT; s++) {
+         if (dev->bindless_dsl[s])
+            dev->vkt->DestroyDescriptorSetLayout(dev->vk_device,
+                                                 dev->bindless_dsl[s], NULL);
+      }
       if (dev->empty_dsl)
          dev->vkt->DestroyDescriptorSetLayout(dev->vk_device,
                                               dev->empty_dsl, NULL);
@@ -1510,6 +1597,13 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
    InterlockedIncrement(&dev->bridge_alive);
    while (InterlockedCompareExchange(&dev->bridge_in_flight, 0, 0) != 0)
       SwitchToThread();
+
+   free(dev->res_va_entries);
+   dev->res_va_entries = NULL;
+   free(dev->ww_addrs);
+   dev->ww_addrs = NULL;
+   dev->res_va_count = 0;
+   dev->res_va_cap = 0;
 
    unregister_device(dev);
 }

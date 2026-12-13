@@ -109,8 +109,9 @@ agx_g17p_upload_bind_state(void *cpu, size_t capacity, uint64_t compact,
       return false;
 
    memcpy(cpu, bind_group, AGX_G17P_BIND_GROUP_BYTES);
-   memcpy((uint8_t *)cpu + AGX_G17P_BIND_GROUP_BYTES, viewport,
-          viewport_size);
+   if ((const uint8_t *)cpu + AGX_G17P_BIND_GROUP_BYTES != viewport)
+      memcpy((uint8_t *)cpu + AGX_G17P_BIND_GROUP_BYTES, viewport,
+             viewport_size);
 
    /* Native vertex varying record: separate f32/f16 varying counts and
     * two auxiliary words, zero for the admitted user-varying layout. */

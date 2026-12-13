@@ -789,13 +789,20 @@ agx_d3dkmt_agxw_alloc_flags(uint32_t agx_bo_flags)
        !(agx_bo_flags & AGX_D3DKMT_BO_SHAREABLE))
       flags |= AGXW_ALLOC_EXPLICIT_CPU_SYNC;
 
+   if ((agx_bo_flags & AGX_D3DKMT_BO_NO_CPU_MAP) &&
+       !(agx_bo_flags &
+         (AGX_D3DKMT_BO_SHAREABLE | AGX_D3DKMT_BO_SCANOUT_DONOR |
+          AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC)))
+      flags |= AGXW_ALLOC_NO_CPU_MAP;
+
    return flags;
 }
 
 uint32_t
 agx_d3dkmt_cpu_visible_flags(uint32_t agx_bo_flags)
 {
-   if (agx_bo_flags & AGX_D3DKMT_BO_EXEC)
+   if ((agx_bo_flags & AGX_D3DKMT_BO_EXEC) &&
+       !(agx_bo_flags & AGX_D3DKMT_BO_NO_CPU_MAP))
       agx_bo_flags |= AGX_D3DKMT_BO_WRITEBACK;
 
    return agx_bo_flags;

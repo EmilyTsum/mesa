@@ -18,6 +18,8 @@ struct hk_vdm_slab {
    struct agx_bo *bo;
    void *map;
    uint64_t alias;
+   /* Writable main-heap alias for GPU-written EXEC slabs on W^X platforms. */
+   struct agx_va *write_va;
    enum hk_cmd_slab_class class;
    uint32_t spans;
    struct util_vma_heap heap;
@@ -227,6 +229,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
                                        : 0) |
+      (gpu_only ? AGX_BO_NO_CPU_MAP : 0) |
       explicit_sync |
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
@@ -291,6 +294,29 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       }
    }
 
+   /* WDDM VidMm enforces W^X: USC-window mappings are RX-only, so CDM kernels
+    * cannot write directly to HK_CMD_SLAB_IOTO_GPU's USC VA. Bind a second RW
+    * alias of the same physical BO in main_heap so CDM writes through write_va
+    * while VDM/USC executes from bo->va->addr. */
+   if (class == HK_CMD_SLAB_IOTO_GPU && dev->dev.is_d3dkmt) {
+      slab->write_va = agx_va_alloc(&dev->dev, slab->bo->size,
+                                    MAX2(slab->bo->align, AIL_PAGESIZE), 0, 0);
+      if (!slab->write_va ||
+          agx_bo_bind(&dev->dev, slab->bo, slab->write_va->addr,
+                      slab->bo->size, 0,
+                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+         if (slab->write_va)
+            agx_va_free(&dev->dev, slab->write_va, false);
+         if (slab->alias &&
+             !agx_bo_bind(&dev->dev, NULL, slab->alias, slab->bo->size, 0,
+                          DRM_ASAHI_BIND_UNBIND))
+            hk_g17p_vdm_alias_free(&dev->dev, slab->alias, slab->bo->size);
+         agx_bo_unreference(&dev->dev, slab->bo);
+         vk_free(&dev->vk.alloc, slab);
+         return NULL;
+      }
+   }
+
    slab->class = class;
    util_vma_heap_init(&slab->heap, slab->bo->va->addr, slab->bo->size);
    slab->heap.alloc_high = false;
@@ -303,6 +329,10 @@ static void
 hk_vdm_slab_destroy(struct hk_device *dev, struct hk_vdm_slab *slab)
 {
    util_vma_heap_finish(&slab->heap);
+   if (slab->write_va &&
+       !agx_bo_bind(&dev->dev, NULL, slab->write_va->addr, slab->bo->size, 0,
+                    DRM_ASAHI_BIND_UNBIND))
+      agx_va_free(&dev->dev, slab->write_va, false);
    if (slab->alias &&
        !agx_bo_bind(&dev->dev, NULL, slab->alias, slab->bo->size, 0,
                     DRM_ASAHI_BIND_UNBIND))
@@ -362,6 +392,9 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
       .slab = owner,
       .addr = addr,
       .alias = owner->alias ? owner->alias + (addr - owner->bo->va->addr) : 0,
+      .write_va = owner->write_va
+                     ? owner->write_va->addr + (addr - owner->bo->va->addr)
+                     : addr,
       .size = size,
       .used_size = 0,
    };
@@ -527,6 +560,12 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
    }
    simple_mtx_unlock(&dev->vdm.lock);
    free(allocation);
+}
+
+const struct agx_bo *
+hk_vdm_allocation_bo(const struct hk_vdm_allocation *allocation)
+{
+   return (allocation && allocation->slab) ? allocation->slab->bo : NULL;
 }
 
 void

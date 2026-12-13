@@ -10,6 +10,7 @@
 #include "hk_private.h"
 
 #include "asahi/lib/agx_bo.h"
+#include "asahi/lib/agx_device.h"
 #include "util/simple_mtx.h"
 
 struct hk_device;
@@ -82,6 +83,35 @@ hk_descriptor_table_entry(const struct hk_descriptor_table *table,
       return NULL;
 
    return (char *)table->map + (size_t)index * table->desc_size;
+}
+
+static inline void
+hk_descriptor_table_mark_dirty(struct agx_device *dev,
+                               const struct hk_descriptor_table *table,
+                               uint32_t index, size_t size)
+{
+   if (!dev || !table || table->gpu_writable || size == 0)
+      return;
+
+   const uint64_t va =
+      table->base_va + (uint64_t)index * table->desc_size;
+   uint64_t bo_va = va;
+   uint64_t bo_end = va + size;
+   if (table->va) {
+      if (table->chunk_shift < 32) {
+         const uint32_t chunk = index >> table->chunk_shift;
+         if (chunk < table->chunk_count && table->chunks[chunk]) {
+            const uint64_t chunk_B =
+               (UINT64_C(1) << table->chunk_shift) * table->desc_size;
+            bo_va = table->base_va + (uint64_t)chunk * chunk_B;
+            bo_end = bo_va + chunk_B;
+         }
+      }
+   } else if (table->bo) {
+      bo_va = table->base_va;
+      bo_end = table->base_va + table->bo->size;
+   }
+   agx_device_mark_va_cpu_written_bounded(dev, va, size, bo_va, bo_end, true);
 }
 
 VkResult hk_descriptor_table_init(struct hk_device *dev,

@@ -1259,7 +1259,11 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       r->yuv_slice_pitch = cpu_pitch * (height + uv_h);
       r->yuv_gpu_dirty = true;
       r->is_shared = true;
-      r->owns_km_resource = false;
+      /* WDDM D3D10/11 contract: OpenResource receives a per-device kernel
+       * resource handle bound to hRTResource; DestroyResource MUST call
+       * pfnDeallocateCb(hResource = hRTResource) to close this process's
+       * opened kernel resource and release its VidMm mappings. */
+      r->owns_km_resource = (hRTResource.handle != NULL);
       r->num_subresources = 1u;
       aurora_log("OpenResource: OK-YUV alloc=%u %ux%u fmt=%u",
                  (unsigned)oi->hAllocation, (unsigned)width, (unsigned)height,
@@ -1326,7 +1330,11 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
    r->is_primary = is_primary;
    r->is_direct_scanout = is_direct;
    r->is_shared = true;
-   r->owns_km_resource = false;
+   /* WDDM D3D10/11 contract: OpenResource receives a per-device kernel
+    * resource handle bound to hRTResource; DestroyResource MUST call
+    * pfnDeallocateCb(hResource = hRTResource) to close this process's
+    * opened kernel resource and release its VidMm mappings. */
+   r->owns_km_resource = (hRTResource.handle != NULL);
    r->num_subresources = 1u;
 
    aurora_log("OpenResource: OK alloc=%u %ux%u fmt=%u primary=%u direct=%u",
@@ -1464,14 +1472,17 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          dealloc.NumAllocations = 1u;
          dealloc.HandleList = &r->hKMAllocation;
       }
-      HRESULT dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
-      if (FAILED(dhr)) {
-         aurora_log_err("DestroyResource: DeallocateCb FAILED hr=0x%08lx hRT=%p alloc=%u",
-                        (unsigned long)dhr, r->hRTResource.handle,
-                        (unsigned)r->hKMAllocation);
+      if (dealloc.hResource || dealloc.NumAllocations) {
+         HRESULT dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+         if (FAILED(dhr)) {
+            aurora_log_err("DestroyResource: DeallocateCb FAILED hr=0x%08lx hRT=%p alloc=%u",
+                           (unsigned long)dhr, r->hRTResource.handle,
+                           (unsigned)r->hKMAllocation);
+         }
+         AGX_PERF_INC(runtime_dealloc);
       }
-      AGX_PERF_INC(runtime_dealloc);
       r->owns_km_resource = false;
+      r->hRTResource.handle = NULL;
       r->hKMAllocation = 0u;
       r->hKMResource = 0u;
    }

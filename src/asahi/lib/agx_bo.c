@@ -1095,6 +1095,12 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
+      if (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC)
+         (void)agx_bo_sync_for_device(bo, 0, bo->size);
+      else if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, 0, bo->size);
+         agx_bo_mark_cpu_written(bo, 0, bo->size);
+      }
    }
 
    if (unlikely(agx_perfstats_on) && !reused) {

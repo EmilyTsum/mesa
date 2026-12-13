@@ -27,6 +27,8 @@ struct hk_device_memory {
    /* map is this object's own mapping of map_size bytes rather than the
     * BO's shared one: the BO may be aliased by other memory objects. */
    size_t map_size;
+   VkDeviceSize map_offset;
+   VkDeviceSize map_range;
    bool map_owned;
 
    /* The mapping host image copies go through (hk_device_memory_copy_map()),

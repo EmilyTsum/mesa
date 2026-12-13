@@ -300,9 +300,13 @@ util_queue_thread_func(void *input)
       assert(queue->num_queued >= 0 && queue->num_queued <= queue->max_jobs);
 
       /* wait if the queue is empty */
-      while (thread_index < queue->num_threads && queue->num_queued == 0) {
-         util_perfetto_thread_flush();
-         cnd_wait(&queue->has_queued_cond, &queue->lock);
+      if (thread_index < queue->num_threads && queue->num_queued == 0) {
+         queue->num_waiting_consumers++;
+         while (thread_index < queue->num_threads && queue->num_queued == 0) {
+            util_perfetto_thread_flush();
+            cnd_wait(&queue->has_queued_cond, &queue->lock);
+         }
+         queue->num_waiting_consumers--;
       }
 
       /* only kill threads that are above "num_threads" */
@@ -319,14 +323,19 @@ util_queue_thread_func(void *input)
       /* With UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY, don't wake a producer which
        * is waiting for a free slot until the queue is half empty, otherwise
        * it would add a single job, find the queue full again, and go back to
-       * sleep after every job we take.
+       * sleep after every job we take. Only signal when a producer is waiting,
+       * and signal after releasing queue->lock to avoid lock convoys.
        */
-      if (!(queue->flags & UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY) ||
-          queue->num_queued <= queue->max_jobs / 2)
-         cnd_signal(&queue->has_space_cond);
+      const bool wake_producer =
+         queue->num_waiting_producers > 0 &&
+         (!(queue->flags & UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY) ||
+          queue->num_queued <= queue->max_jobs / 2);
       if (job.job)
          queue->total_jobs_size -= job.job_size;
       mtx_unlock(&queue->lock);
+
+      if (wake_producer)
+         cnd_signal(&queue->has_space_cond);
 
       if (job.job) {
          job.execute(job.job, job.global_data, thread_index);
@@ -625,10 +634,12 @@ util_queue_add_job_locked(struct util_queue *queue,
          queue->max_jobs = new_max_jobs;
       } else {
          /* Wait until there is a free slot. */
+         queue->num_waiting_producers++;
          while (queue->num_queued == queue->max_jobs) {
             util_perfetto_thread_flush();
             cnd_wait(&queue->has_space_cond, &queue->lock);
          }
+         queue->num_waiting_producers--;
       }
    }
 
@@ -645,7 +656,8 @@ util_queue_add_job_locked(struct util_queue *queue,
    queue->total_jobs_size += ptr->job_size;
 
    queue->num_queued++;
-   cnd_signal(&queue->has_queued_cond);
+   if (queue->num_waiting_consumers > 0)
+      cnd_signal(&queue->has_queued_cond);
 }
 
 void

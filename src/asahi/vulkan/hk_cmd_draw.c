@@ -1097,7 +1097,8 @@ hk_g17p_bg_eot_arena_room(struct hk_device *dev,
       &dev->dev, HK_G17P_BG_EOT_DEV_CHUNK,
       exec ? (agx2 ? 64 : AGX_IOTO_PROGRAM_ALIGNMENT) : 0,
       (exec ? (agx2 ? AGX_BO_LOW_VA : (AGX_BO_EXEC | AGX_BO_LOW_VA)) : 0) |
-         AGX_BO_READONLY,
+         AGX_BO_READONLY |
+         (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
       exec ? "BG/EOT device programs" : "BG/EOT device arguments");
    if (!bo)
       return false;
@@ -1136,6 +1137,7 @@ hk_g17p_bg_eot_upload(struct hk_cmd_buffer *cmd,
       return hk_pool_upload(cmd, data, size, alignment);
    struct agx_ptr T = hk_g17p_bg_eot_arena_take(&dc->data, size, alignment);
    memcpy(T.cpu, data, size);
+   agx_bo_mark_cpu_written(dc->data.bo, T.gpu - dc->data.base, size);
    return T.gpu;
 }
 
@@ -1169,6 +1171,7 @@ hk_g17p_bg_eot_publish(struct hk_cmd_buffer *cmd,
 #ifdef _WIN32
    util_post_flush_fence();
 #endif
+   agx_bo_mark_cpu_written(a->bo, offset, length);
    return r->va;
 }
 
@@ -2268,7 +2271,7 @@ hk_m5_note_render_resources_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       hk_m5_accumulate_shader_writes(&cs->m5_shader_writes_memory,
                                      object->info.writes_external_memory);
    }
-   hk_primary_note_render(cmd, cs);
+   hk_primary_note_render_draw(cmd, cs);
    if (cs->m5_shader_writes_memory || gfx->xfb_enabled ||
        gfx->render.m5_attachments_reach_memory)
       hk_sync_note_memory_write(cmd, cs);
@@ -2380,7 +2383,7 @@ hk_m5_note_render_resources(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    /* Native AGX3 chips publish no render resources. hk_flush_gfx_state() has
     * already added the memory writes of every bound program to the stream. */
    if (likely(agx_chip_native_agx3(dev->dev.chip))) {
-      hk_primary_note_render(cmd, cs);
+      hk_primary_note_render_draw(cmd, cs);
       if (unlikely(cs->m5_shader_writes_memory || gfx->xfb_enabled ||
                    gfx->render.m5_attachments_reach_memory))
          hk_sync_note_memory_write(cmd, cs);
@@ -3498,6 +3501,9 @@ hk_build_agx2_bg_eot(struct hk_cmd_buffer *cmd, struct agx_bg_eot_key *key,
    if (dc)
       util_post_flush_fence();
 #endif
+   if (dc)
+      agx_bo_mark_cpu_written(dc->program.bo, t.gpu - dc->program.base,
+                              usc_size);
 
    return ret;
 }
@@ -5515,6 +5521,8 @@ hk_m5_pass_merge_begin(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info)
    render->active_stencil = subset.active_stencil;
 
    if (color_eot_changed) {
+      if (any_resolve)
+         cs->primary_writes_attachments_captured = false;
       render->g17p_direct_color_resolve = false;
       VkRenderingAttachmentInfo eot_atts[HK_MAX_RTS];
       assert(prev->color_att_count <= HK_MAX_RTS);
@@ -13031,22 +13039,25 @@ hk_g17p_front_face_ccw(const struct hk_cmd_buffer *cmd)
 
 static void
 hk_g17p_bind_tail_dyn_capture(const struct vk_dynamic_graphics_state *dyn,
-                              struct hk_g17p_bind_tail_dyn_state *out)
+                              struct hk_g17p_bind_tail_dyn_state *out,
+                              bool skip_viewports)
 {
    const unsigned vp_count = MAX2(dyn->vp.viewport_count, 1);
    assert(vp_count <= AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS);
    assert(dyn->vp.scissor_count <= AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS);
 
-   if (likely(vp_count == 1)) {
-      out->viewports[0] = dyn->vp.viewports[0];
-   } else {
-      memcpy(out->viewports, dyn->vp.viewports, vp_count * sizeof(VkViewport));
-   }
-   if (likely(dyn->vp.scissor_count == 1)) {
-      out->scissors[0] = dyn->vp.scissors[0];
-   } else if (dyn->vp.scissor_count) {
-      memcpy(out->scissors, dyn->vp.scissors,
-             dyn->vp.scissor_count * sizeof(VkRect2D));
+   if (!skip_viewports) {
+      if (likely(vp_count == 1)) {
+         out->viewports[0] = dyn->vp.viewports[0];
+      } else {
+         memcpy(out->viewports, dyn->vp.viewports, vp_count * sizeof(VkViewport));
+      }
+      if (likely(dyn->vp.scissor_count == 1)) {
+         out->scissors[0] = dyn->vp.scissors[0];
+      } else if (dyn->vp.scissor_count) {
+         memcpy(out->scissors, dyn->vp.scissors,
+                dyn->vp.scissor_count * sizeof(VkRect2D));
+      }
    }
    out->stencil_front = dyn->ds.stencil.front;
    out->stencil_back = dyn->ds.stencil.back;
@@ -13538,6 +13549,11 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
     * snapshot is overwritten below.  Invalidating it is sufficient on entry;
     * clearing the complete viewport arrays here made every rebuild pay for
     * unused viewport slots as well. */
+   const bool prev_dyn_valid =
+      prepared &&
+      (prepared->valid || gfx->g17p_bind_tail_memo.valid ||
+       gfx->g17p_bind_tail_memo.viewport_valid);
+   const uint64_t prev_dyn_gen = prepared ? prepared->dynamic_generation : 0;
    if (prepared) {
       prepared->valid = false;
       prepared->fs_record_in_tail_valid = false;
@@ -13632,15 +13648,32 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
           !agx_g17p_draw_state_range_valid(memo_state.gpu, memo_state_size))
          return hk_g17p_bind_tail_refused(__LINE__);
 
-      memcpy(memo_state.cpu, gfx->g17p_bind_tail_memo.state_cpu,
-             memo_state_size);
-      memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
-      if (stencil_ref_differs)
-         memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_PRIMARY_FACE_OFFSET,
-                memo_primary_record.bytes, memo_primary_record.length);
-      if (cull_differs)
-         memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_CULL_OFFSET,
-                memo_cull_record.bytes, memo_cull_record.length);
+      /* Patch the L1-cached shadow copy when VDM memory is write-combined
+       * (Windows ARM64) so we never read from WC memory and perform a single
+       * sequential write-combining burst to memo_state.cpu. */
+      if (gfx->g17p_bind_tail_memo.state_cpu ==
+          gfx->g17p_bind_tail_memo.state_shadow) {
+         uint8_t *shadow = gfx->g17p_bind_tail_memo.state_shadow;
+         memcpy(shadow, memo_fs_record.bytes, memo_fs_record.length);
+         if (stencil_ref_differs)
+            memcpy(shadow + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                   memo_primary_record.bytes, memo_primary_record.length);
+         if (cull_differs)
+            memcpy(shadow + AGX_HAL200_CULL_OFFSET,
+                   memo_cull_record.bytes, memo_cull_record.length);
+         memcpy(memo_state.cpu, shadow, memo_state_size);
+      } else {
+         memcpy(memo_state.cpu, gfx->g17p_bind_tail_memo.state_cpu,
+                memo_state_size);
+         memcpy(memo_state.cpu, memo_fs_record.bytes, memo_fs_record.length);
+         if (stencil_ref_differs)
+            memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_PRIMARY_FACE_OFFSET,
+                   memo_primary_record.bytes, memo_primary_record.length);
+         if (cull_differs)
+            memcpy((uint8_t *)memo_state.cpu + AGX_HAL200_CULL_OFFSET,
+                   memo_cull_record.bytes, memo_cull_record.length);
+         gfx->g17p_bind_tail_memo.state_cpu = memo_state.cpu;
+      }
 
       const uint32_t delta =
          (uint32_t)memo_state.gpu - gfx->g17p_bind_tail_memo.state_compact;
@@ -13658,7 +13691,6 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
          gfx->g17p_bind_tail_memo.stencil_ref = memo_stencil_ref;
       }
       gfx->g17p_bind_tail_memo.cull_word = memo_cull_word;
-      gfx->g17p_bind_tail_memo.state_cpu = memo_state.cpu;
       gfx->g17p_bind_tail_memo.state_compact = (uint32_t)memo_state.gpu;
 
       prepared->dynamic_generation = dyn->generation;
@@ -13759,22 +13791,34 @@ hk_g17p_build_native_bind_tail(struct hk_cmd_buffer *cmd,
 
    /* A VDM fetch happens after recording. Never point earlier draws at a
     * device-global record that another draw/CB can overwrite. This upload
-    * and its architectural low alias live until command-buffer reset. */
+    * and its architectural low alias live until command-buffer reset.
+    * When VDM memory is write-combined (hk_g17p_cached_cmd_memory() == false),
+    * assemble into L1-cached state_shadow and copy sequentially to state.cpu
+    * so memo/viewport reuse never reads from WC memory. */
    const size_t state_size = agx_g17p_bind_state_size(viewport_length);
    struct agx_ptr state = hk_pool_vdm_alloc(cmd, state_size, 64);
    struct hk_g17p_bind_state_upload uploaded;
+   const bool use_shadow =
+      !hk_g17p_cached_cmd_memory(&dev->dev) &&
+      state_size <= sizeof(gfx->g17p_bind_tail_memo.state_shadow);
+   void *upload_dst =
+      use_shadow ? (void *)gfx->g17p_bind_tail_memo.state_shadow : state.cpu;
    if (!state_size || !state.cpu ||
-       !hk_g17p_upload_bind_state(state.cpu, state_size, state.gpu,
+       !hk_g17p_upload_bind_state(upload_dst, state_size, state.gpu,
                                   packed.bind_group, viewport_bytes,
                                   viewport_length, packed.varying_counts_32,
                                   packed.varying_counts_16, &uploaded))
       return hk_g17p_bind_tail_refused(__LINE__);
+   if (use_shadow)
+      memcpy(state.cpu, gfx->g17p_bind_tail_memo.state_shadow, state_size);
 
    prepared->tail = uploaded.tail;
-   gfx->g17p_bind_tail_memo.state_cpu = state.cpu;
+   gfx->g17p_bind_tail_memo.state_cpu =
+      use_shadow ? gfx->g17p_bind_tail_memo.state_shadow : state.cpu;
    gfx->g17p_bind_tail_memo.state_compact = (uint32_t)state.gpu;
    gfx->g17p_bind_tail_memo.state_size = state_size;
-   hk_g17p_bind_tail_dyn_capture(dyn, &gfx->g17p_bind_tail_dyn);
+   if (!prev_dyn_valid || prev_dyn_gen != dyn->generation)
+      hk_g17p_bind_tail_dyn_capture(dyn, &gfx->g17p_bind_tail_dyn, reuse_viewport);
    cmd->g17p_gfx_caches_used = true;
    prepared->dynamic_generation = dyn->generation;
    prepared->descriptor_generation =
@@ -16328,9 +16372,11 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          continue;
       }
 
+      const bool has_cb_att = i < dyn->cb.attachment_count;
       const struct vk_color_blend_attachment_state *cb =
-         &dyn->cb.attachments[i];
-      bool write_enable = dyn->cb.color_write_enables & BITFIELD_BIT(i);
+         has_cb_att ? &dyn->cb.attachments[i] : NULL;
+      bool write_enable =
+         has_cb_att && (dyn->cb.color_write_enables & BITFIELD_BIT(i));
       unsigned write_mask = write_enable ? cb->write_mask : 0;
       if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
          has_masked_rt = true;
@@ -16343,7 +16389,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
                PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
                PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
          };
-      } else if (!cb->blend_enable) {
+      } else if (!cb || !cb->blend_enable) {
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = write_mask,
             .mode = agx_pack_blend_standard(
@@ -24212,6 +24258,9 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    memcpy(cs->current, link.bytes, link.length);
    cs->current += link.length;
    cs->stream_linked = true;
+   cs->restart_index_set = false;
+   cs->g17p_bind_tail.valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
    cmd->state.gfx.dirty |= HK_DIRTY_VARYINGS;
 }
 
@@ -24421,6 +24470,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    uint64_t sub_vdm_gpu = 0;
    uint64_t coalesced_cmds_gpu = 0;
    uint64_t ioto_out_gpu = 0;
+   uint64_t ioto_write_gpu = 0;
    uint64_t draw_ids_gpu = 0;
    uint64_t ioto_template_gpu = 0;
    uint32_t ioto_copy_dwords = 0;
@@ -24595,18 +24645,24 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
                                     &sub_ioto_span) != VK_SUCCESS)
             goto fallback;
          ioto_out_gpu = sub_ioto.gpu;
+         ioto_write_gpu = sub_ioto_span->write_va;
       } else {
+         if (dev->dev.is_d3dkmt)
+            goto fallback;
          sub_ioto_bo =
             agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA,
+                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_NO_CPU_MAP,
                           "Indirect Ioto programs");
          if (!sub_ioto_bo || !sub_ioto_bo->va)
             goto fallback;
          ioto_out_gpu = sub_ioto_bo->va->addr;
+         ioto_write_gpu = ioto_out_gpu;
       }
 
-      if (!ioto_out_gpu || (ioto_out_gpu & 0x3fu) != 0 ||
-          ioto_out_gpu >= va_limit || total_ioto_B > va_limit - ioto_out_gpu)
+      if (!ioto_out_gpu || !ioto_write_gpu || (ioto_out_gpu & 0x3fu) != 0 ||
+          (ioto_write_gpu & 0x3fu) != 0 ||
+          ioto_out_gpu >= va_limit || total_ioto_B > va_limit - ioto_out_gpu ||
+          ioto_write_gpu >= va_limit || total_ioto_B > va_limit - ioto_write_gpu)
          goto fallback;
    }
 
@@ -24707,6 +24763,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       .ioto_copy_dwords = ioto_copy_dwords,
       .ioto_stride_B = ioto_stride_B,
       .reloc_count = reloc_count,
+      .ioto_write_out = ioto_write_gpu,
    };
    if (reloc_count)
       memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
@@ -24750,6 +24807,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    cs->current += jump_link.length;
    cs->stream_linked = true;
    cs->restart_index_set = false;
+   if (g17p)
+      cs->g17p_bind_tail.valid = false;
    hk_cs_invalidate_vdm_vertex_state(cs);
    cs->g17p_primitive_bound = UINT64_MAX;
 
@@ -24772,11 +24831,15 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    if (coalesce) {
       libagx_build_indirect_vdm_coalesce(
          cmd, agx_1d(coalesce_wgs * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),
-         AGX_BARRIER_ALL | AGX_PREGFX, desc_gpu);
+         AGX_BARRIER_OVERLAP | AGX_PREGFX, desc_gpu);
    } else {
       libagx_build_indirect_vdm(
          cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
-         AGX_BARRIER_ALL | AGX_PREGFX, desc_gpu);
+         AGX_BARRIER_OVERLAP | AGX_PREGFX, desc_gpu);
+   }
+   if (cmd->current_cs.pre_gfx) {
+      cmd->current_cs.pre_gfx->pre_gfx_writes_preamble = true;
+      cmd->current_cs.pre_gfx->cdm_flush_pending = true;
    }
    hk_primary_private_end(cmd);
    if (republishes) {
@@ -24814,6 +24877,747 @@ fallback_err:
    if (sub_ioto_bo)
       agx_bo_unreference(&dev->dev, sub_ioto_bo);
    return true;
+}
+
+bool
+hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
+                              const struct hk_indirect_state_info *info,
+                              uint32_t *fail_line_out)
+{
+   uint32_t fail_line = 0;
+#define HK_IDS_FAIL() do { fail_line = __LINE__; if (fail_line_out) *fail_line_out = fail_line; return false; } while (0)
+#define HK_IDS_FALLBACK() do { fail_line = __LINE__; goto fallback; } while (0)
+   if (fail_line_out)
+      *fail_line_out = 0;
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (!cmd || !info || !info->arg_buffer)
+      HK_IDS_FAIL();
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+
+   if (!agx_chip_native_agx3(dev->dev.chip) ||
+       !agx_vdm_stream_link_core_supported(dev->dev.chip))
+      HK_IDS_FAIL();
+
+   const bool admits_inval =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE) != 0;
+   if (!(agx_vdm_barrier_core_word(dev->dev.chip, admits_inval) &
+         AGX_VDM_BARRIER_CORE_USC_INVAL))
+      HK_IDS_FAIL();
+
+   const uint32_t max_draw_count = info->max_draw_count;
+   const bool indexed = info->indexed;
+   const uint32_t cmd_size = sizeof(uint32_t) * (indexed ? 5u : 4u);
+   const uint32_t draw_op_off = info->draw_op_offset;
+   const uint32_t stride = info->stride;
+
+   if (max_draw_count == 0 || max_draw_count > HK_INDIRECT_VDM_MAX_DRAWS ||
+       (draw_op_off & 3u) != 0 || (stride & 3u) != 0 ||
+       info->num_push_copies == 0 ||
+       info->num_push_copies > LIBAGX_INDIRECT_STATE_MAX_PUSH_COPIES)
+      HK_IDS_FAIL();
+
+   uint32_t rec_min_B = draw_op_off + cmd_size;
+   for (uint32_t c = 0; c < info->num_push_copies; ++c) {
+      const struct hk_indirect_push_copy *cp = &info->push_copies[c];
+      if (cp->size_B == 0 || (cp->src_off_B & 3u) != 0 ||
+          (cp->dst_off_B & 3u) != 0 || (cp->size_B & 3u) != 0 ||
+          (uint32_t)cp->dst_off_B + cp->size_B > HK_MAX_PUSH_SIZE)
+         HK_IDS_FAIL();
+      const uint32_t src_end = (uint32_t)cp->src_off_B + cp->size_B;
+      if (src_end > rec_min_B)
+         rec_min_B = src_end;
+   }
+   if (max_draw_count > 1 && stride < rec_min_B)
+      HK_IDS_FAIL();
+
+   VK_FROM_HANDLE(hk_buffer, arg_buf, info->arg_buffer);
+   const uint64_t arg_va = hk_buffer_address_ro(arg_buf, info->arg_offset);
+   uint64_t count_va = 0;
+   if (info->count_buffer) {
+      VK_FROM_HANDLE(hk_buffer, cnt_buf, info->count_buffer);
+      count_va = hk_buffer_address_ro(cnt_buf, info->count_offset);
+      if (!count_va || (count_va & 3u) != 0)
+         HK_IDS_FAIL();
+   }
+
+   const uint64_t va_limit = UINT64_C(1) << 48;
+   if (!arg_va || (arg_va & 3u) != 0 || arg_va >= va_limit - rec_min_B ||
+       (max_draw_count > 1 &&
+        (uint64_t)(max_draw_count - 1) * stride >
+           va_limit - rec_min_B - arg_va))
+      HK_IDS_FAIL();
+
+   /* Unlike hk_agx3_draw_indirect_gpu(), allow dyn->rs.depth_bias.enable here:
+    * hk_flush_gfx_state() handles any dbias_is_int control-stream split before
+    * we emit the sub-stream jump onto the returned cs. */
+   if (!gfx->shaders[MESA_SHADER_VERTEX] || gfx->render.view_mask ||
+       dyn->rs.line.stipple.enable ||
+       gfx->shaders[MESA_SHADER_GEOMETRY] ||
+       gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+       gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+       mesa_prim_has_adjacency(
+          vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
+       hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                       cmd->conditional_meta) ||
+       (gfx->descriptors.root.draw.pipeline_stats_flags &
+        (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
+       hk_prims_generated_active(cmd) ||
+       hk_render_needs_attachmentless_samples_update(gfx, dyn))
+      HK_IDS_FAIL();
+
+   const uint64_t draw_op_va = arg_va + draw_op_off;
+   struct agx_draw first_draw =
+      indexed ? agx_draw_indexed_indirect(draw_op_va, gfx->index.buffer.addr,
+                                          gfx->index.buffer.range, 0, 0)
+              : agx_draw_indirect(draw_op_va);
+   hk_g17p_normalize_indirect_draw(cmd, &first_draw);
+
+   if (indexed) {
+      struct agx_draw robust_draw = first_draw;
+      if ((first_draw.index_size != AGX_INDEX_SIZE_U8 &&
+           first_draw.index_size != AGX_INDEX_SIZE_U16 &&
+           first_draw.index_size != AGX_INDEX_SIZE_U32) ||
+          !first_draw.index_buffer ||
+          hk_needs_index_robustness(cmd, &robust_draw, NULL))
+         HK_IDS_FAIL();
+   }
+
+   hk_m5_pass_merge_end_ordered(cmd, "indirect state draw");
+   hk_xfer_check_draw(
+      cmd, arg_va, arg_va + (uint64_t)(max_draw_count - 1) * stride + rec_min_B);
+   if (count_va)
+      hk_xfer_check_draw(cmd, count_va, count_va + sizeof(uint32_t));
+   hk_g17p_note_depth_use(cmd);
+
+   /* Ensure no hoisted vertex preamble is active so per-draw Ioto loaders run
+    * cleanly per draw, without forcing redundant root/state rebuilds across
+    * consecutive indirect-state draws sharing the same PSO and descriptors. */
+   const bool prev_hoist_req = gfx->g17p_hoist_preamble_requested;
+   const uint64_t prev_hoist_va = gfx->g17p_hoisted_preamble_va;
+   gfx->g17p_hoist_preamble_requested = false;
+   gfx->g17p_hoisted_preamble_va = 0;
+   if (prev_hoist_va != 0 ||
+       (gfx->g17p_vdm_update_memo.valid &&
+        gfx->g17p_vdm_update_memo.key.hoisted_preamble)) {
+      gfx->g17p_bind_tail.valid = false;
+      gfx->g17p_vdm_update_memo.valid = false;
+      hk_root_mark_dirty(&gfx->descriptors);
+   } else if (!gfx->root) {
+      hk_root_mark_dirty(&gfx->descriptors);
+   }
+
+   bool needs_idx_robust = false;
+   bool tail_emitted = false;
+   struct hk_cs *cs = hk_flush_gfx_state(
+      cmd, 0, &first_draw, &needs_idx_robust, &tail_emitted, NULL, NULL);
+   if (!cs || vk_command_buffer_has_error(&cmd->vk)) {
+      gfx->g17p_hoist_preamble_requested = prev_hoist_req;
+      gfx->g17p_hoisted_preamble_va = prev_hoist_va;
+      return true;
+   }
+
+   if (needs_idx_robust ||
+       !hk_g17p_indirect_records_eligible(cmd, &first_draw, false) ||
+       !hk_gfx_republishes_render_state(cmd)) {
+      if (fail_line_out)
+         *fail_line_out = __LINE__;
+      hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
+      gfx->g17p_hoist_preamble_requested = prev_hoist_req;
+      gfx->g17p_hoisted_preamble_va = prev_hoist_va;
+      return vk_command_buffer_has_error(&cmd->vk);
+   }
+
+   struct hk_linked_shader *linked_vs = gfx->linked[MESA_SHADER_VERTEX];
+   struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
+   struct hk_shader *sw_vs = hk_bound_sw_vs(gfx);
+   struct hk_linked_shader *linked_hw_vs =
+      hk_linked_hw_vs(cmd, hw_vs, sw_vs, linked_vs);
+
+   struct hk_shader *fs = hk_bound_fs(cmd);
+   struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
+   struct hk_shader *fs_src = fs;
+   if (linked_fs && linked_fs->g17p_layout)
+      fs_src = linked_fs->g17p_layout;
+   if (fs_src && linked_fs)
+      fs_src = hk_linked_shader_source(fs_src, linked_fs);
+
+   struct hk_vdm_allocation *root_span = NULL;
+   struct hk_vdm_allocation *draw_ids_span = NULL;
+   struct hk_vdm_allocation *vs_ioto_span = NULL;
+   struct hk_vdm_allocation *fs_ioto_span = NULL;
+   struct hk_vdm_allocation *sub_vdm_span = NULL;
+   struct agx_bo *root_bo = NULL;
+   struct agx_bo *vs_ioto_bo = NULL;
+   struct agx_bo *fs_ioto_bo = NULL;
+
+   struct hk_agx3_indirect_stage_ranges vs_probed;
+   struct hk_agx3_indirect_stage_ranges fs_probed;
+   memset(&fs_probed, 0, sizeof(fs_probed));
+   if (!hw_vs || !linked_hw_vs ||
+       !hk_agx3_indirect_state_probe_stage(cmd, hw_vs, linked_hw_vs,
+                                           &vs_probed))
+      HK_IDS_FALLBACK();
+   if (fs_src && linked_fs &&
+       !hk_agx3_indirect_state_probe_stage(cmd, fs_src, linked_fs, &fs_probed))
+      HK_IDS_FALLBACK();
+
+   const bool vs_uses_root_or_push =
+      vs_probed.needs_push || vs_probed.needs_full_root;
+   const bool fs_uses_root_or_push =
+      fs_probed.needs_push || fs_probed.needs_full_root;
+   const bool any_root_or_push = vs_uses_root_or_push || fs_uses_root_or_push;
+   const bool is_push_only =
+      any_root_or_push && !vs_probed.needs_full_root &&
+      !fs_probed.needs_full_root;
+   const bool uses_draw_id = vs_probed.needs_draw_id;
+   const bool vs_needs_per_draw =
+      vs_uses_root_or_push || vs_probed.needs_draw_params || uses_draw_id;
+   const bool fs_needs_per_draw = fs_uses_root_or_push;
+
+   const uint32_t param_offset_B =
+      indexed ? offsetof(VkDrawIndexedIndirectCommand, vertexOffset)
+              : offsetof(VkDrawIndirectCommand, firstVertex);
+
+   uint8_t vdm_tmpl[160];
+   uint32_t vdm_pos = 0;
+   uint32_t vdm_pipeline_word_off = UINT32_MAX;
+   uint32_t vdm_pipeline_raw_template = 0;
+   uint32_t vdm_fs_ppp_word_off = UINT32_MAX;
+   uint32_t fs_ppp_pipeline_raw_template = 0;
+   uint64_t fs_ppp_template_gpu = 0;
+   uint32_t draw_state_offset = 0;
+
+   if (vs_needs_per_draw) {
+      const enum agx_vdm_state_update_draw_path draw_path =
+         first_draw.indexed ? AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_INDEXED
+                            : AGX_VDM_STATE_UPDATE_DRAW_INDIRECT_NONINDEXED;
+      const bool rasterization_enabled = hk_native_vertex_template_enabled(
+         hk_rast_discard(cmd), hw_vs->info.writes_external_memory,
+         hk_g17p_xfb_vertex_side_effects(cmd, hw_vs));
+      const struct hk_g17p_vdm_update_key *memo =
+         &gfx->g17p_vdm_update_memo.key;
+      if (!gfx->g17p_vdm_update_memo.valid ||
+          memo->hw_vs != hw_vs || memo->draw_path != draw_path ||
+          memo->rasterization_enabled != rasterization_enabled ||
+          memo->provoking != gfx->provoking ||
+          memo->primitive_id != gfx->generate_primitive_id ||
+          !memo->ordinary ||
+          memo->selector_valid != cs->agx3_active_context_selector_valid ||
+          memo->selector != cs->agx3_raw_active_context_selector)
+         HK_IDS_FALLBACK();
+
+      const struct agx_vdm_state_update *upd =
+         &gfx->g17p_vdm_update_memo.encoded;
+      const struct agx_vdm_state_update_program_info *program =
+         hk_hw_vs_vdm_state_update(hw_vs, memo->hoisted_preamble);
+      vdm_pipeline_raw_template =
+         program->template_info.raw_state_load_count_18 << 3;
+      struct agx_vdm_state_vertex_pipeline_pair expected_pair;
+      if (upd->length != AGX_VDM_STATE_UPDATE_LENGTH ||
+          vdm_pos + upd->length > sizeof(vdm_tmpl) ||
+          !agx_vdm_state_vertex_pipeline_pair_pack(
+             dev->dev.chip, gfx->g17p_vdm_update_memo.pipeline_program,
+             vdm_pipeline_raw_template, &expected_pair) ||
+          memcmp(upd->bytes + 8, expected_pair.bytes,
+                 sizeof(expected_pair.bytes)) != 0)
+         HK_IDS_FALLBACK();
+      memcpy(vdm_tmpl + vdm_pos, upd->bytes, upd->length);
+      vdm_pipeline_word_off = vdm_pos / 4u + 2u;
+      vdm_pos += upd->length;
+   }
+
+   if (fs_needs_per_draw) {
+      if (!gfx->g17p_bind_tail_memo.valid ||
+          gfx->g17p_bind_tail_memo.fs != fs_src ||
+          gfx->g17p_bind_tail_memo.hw_vs != hw_vs)
+         HK_IDS_FALLBACK();
+
+      const struct agx_ppp_hal200_fragment_fields *fs_fields =
+         &gfx->g17p_bind_tail_memo.fs_fields;
+      struct agx_ppp_hal200_graphics_core fs_ppp_record;
+      struct agx_vdm_state_vertex_pipeline_pair expected_fs_pair;
+      if (!agx_ppp_hal200_fragment_core_pack(dev->dev.chip, fs_fields,
+                                             &fs_ppp_record) ||
+          fs_ppp_record.length != 28u ||
+          !agx_vdm_state_vertex_pipeline_pair_pack(
+             dev->dev.chip, fs_fields->stage_program,
+             fs_fields->stage_program_template, &expected_fs_pair) ||
+          memcmp(fs_ppp_record.bytes + 16, expected_fs_pair.bytes,
+                 sizeof(expected_fs_pair.bytes)) != 0 ||
+          vdm_pos + AGX_VDM_PPP_STATE_CORE_LENGTH > sizeof(vdm_tmpl))
+         HK_IDS_FALLBACK();
+
+      fs_ppp_pipeline_raw_template = fs_fields->stage_program_template;
+      fs_ppp_template_gpu =
+         hk_pool_upload(cmd, fs_ppp_record.bytes, fs_ppp_record.length, 16);
+      if (!fs_ppp_template_gpu)
+         HK_IDS_FALLBACK();
+
+      vdm_fs_ppp_word_off = vdm_pos / 4u;
+      memset(vdm_tmpl + vdm_pos, 0, AGX_VDM_PPP_STATE_CORE_LENGTH);
+      vdm_pos += AGX_VDM_PPP_STATE_CORE_LENGTH;
+   }
+
+   const uint32_t body_off = vdm_pos;
+   {
+      const struct agx_vdm_hal200_indirect_draw_fields fields = {
+         .draw_state_context_offset = 4,
+         .primitive = (uint8_t)gfx->topology,
+         .indexed = first_draw.indexed,
+         .index_size_B =
+            first_draw.indexed ? agx_index_size_to_B(first_draw.index_size) : 0,
+         .restart_enable = first_draw.restart,
+         .restart_index = hk_draw_restart_index(cmd, first_draw),
+         .index_buffer = first_draw.index_buffer,
+         .index_buffer_range_B = first_draw.index_buffer_range_B,
+         .indirect_buffer = first_draw.b.ptr,
+      };
+      struct agx_vdm_hal200_indirect_draw encoded;
+      size_t emitted = 0;
+      if (!agx_vdm_hal200_indirect_draw_pack(dev->dev.chip, &fields,
+                                             &encoded) ||
+          !agx_vdm_hal200_draw_emit(dev->dev.chip, encoded.bytes,
+                                    encoded.length, false, vdm_tmpl + vdm_pos,
+                                    sizeof(vdm_tmpl) - vdm_pos, &emitted))
+         HK_IDS_FALLBACK();
+      vdm_pos += emitted;
+   }
+
+   if ((vdm_pos % 4u) != 0 || vdm_pos > sizeof(vdm_tmpl))
+      HK_IDS_FALLBACK();
+
+   const uint32_t vdm_record_dwords = vdm_pos / 4u;
+   const uint32_t vdm_indirect_word_off =
+      body_off / 4u + (indexed ? 4u : 1u);
+   if (vdm_indirect_word_off + 2u > vdm_record_dwords)
+      HK_IDS_FALLBACK();
+   uint32_t check_hi = 0, check_lo = 0;
+   memcpy(&check_hi, vdm_tmpl + vdm_indirect_word_off * 4u, 4);
+   memcpy(&check_lo, vdm_tmpl + (vdm_indirect_word_off + 1u) * 4u, 4);
+   if (check_hi != (uint32_t)((draw_op_va >> 32) & 0xffffu) ||
+       check_lo != ((uint32_t)draw_op_va & 0xfffffffcu))
+      HK_IDS_FALLBACK();
+
+   if (tail_emitted && !hk_g17p_draw_state_offset(cmd, cs, &draw_state_offset))
+      HK_IDS_FALLBACK();
+
+   if (!tail_emitted) {
+      hk_ensure_cs_has_space(cmd, cs, 16);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         goto fallback_err;
+   } else {
+      assert(cs->current + 16 <= cs->end);
+   }
+
+   const uint64_t return_va = hk_cs_current_addr(cs) +
+                              (tail_emitted ? 4u : 0u) +
+                              AGX_VDM_STREAM_LINK_CORE_LENGTH;
+   uint64_t return_compact = 0;
+   if (!hk_agx3_vdm_stream_target(cmd, return_va, &return_compact))
+      HK_IDS_FALLBACK();
+
+   struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+
+   uint64_t root_out_gpu = 0;
+   uint64_t root_template_gpu = 0;
+   uint32_t root_copy_dwords = 0;
+   uint32_t root_stride_B = 0;
+   uint32_t root_push_off_B = 0;
+   if (any_root_or_push) {
+      const uint32_t root_copy_B =
+         is_push_only ? HK_MAX_PUSH_SIZE
+                      : (uint32_t)sizeof(struct hk_root_descriptor_table);
+      root_copy_dwords = root_copy_B / 4u;
+      root_stride_B = ALIGN_POT(root_copy_B, 64u);
+      root_push_off_B = is_push_only ? 0u : hk_root_descriptor_offset(push);
+      const size_t total_root_B = (size_t)max_draw_count * root_stride_B;
+      if (total_root_B == 0)
+         HK_IDS_FALLBACK();
+
+      if (total_root_B <= HK_CMD_SLAB_MAX_SIZE) {
+         struct agx_ptr rp;
+         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU, total_root_B,
+                                    64, &rp, &root_span) != VK_SUCCESS)
+            HK_IDS_FALLBACK();
+         root_out_gpu = rp.gpu;
+      } else {
+         root_bo = agx_bo_create(&dev->dev, total_root_B, 64, AGX_BO_NO_CPU_MAP,
+                                 "Indirect state roots");
+         if (!root_bo || !root_bo->va)
+            HK_IDS_FALLBACK();
+         root_out_gpu = root_bo->va->addr;
+      }
+
+      if (!root_out_gpu || (root_out_gpu & 63u) != 0 ||
+          root_out_gpu >= va_limit || total_root_B > va_limit - root_out_gpu)
+         HK_IDS_FALLBACK();
+
+      const void *tmpl_src = is_push_only
+                                ? (const void *)gfx->descriptors.root.push
+                                : (const void *)&gfx->descriptors.root;
+      root_template_gpu = hk_pool_upload(cmd, tmpl_src, root_copy_B, 16);
+      if (!root_template_gpu)
+         HK_IDS_FALLBACK();
+   }
+
+   uint64_t draw_ids_gpu = 0;
+   if (uses_draw_id) {
+      struct agx_ptr draw_ids;
+      if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU,
+                                 (size_t)max_draw_count * sizeof(uint32_t), 64,
+                                 &draw_ids, &draw_ids_span) != VK_SUCCESS)
+         HK_IDS_FALLBACK();
+      draw_ids_gpu = draw_ids.gpu;
+   }
+
+   uint64_t vs_ioto_out_gpu = 0;
+   uint64_t vs_ioto_write_gpu = 0;
+   uint64_t vs_ioto_template_gpu = 0;
+   uint32_t vs_ioto_copy_dwords = 0;
+   uint32_t vs_ioto_stride_B = 0;
+   struct libagx_indirect_ioto_reloc vs_relocs[LIBAGX_INDIRECT_STATE_MAX_RELOCS];
+   uint32_t vs_reloc_count = 0;
+   if (vs_needs_per_draw) {
+      if (!hk_agx3_indirect_state_ioto_prepare(
+             cmd, hw_vs, linked_hw_vs, &vs_probed, draw_op_va, stride,
+             param_offset_B, draw_ids_gpu, root_out_gpu, root_stride_B,
+             is_push_only, max_draw_count, &vs_ioto_template_gpu,
+             &vs_ioto_copy_dwords, &vs_ioto_stride_B, vs_relocs,
+             &vs_reloc_count))
+         HK_IDS_FALLBACK();
+
+      const size_t total_vs_ioto_B = (size_t)max_draw_count * vs_ioto_stride_B;
+      if (total_vs_ioto_B == 0)
+         HK_IDS_FALLBACK();
+
+      if (total_vs_ioto_B <= HK_CMD_SLAB_MAX_SIZE) {
+         struct agx_ptr sub_ioto;
+         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU, total_vs_ioto_B,
+                                    AGX_IOTO_PROGRAM_ALIGNMENT, &sub_ioto,
+                                    &vs_ioto_span) != VK_SUCCESS)
+            HK_IDS_FALLBACK();
+         vs_ioto_out_gpu = sub_ioto.gpu;
+         vs_ioto_write_gpu = vs_ioto_span->write_va;
+      } else {
+         if (dev->dev.is_d3dkmt)
+            HK_IDS_FALLBACK();
+         vs_ioto_bo =
+            agx_bo_create(&dev->dev, total_vs_ioto_B,
+                          AGX_IOTO_PROGRAM_ALIGNMENT,
+                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_NO_CPU_MAP,
+                          "Indirect state VS Ioto");
+         if (!vs_ioto_bo || !vs_ioto_bo->va)
+            HK_IDS_FALLBACK();
+         vs_ioto_out_gpu = vs_ioto_bo->va->addr;
+         vs_ioto_write_gpu = vs_ioto_out_gpu;
+      }
+
+      if (!vs_ioto_out_gpu || !vs_ioto_write_gpu ||
+          (vs_ioto_out_gpu & 0x3fu) != 0 || (vs_ioto_write_gpu & 0x3fu) != 0 ||
+          vs_ioto_out_gpu >= va_limit ||
+          total_vs_ioto_B > va_limit - vs_ioto_out_gpu ||
+          vs_ioto_write_gpu >= va_limit ||
+          total_vs_ioto_B > va_limit - vs_ioto_write_gpu)
+         HK_IDS_FALLBACK();
+   }
+
+   uint64_t fs_ioto_out_gpu = 0;
+   uint64_t fs_ioto_write_gpu = 0;
+   uint64_t fs_ioto_template_gpu = 0;
+   uint32_t fs_ioto_copy_dwords = 0;
+   uint32_t fs_ioto_stride_B = 0;
+   struct libagx_indirect_ioto_reloc fs_relocs[LIBAGX_INDIRECT_STATE_MAX_RELOCS];
+   uint32_t fs_reloc_count = 0;
+   if (fs_needs_per_draw) {
+      if (!hk_agx3_indirect_state_ioto_prepare(
+             cmd, fs_src, linked_fs, &fs_probed, draw_op_va, stride,
+             param_offset_B, 0, root_out_gpu, root_stride_B, is_push_only,
+             max_draw_count, &fs_ioto_template_gpu, &fs_ioto_copy_dwords,
+             &fs_ioto_stride_B, fs_relocs, &fs_reloc_count))
+         HK_IDS_FALLBACK();
+
+      const size_t total_fs_ioto_B = (size_t)max_draw_count * fs_ioto_stride_B;
+      if (total_fs_ioto_B == 0)
+         HK_IDS_FALLBACK();
+
+      if (total_fs_ioto_B <= HK_CMD_SLAB_MAX_SIZE) {
+         struct agx_ptr sub_ioto;
+         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU, total_fs_ioto_B,
+                                    AGX_IOTO_PROGRAM_ALIGNMENT, &sub_ioto,
+                                    &fs_ioto_span) != VK_SUCCESS)
+            HK_IDS_FALLBACK();
+         fs_ioto_out_gpu = sub_ioto.gpu;
+         fs_ioto_write_gpu = fs_ioto_span->write_va;
+      } else {
+         if (dev->dev.is_d3dkmt)
+            HK_IDS_FALLBACK();
+         fs_ioto_bo =
+            agx_bo_create(&dev->dev, total_fs_ioto_B,
+                          AGX_IOTO_PROGRAM_ALIGNMENT,
+                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_NO_CPU_MAP,
+                          "Indirect state FS Ioto");
+         if (!fs_ioto_bo || !fs_ioto_bo->va)
+            HK_IDS_FALLBACK();
+         fs_ioto_out_gpu = fs_ioto_bo->va->addr;
+         fs_ioto_write_gpu = fs_ioto_out_gpu;
+      }
+
+      if (!fs_ioto_out_gpu || !fs_ioto_write_gpu ||
+          (fs_ioto_out_gpu & 0x3fu) != 0 || (fs_ioto_write_gpu & 0x3fu) != 0 ||
+          fs_ioto_out_gpu >= va_limit ||
+          total_fs_ioto_B > va_limit - fs_ioto_out_gpu ||
+          fs_ioto_write_gpu >= va_limit ||
+          total_fs_ioto_B > va_limit - fs_ioto_write_gpu)
+         HK_IDS_FALLBACK();
+   }
+
+   const size_t sub_vdm_area_B = (size_t)max_draw_count * vdm_pos +
+                                 AGX_VDM_STREAM_LINK_CORE_LENGTH +
+                                 HK_CS_SPACE_PADDING;
+   const size_t fs_ppp_off_B =
+      fs_needs_per_draw ? ALIGN_POT(sub_vdm_area_B, 64u) : 0u;
+   const size_t total_vdm_bytes =
+      fs_needs_per_draw ? (fs_ppp_off_B + (size_t)max_draw_count * 64u)
+                        : sub_vdm_area_B;
+   if (total_vdm_bytes > HK_CMD_SLAB_MAX_SIZE)
+      HK_IDS_FALLBACK();
+
+   struct agx_ptr sub_vdm;
+   if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_VDM_GPU, total_vdm_bytes, 256,
+                              &sub_vdm, &sub_vdm_span) != VK_SUCCESS)
+      HK_IDS_FALLBACK();
+   uint64_t sub_vdm_gpu = sub_vdm.gpu;
+   uint64_t sub_vdm_compact = 0;
+   const uint64_t last_vdm_off = total_vdm_bytes - 4u;
+
+   if (hk_g17p_vdm_low_window_enabled(&dev->dev)) {
+      if (sub_vdm_span->alias) {
+         uint32_t alias_compact = 0;
+         if (!agx_g17p_vdm_alias_compact(sub_vdm_span->alias, &alias_compact) ||
+             !agx_g17p_vdm_alias_range_valid(sub_vdm_span->alias,
+                                             total_vdm_bytes) ||
+             (uint64_t)alias_compact + last_vdm_off > UINT32_MAX)
+            HK_IDS_FALLBACK();
+         sub_vdm_gpu = sub_vdm_span->alias;
+         sub_vdm_compact = alias_compact;
+      } else {
+         uint64_t end_compact = 0;
+         if (!agx_g17p_vdm_payload_compact(sub_vdm_gpu, &sub_vdm_compact) ||
+             sub_vdm_compact >= (UINT64_C(1) << 39) ||
+             !agx_g17p_vdm_payload_compact(sub_vdm_gpu + last_vdm_off,
+                                           &end_compact) ||
+             end_compact != sub_vdm_compact + last_vdm_off ||
+             end_compact >= (UINT64_C(1) << 39))
+            HK_IDS_FALLBACK();
+      }
+   } else {
+      uint64_t end_compact = 0;
+      if (!hk_agx3_vdm_stream_target(cmd, sub_vdm_gpu, &sub_vdm_compact) ||
+          !hk_agx3_vdm_stream_target(cmd, sub_vdm_gpu + last_vdm_off,
+                                     &end_compact) ||
+          end_compact != sub_vdm_compact + last_vdm_off)
+         HK_IDS_FALLBACK();
+   }
+
+   struct agx_vdm_stream_link_core jump_link;
+   if (!agx_vdm_stream_link_core_pack(dev->dev.chip, sub_vdm_compact,
+                                      &jump_link))
+      HK_IDS_FALLBACK();
+
+   const uint64_t vdm_template_gpu = hk_pool_upload(cmd, vdm_tmpl, vdm_pos, 16);
+   if (!vdm_template_gpu)
+      HK_IDS_FALLBACK();
+
+   struct libagx_indirect_state_desc st_desc = {
+      .root_out = root_out_gpu,
+      .root_template = root_template_gpu,
+      .fs_ioto_out = fs_ioto_out_gpu,
+      .fs_ioto_write_out = fs_ioto_write_gpu,
+      .fs_ioto_template = fs_ioto_template_gpu,
+      .fs_ppp_out = fs_needs_per_draw ? (sub_vdm_gpu + fs_ppp_off_B) : 0,
+      .fs_ppp_compact_base =
+         fs_needs_per_draw ? (sub_vdm_compact + fs_ppp_off_B) : 0,
+      .fs_ppp_template = fs_ppp_template_gpu,
+      .draw_op_off_B = draw_op_off,
+      .root_copy_dwords = root_copy_dwords,
+      .root_stride_B = root_stride_B,
+      .root_push_off_B = root_push_off_B,
+      .root_write_self_addr = (any_root_or_push && !is_push_only) ? 1u : 0u,
+      .vdm_fs_ppp_word_off = vdm_fs_ppp_word_off,
+      .fs_ioto_copy_dwords = fs_ioto_copy_dwords,
+      .fs_ioto_stride_B = fs_ioto_stride_B,
+      .fs_ppp_pipeline_raw_template = fs_ppp_pipeline_raw_template,
+      .vs_reloc_count = vs_reloc_count,
+      .fs_reloc_count = fs_reloc_count,
+      .num_push_copies = info->num_push_copies,
+   };
+   for (uint32_t c = 0; c < info->num_push_copies; ++c) {
+      st_desc.push_copies[c] = (struct libagx_indirect_state_push_copy){
+         .src_off_B = info->push_copies[c].src_off_B,
+         .dst_off_B = info->push_copies[c].dst_off_B,
+         .size_B = info->push_copies[c].size_B,
+         .pad = 0,
+      };
+   }
+   if (vs_reloc_count)
+      memcpy(st_desc.vs_relocs, vs_relocs,
+             vs_reloc_count * sizeof(vs_relocs[0]));
+   if (fs_reloc_count)
+      memcpy(st_desc.fs_relocs, fs_relocs,
+             fs_reloc_count * sizeof(fs_relocs[0]));
+
+   const uint64_t st_desc_gpu = hk_pool_upload(cmd, &st_desc, sizeof(st_desc), 8);
+   if (!st_desc_gpu)
+      HK_IDS_FALLBACK();
+
+   struct libagx_indirect_vdm_desc desc = {
+      .sub_vdm = sub_vdm_gpu,
+      .vdm_template = vdm_template_gpu,
+      .in_buffer = arg_va,
+      .count_buffer = count_va,
+      .return_link_compact = return_compact,
+      .ioto_out = vs_ioto_out_gpu,
+      .ioto_template = vs_ioto_template_gpu,
+      .draw_ids_out = draw_ids_gpu,
+      .max_draw_count = max_draw_count,
+      .in_stride_B = stride,
+      .vdm_record_dwords = vdm_record_dwords,
+      .vdm_indirect_word_off = vdm_indirect_word_off,
+      .vdm_pipeline_word_off = vdm_pipeline_word_off,
+      .vdm_pipeline_raw_template = vdm_pipeline_raw_template,
+      .param_offset_B = param_offset_B,
+      .ioto_copy_dwords = vs_ioto_copy_dwords,
+      .ioto_stride_B = vs_ioto_stride_B,
+      .reloc_count = 0,
+      .state_desc = st_desc_gpu,
+      .ioto_write_out = vs_ioto_write_gpu,
+   };
+   const uint64_t desc_gpu = hk_pool_upload(cmd, &desc, sizeof(desc), 8);
+   if (!desc_gpu)
+      HK_IDS_FALLBACK();
+
+   /* Commit allocations and main-stream jump. */
+   if (root_span)
+      list_addtail(&root_span->link, &cmd->vdm_allocations);
+   if (draw_ids_span)
+      list_addtail(&draw_ids_span->link, &cmd->vdm_allocations);
+   if (vs_ioto_span)
+      list_addtail(&vs_ioto_span->link, &cmd->vdm_allocations);
+   if (fs_ioto_span)
+      list_addtail(&fs_ioto_span->link, &cmd->vdm_allocations);
+   if (sub_vdm_span)
+      list_addtail(&sub_vdm_span->link, &cmd->vdm_allocations);
+   if (root_bo)
+      util_dynarray_append(&cmd->large_bos, root_bo);
+   if (vs_ioto_bo)
+      util_dynarray_append(&cmd->large_bos, vs_ioto_bo);
+   if (fs_ioto_bo)
+      util_dynarray_append(&cmd->large_bos, fs_ioto_bo);
+
+   if (tail_emitted) {
+      memcpy(cs->current, &draw_state_offset, sizeof(draw_state_offset));
+      cs->current += sizeof(draw_state_offset);
+   }
+   memcpy(cs->current, jump_link.bytes, jump_link.length);
+   cs->current += jump_link.length;
+   cs->stream_linked = true;
+   cs->restart_index_set = false;
+   cs->g17p_bind_tail.valid = false;
+   hk_cs_invalidate_vdm_vertex_state(cs);
+   cs->g17p_primitive_bound = UINT64_MAX;
+
+   if (unlikely(!cmd->state.gfx.render.first_draw_seen))
+      hk_g17p_note_first_draw(cmd, cs, first_draw);
+
+   cs->stats.calls++;
+   cs->stats.cmds++;
+   hk_upload_stat(cmd, draws, max_draw_count);
+   hk_note_attachmentless_draws(cmd, cs, 1);
+   hk_note_pre_raster_images(cmd, cs);
+   hk_m5_note_render_resources(cmd, cs);
+   if (unlikely(dev->frame_anatomy)) {
+      hk_frame_anatomy_note_fs(cs, hk_bound_fs(cmd));
+      hk_frame_anatomy_note_vs(cs, hw_vs);
+      hk_frame_anatomy_note_m5_fragment(cs);
+   }
+
+   hk_primary_private_begin(cmd, true);
+   libagx_build_indirect_vdm(
+      cmd, agx_1d((max_draw_count + 1u) * LIBAGX_INDIRECT_VDM_LANES_PER_DRAW),
+      AGX_BARRIER_OVERLAP | AGX_PREGFX, desc_gpu);
+   if (cmd->current_cs.pre_gfx) {
+      cmd->current_cs.pre_gfx->pre_gfx_writes_preamble = true;
+      cmd->current_cs.pre_gfx->cdm_flush_pending = true;
+   }
+   hk_primary_private_end(cmd);
+
+   if (vs_needs_per_draw) {
+      gfx->g17p_draw_id_host_valid = false;
+      gfx->g17p_ioto[0].loader_program = 0;
+   }
+   if (fs_needs_per_draw) {
+      gfx->g17p_ioto[1].loader_program = 0;
+      cs->g17p_bind_tail.fs_program = 0;
+      gfx->g17p_bind_tail.valid = false;
+   }
+
+   gfx->g17p_hoist_preamble_requested = prev_hoist_req;
+   gfx->g17p_hoisted_preamble_va = prev_hoist_va;
+   return true;
+
+fallback:
+   if (fail_line_out)
+      *fail_line_out = fail_line;
+   if (root_span)
+      hk_device_free_span(dev, root_span);
+   if (draw_ids_span)
+      hk_device_free_span(dev, draw_ids_span);
+   if (vs_ioto_span)
+      hk_device_free_span(dev, vs_ioto_span);
+   if (fs_ioto_span)
+      hk_device_free_span(dev, fs_ioto_span);
+   if (sub_vdm_span)
+      hk_device_free_span(dev, sub_vdm_span);
+   if (root_bo)
+      agx_bo_unreference(&dev->dev, root_bo);
+   if (vs_ioto_bo)
+      agx_bo_unreference(&dev->dev, vs_ioto_bo);
+   if (fs_ioto_bo)
+      agx_bo_unreference(&dev->dev, fs_ioto_bo);
+   hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
+   gfx->g17p_hoist_preamble_requested = prev_hoist_req;
+   gfx->g17p_hoisted_preamble_va = prev_hoist_va;
+   return vk_command_buffer_has_error(&cmd->vk);
+
+fallback_err:
+   if (root_span)
+      hk_device_free_span(dev, root_span);
+   if (draw_ids_span)
+      hk_device_free_span(dev, draw_ids_span);
+   if (vs_ioto_span)
+      hk_device_free_span(dev, vs_ioto_span);
+   if (fs_ioto_span)
+      hk_device_free_span(dev, fs_ioto_span);
+   if (sub_vdm_span)
+      hk_device_free_span(dev, sub_vdm_span);
+   if (root_bo)
+      agx_bo_unreference(&dev->dev, root_bo);
+   if (vs_ioto_bo)
+      agx_bo_unreference(&dev->dev, vs_ioto_bo);
+   if (fs_ioto_bo)
+      agx_bo_unreference(&dev->dev, fs_ioto_bo);
+   gfx->g17p_hoist_preamble_requested = prev_hoist_req;
+   gfx->g17p_hoisted_preamble_va = prev_hoist_va;
+   return true;
+#undef HK_IDS_FAIL
+#undef HK_IDS_FALLBACK
 }
 
 static uint32_t

@@ -76,6 +76,19 @@ enum agx_bo_flags {
     * so KMD does not resync idle pooled command BOs on every submit.
     */
    AGX_BO_EXPLICIT_CPU_SYNC = 1 << 12,
+
+   /* Windows D3DKMT UMD-only: shared/imported BO that this device only
+    * GPU-writes (e.g. WSI blit destination) and never reads after external CPU
+    * writes. Excluded from ambient per-submit v6 read_ranges while remaining in
+    * GPU write-back tracking. Never passed to KMD.
+    */
+   AGX_BO_NO_AMBIENT_CPU_READ = 1 << 13,
+
+   /* Windows D3DKMT UMD-only: BO that is never GPU-written (e.g. D3D12 UPLOAD
+    * heap). Excluded from conservative_primaries cached_writable_cpu so
+    * transient upload heaps never enter primary_writes. Never passed to KMD.
+    */
+   AGX_BO_NO_CONSERVATIVE_WRITE = 1 << 14,
 };
 
 enum agx_va_flags {

@@ -397,6 +397,7 @@ add_or_find_pso_binding(struct remap_ctx *ctx,
                         bool is_uav_counter)
 {
    struct aurora_d3d12_pso *pso = ctx->pso;
+   struct aurora_d3d12_device *dev = pso->dev;
 
    bool unbounded = (range_size == 0 || range_size == UINT32_MAX ||
                      range_size > AURORA_D3D12_MAX_BINDLESS_COUNT);
@@ -424,19 +425,58 @@ add_or_find_pso_binding(struct remap_ctx *ctx,
          } else if (count > b->count) {
             b->count = count;
          }
-         return b->vk_binding;
+         return i;
       }
    }
 
    if (pso->num_bindings >= AURORA_D3D12_MAX_PSO_BINDINGS)
       return 0;
 
+   /* Place unbounded and large (>256) descriptor-table / direct-heap arrays in
+    * their own dedicated descriptor set (set >= 1, binding 0) backed by a
+    * canonical per-type VkDescriptorSetLayout with VARIABLE_DESCRIPTOR_COUNT.
+    * This lets all draws and PSOs share one cached bindless VkDescriptorSet per
+    * (allocator, heap, table, type) instead of cloning multi-MiB arrays into
+    * Set 0 on every draw call. */
+   uint32_t max_sets = (dev && dev->vk_caps.max_bound_descriptor_sets > 1u)
+                          ? (dev->vk_caps.max_bound_descriptor_sets - 1u)
+                          : 7u;
+   if (max_sets > AURORA_D3D12_MAX_BINDLESS_SETS)
+      max_sets = AURORA_D3D12_MAX_BINDLESS_SETS;
+   int bslot = aurora_d3d12_bindless_slot_for_type(vk_type);
+   bool can_bindless_set =
+      dev && dev->vk_caps.descriptor_indexing &&
+      bslot >= 0 && dev->bindless_dsl[bslot] != VK_NULL_HANDLE &&
+      static_sampler_idx < 0 &&
+      (param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP ||
+       (param_idx != UINT32_MAX && table_offset != UINT32_MAX)) &&
+      (unbounded || count > AURORA_D3D12_BINDLESS_THRESHOLD) &&
+      pso->num_bindless_sets < max_sets;
+
    uint32_t idx = pso->num_bindings++;
    struct aurora_d3d12_pso_binding *b = &pso->bindings[idx];
-   b->vk_binding = idx;
+   if (can_bindless_set) {
+      b->vk_set = 1u + pso->num_bindless_sets;
+      b->vk_binding = 0u;
+      b->is_unbounded = true;
+      pso->bindless_binding_idx[pso->num_bindless_sets++] = idx;
+   } else {
+      b->vk_set = 0u;
+      b->vk_binding = pso->set0_binding_count++;
+      b->is_unbounded = unbounded;
+      if (param_idx < AURORA_D3D12_MAX_ROOT_PARAMS)
+         pso->set0_root_param_mask |= (UINT64_C(1) << param_idx);
+      if (static_sampler_idx < 0 &&
+          (param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP ||
+           table_offset != UINT32_MAX)) {
+         if (vk_type == VK_DESCRIPTOR_TYPE_SAMPLER)
+            pso->set0_uses_sampler_heap = true;
+         else
+            pso->set0_uses_cbv_heap = true;
+      }
+   }
    b->vk_type = vk_type;
    b->count = count;
-   b->is_unbounded = unbounded;
    b->is_uav_counter = is_uav_counter;
    b->root_param_idx = param_idx;
    b->table_offset = table_offset;
@@ -445,21 +485,21 @@ add_or_find_pso_binding(struct remap_ctx *ctx,
    b->reg_index = reg;
    b->range_type = (uint32_t)range_type;
    b->stages = ctx->stage_flag;
-   return b->vk_binding;
+   return idx;
 }
 
 /* Record whether an image binding is declared plain or arrayed, so a
  * one-slice view (which the DDI does not tag either way) is bound with the
  * matching Vulkan view type. Stages that disagree leave it unknown. */
 static void
-note_binding_image_dim(struct remap_ctx *ctx, uint32_t bind,
+note_binding_image_dim(struct remap_ctx *ctx, uint32_t idx,
                        const dxil_spv_d3d_binding *d3d)
 {
    struct aurora_d3d12_pso *pso = ctx->pso;
-   if (bind >= pso->num_bindings)
+   if (idx >= pso->num_bindings)
       return;
-   struct aurora_d3d12_pso_binding *b = &pso->bindings[bind];
-   if (b->vk_binding != bind || b->reg_space != d3d->register_space ||
+   struct aurora_d3d12_pso_binding *b = &pso->bindings[idx];
+   if (b->reg_space != d3d->register_space ||
        b->reg_index != d3d->register_index ||
        (b->vk_type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
         b->vk_type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE))
@@ -499,14 +539,14 @@ remap_cbv_cb(void *userdata,
 
    /* SM 6.6 ResourceDescriptorHeap[] direct heap indexing */
    if (d3d->register_space == UINT32_MAX && d3d->register_index == UINT32_MAX) {
-      uint32_t bind = add_or_find_pso_binding(
+      uint32_t idx = add_or_find_pso_binding(
          ctx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
          AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
       vk->push_constant = DXIL_SPV_FALSE;
-      vk->vulkan.uniform_binding.set = 0;
-      vk->vulkan.uniform_binding.binding = bind;
+      vk->vulkan.uniform_binding.set = ctx->pso->bindings[idx].vk_set;
+      vk->vulkan.uniform_binding.binding = ctx->pso->bindings[idx].vk_binding;
       vk->vulkan.uniform_binding.bindless.use_heap = DXIL_SPV_TRUE;
       vk->vulkan.uniform_binding.bindless.heap_root_offset = 0;
       vk->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
@@ -527,15 +567,15 @@ remap_cbv_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
-   uint32_t bind = add_or_find_pso_binding(
+   uint32_t idx = add_or_find_pso_binding(
       ctx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
       D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,
       d3d->register_space, d3d->register_index, d3d->range_size,
       p, toff, -1, false);
 
    vk->push_constant = DXIL_SPV_FALSE;
-   vk->vulkan.uniform_binding.set = 0;
-   vk->vulkan.uniform_binding.binding = bind;
+   vk->vulkan.uniform_binding.set = ctx->pso->bindings[idx].vk_set;
+   vk->vulkan.uniform_binding.binding = ctx->pso->bindings[idx].vk_binding;
    vk->vulkan.uniform_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_UBO;
    return DXIL_SPV_TRUE;
 }
@@ -564,12 +604,12 @@ remap_srv_cb(void *userdata,
 
    /* SM 6.6 ResourceDescriptorHeap[] direct heap indexing */
    if (d3d->register_space == UINT32_MAX && d3d->register_index == UINT32_MAX) {
-      uint32_t bind = add_or_find_pso_binding(
+      uint32_t idx = add_or_find_pso_binding(
          ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
          AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
-      vk->buffer_binding.set = 0;
-      vk->buffer_binding.binding = bind;
+      vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
+      vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
       vk->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
       vk->buffer_binding.bindless.heap_root_offset = 0;
       vk->buffer_binding.descriptor_type = ddt;
@@ -584,14 +624,14 @@ remap_srv_cb(void *userdata,
                      d3d->register_space, d3d->register_index,
                      &p, &toff, &is_push, &push_off, &ss);
 
-   uint32_t bind = add_or_find_pso_binding(
+   uint32_t idx = add_or_find_pso_binding(
       ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,
       d3d->register_space, d3d->register_index, d3d->range_size,
       p, toff, -1, false);
-   note_binding_image_dim(ctx, bind, d3d);
+   note_binding_image_dim(ctx, idx, d3d);
 
-   vk->buffer_binding.set = 0;
-   vk->buffer_binding.binding = bind;
+   vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
+   vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
    vk->buffer_binding.descriptor_type = ddt;
    return DXIL_SPV_TRUE;
 }
@@ -618,23 +658,23 @@ remap_uav_cb(void *userdata,
 
    /* SM 6.6 ResourceDescriptorHeap[] direct heap indexing */
    if (d3d->register_space == UINT32_MAX && d3d->register_index == UINT32_MAX) {
-      uint32_t bind = add_or_find_pso_binding(
+      uint32_t idx = add_or_find_pso_binding(
          ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
          AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
-      vk->buffer_binding.set = 0;
-      vk->buffer_binding.binding = bind;
+      vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
+      vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
       vk->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
       vk->buffer_binding.bindless.heap_root_offset = 0;
       vk->buffer_binding.descriptor_type = ddt;
       if (uav->has_counter) {
-         uint32_t cbind = add_or_find_pso_binding(
+         uint32_t cidx = add_or_find_pso_binding(
             ctx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
             UINT32_MAX, UINT32_MAX, UINT32_MAX,
             AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, true);
-         vk->counter_binding.set = 0;
-         vk->counter_binding.binding = cbind;
+         vk->counter_binding.set = ctx->pso->bindings[cidx].vk_set;
+         vk->counter_binding.binding = ctx->pso->bindings[cidx].vk_binding;
          vk->counter_binding.bindless.use_heap = DXIL_SPV_TRUE;
          vk->counter_binding.bindless.heap_root_offset = 0;
          vk->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
@@ -650,24 +690,24 @@ remap_uav_cb(void *userdata,
                      d3d->register_space, d3d->register_index,
                      &p, &toff, &is_push, &push_off, &ss);
 
-   uint32_t bind = add_or_find_pso_binding(
+   uint32_t idx = add_or_find_pso_binding(
       ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
       d3d->register_space, d3d->register_index, d3d->range_size,
       p, toff, -1, false);
-   note_binding_image_dim(ctx, bind, d3d);
+   note_binding_image_dim(ctx, idx, d3d);
 
-   vk->buffer_binding.set = 0;
-   vk->buffer_binding.binding = bind;
+   vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
+   vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
    vk->buffer_binding.descriptor_type = ddt;
 
    if (uav->has_counter) {
-      uint32_t cbind = add_or_find_pso_binding(
+      uint32_t cidx = add_or_find_pso_binding(
          ctx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
          d3d->register_space, d3d->register_index, d3d->range_size,
          p, toff, -1, true);
-      vk->counter_binding.set = 0;
-      vk->counter_binding.binding = cbind;
+      vk->counter_binding.set = ctx->pso->bindings[cidx].vk_set;
+      vk->counter_binding.binding = ctx->pso->bindings[cidx].vk_binding;
       vk->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
    }
    return DXIL_SPV_TRUE;
@@ -683,13 +723,13 @@ remap_sampler_cb(void *userdata,
 
    /* SM 6.6 SamplerDescriptorHeap[] direct heap indexing */
    if (d3d->register_space == UINT32_MAX && d3d->register_index == UINT32_MAX) {
-      uint32_t bind = add_or_find_pso_binding(
+      uint32_t idx = add_or_find_pso_binding(
          ctx, VK_DESCRIPTOR_TYPE_SAMPLER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
          AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
-      vk->set = 0;
-      vk->binding = bind;
+      vk->set = ctx->pso->bindings[idx].vk_set;
+      vk->binding = ctx->pso->bindings[idx].vk_binding;
       vk->bindless.use_heap = DXIL_SPV_TRUE;
       vk->bindless.heap_root_offset = 0;
       vk->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
@@ -704,14 +744,14 @@ remap_sampler_cb(void *userdata,
                      d3d->register_space, d3d->register_index,
                      &p, &toff, &is_push, &push_off, &ss);
 
-   uint32_t bind = add_or_find_pso_binding(
+   uint32_t idx = add_or_find_pso_binding(
       ctx, VK_DESCRIPTOR_TYPE_SAMPLER,
       D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,
       d3d->register_space, d3d->register_index, d3d->range_size,
       p, toff, ss, false);
 
-   vk->set = 0;
-   vk->binding = bind;
+   vk->set = ctx->pso->bindings[idx].vk_set;
+   vk->binding = ctx->pso->bindings[idx].vk_binding;
    vk->descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_IDENTITY;
    return DXIL_SPV_TRUE;
 }
@@ -2226,38 +2266,68 @@ build_pso_layout(struct aurora_d3d12_device *dev, struct aurora_d3d12_pso *pso)
    VkDescriptorBindingFlags bflags[AURORA_D3D12_MAX_PSO_BINDINGS];
    bool use_uab = dev->vk_caps.descriptor_indexing;
 
+   uint32_t set0_cnt = 0;
    for (uint32_t i = 0; i < pso->num_bindings; i++) {
-      vkb[i].binding = pso->bindings[i].vk_binding;
-      vkb[i].descriptorType = pso->bindings[i].vk_type;
-      vkb[i].descriptorCount = pso->bindings[i].count;
-      vkb[i].stageFlags = pso->bindings[i].stages;
-      vkb[i].pImmutableSamplers = NULL;
+      if (pso->bindings[i].vk_set != 0)
+         continue;
+      vkb[set0_cnt].binding = pso->bindings[i].vk_binding;
+      vkb[set0_cnt].descriptorType = pso->bindings[i].vk_type;
+      vkb[set0_cnt].descriptorCount = pso->bindings[i].count;
+      vkb[set0_cnt].stageFlags = pso->bindings[i].stages;
+      vkb[set0_cnt].pImmutableSamplers = NULL;
 
-      bflags[i] = 0;
+      bflags[set0_cnt] = 0;
       if (use_uab) {
-         bflags[i] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
-                     VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
-         if (i == pso->num_bindings - 1 && pso->bindings[i].is_unbounded)
-            bflags[i] |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+         bflags[set0_cnt] = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+      }
+      set0_cnt++;
+   }
+   /* Variable descriptor count only on the highest binding of Set 0 if an
+    * unbounded overflow binding landed in Set 0. */
+   if (use_uab && set0_cnt > 0) {
+      for (uint32_t i = 0; i < pso->num_bindings; i++) {
+         if (pso->bindings[i].vk_set == 0 &&
+             pso->bindings[i].vk_binding == set0_cnt - 1u &&
+             pso->bindings[i].is_unbounded) {
+            bflags[set0_cnt - 1u] |= VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            break;
+         }
       }
    }
 
-   VkDescriptorSetLayoutBindingFlagsCreateInfo bf_ci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
-      .bindingCount = pso->num_bindings,
-      .pBindingFlags = pso->num_bindings ? bflags : NULL,
-   };
+   VkDescriptorSetLayout set_layouts[1u + AURORA_D3D12_MAX_BINDLESS_SETS];
+   if (set0_cnt > 0) {
+      VkDescriptorSetLayoutBindingFlagsCreateInfo bf_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+         .bindingCount = set0_cnt,
+         .pBindingFlags = bflags,
+      };
+      VkDescriptorSetLayoutCreateInfo dsl_ci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .pNext = use_uab ? &bf_ci : NULL,
+         .flags = use_uab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
+         .bindingCount = set0_cnt,
+         .pBindings = vkb,
+      };
+      if (dev->vkt->CreateDescriptorSetLayout(dev->vk_device, &dsl_ci, NULL,
+                                              &pso->vk_dsl) != VK_SUCCESS)
+         return false;
+      set_layouts[0] = pso->vk_dsl;
+   } else {
+      pso->vk_dsl = VK_NULL_HANDLE;
+      set_layouts[0] = dev->empty_dsl;
+   }
 
-   VkDescriptorSetLayoutCreateInfo dsl_ci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .pNext = (use_uab && pso->num_bindings > 0) ? &bf_ci : NULL,
-      .flags = use_uab ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0,
-      .bindingCount = pso->num_bindings,
-      .pBindings = pso->num_bindings ? vkb : NULL,
-   };
-   if (dev->vkt->CreateDescriptorSetLayout(dev->vk_device, &dsl_ci, NULL,
-                                           &pso->vk_dsl) != VK_SUCCESS)
-      return false;
+   uint32_t set_count = 1u;
+   for (uint32_t k = 0; k < pso->num_bindless_sets; k++) {
+      const struct aurora_d3d12_pso_binding *b =
+         &pso->bindings[pso->bindless_binding_idx[k]];
+      int bslot = aurora_d3d12_bindless_slot_for_type(b->vk_type);
+      if (bslot < 0 || !dev->bindless_dsl[bslot])
+         return false;
+      set_layouts[set_count++] = dev->bindless_dsl[bslot];
+   }
 
    VkShaderStageFlags pc_stages = pso->is_compute
                                      ? VK_SHADER_STAGE_COMPUTE_BIT
@@ -2272,8 +2342,8 @@ build_pso_layout(struct aurora_d3d12_device *dev, struct aurora_d3d12_pso *pso)
    };
    VkPipelineLayoutCreateInfo pl_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = 1,
-      .pSetLayouts = &pso->vk_dsl,
+      .setLayoutCount = set_count,
+      .pSetLayouts = set_layouts,
       .pushConstantRangeCount = pso->push_constant_bytes ? 1u : 0u,
       .pPushConstantRanges = pso->push_constant_bytes ? &pcr : NULL,
    };

@@ -152,8 +152,11 @@ hk_upload_rodata(struct hk_device *dev)
       align(sampler_count * sampler_size, sizeof(uint64_t));
    const size_t rodata_size =
       mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
-   dev->rodata.bo =
-      agx_bo_create(&dev->dev, rodata_size, 0, AGX_BO_READONLY, "Read only data");
+   dev->rodata.bo = agx_bo_create(
+      &dev->dev, rodata_size, 0,
+      AGX_BO_READONLY |
+         (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Read only data");
 
    if (!dev->rodata.bo)
       goto fail;
@@ -193,6 +196,7 @@ hk_upload_rodata(struct hk_device *dev)
       launch_indices[i] = i;
    dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
    offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
+   (void)agx_bo_sync_for_device(dev->rodata.bo, 0, rodata_size);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
@@ -200,9 +204,11 @@ hk_upload_rodata(struct hk_device *dev)
          dev->samplers.table.bo->va->addr,
       };
 
-      dev->rodata.indexed_heap_pointers_bo =
-         agx_bo_create(&dev->dev, sizeof(pointers), 0, AGX_BO_READONLY,
-                       "Indexed descriptor heap pointers");
+      dev->rodata.indexed_heap_pointers_bo = agx_bo_create(
+         &dev->dev, sizeof(pointers), 0,
+         AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Indexed descriptor heap pointers");
       if (!dev->rodata.indexed_heap_pointers_bo)
          goto fail;
 
@@ -210,6 +216,8 @@ hk_upload_rodata(struct hk_device *dev)
       if (!pointers_map)
          goto fail;
       memcpy(pointers_map, pointers, sizeof(pointers));
+      (void)agx_bo_sync_for_device(dev->rodata.indexed_heap_pointers_bo, 0,
+                                   sizeof(pointers));
       dev->rodata.indexed_heap_pointers =
          dev->rodata.indexed_heap_pointers_bo->va->addr;
    }
@@ -591,19 +599,23 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
 
+   const enum agx_bo_flags code_flags =
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
+
    /* Oversized allocations exceed a full chunk's usable range: allocate a
     * dedicated BO outside heap->lock so we neither stall concurrent shader
     * uploads nor discard the active chunk's remaining USC window space. */
    if (size > HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD) {
       size_t alloc_size = size + HK_CODE_TAIL_PAD;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, alloc_size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
-                       "Shader code");
+         agx_bo_create(&dev->dev, alloc_size, 0, code_flags, "Shader code");
       if (!bo || !agx_bo_map(bo)) {
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
       }
       memset((uint8_t *)agx_bo_map(bo) + size, 0, HK_CODE_TAIL_PAD);
+      (void)agx_bo_sync_for_device(bo, size, HK_CODE_TAIL_PAD);
       *offset = 0;
       return bo;
    }
@@ -626,8 +638,8 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
     * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
    struct agx_bo *new_chunk =
-      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0, code_flags,
+                    "Shader code");
    if (!new_chunk || !agx_bo_map(new_chunk)) {
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
@@ -635,6 +647,8 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    memset((uint8_t *)agx_bo_map(new_chunk) +
              (HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD),
           0, HK_CODE_TAIL_PAD);
+   (void)agx_bo_sync_for_device(
+      new_chunk, HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD, HK_CODE_TAIL_PAD);
 
    struct agx_bo *drop_bo = NULL;
    struct agx_bo *bo = NULL;
@@ -1424,7 +1438,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->physical_sparse_map = agx_bo_create(
          &dev->dev, bytes, AIL_PAGESIZE,
          (util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
-            AGX_BO_ZERO_ON_REUSE | AGX_BO_READONLY,
+            AGX_BO_ZERO_ON_REUSE | AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
          "Physical sparse buffer page map");
       if (!dev->physical_sparse_map || !agx_bo_map(dev->physical_sparse_map)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);

@@ -4352,7 +4352,9 @@ agx_gallium_code_alloc(struct agx_device *dev, size_t size, uint32_t *offset)
        at > screen->code_heap_chunk->size - size) {
       struct agx_bo *chunk = agx_bo_create(
          dev, MAX2(AGX_GALLIUM_CODE_CHUNK_SIZE, size), 0,
-         AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code heap");
+         AGX_BO_EXEC | AGX_BO_LOW_VA |
+            (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Shader code heap");
       if (!chunk || !agx_bo_map(chunk)) {
          agx_bo_unreference(dev, chunk);
          goto out;

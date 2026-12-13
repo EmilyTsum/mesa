@@ -307,8 +307,10 @@ flush_and_collect_vkq_fences(struct aurora_d3d12_device *dev,
                              uint32_t max_fences)
 {
    struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
-   struct hk_queue *hk_q = container_of(vk_queue_from_handle(vkq),
-                                        struct hk_queue, vk);
+   struct vk_queue *vk_q = vk_queue_from_handle(vkq);
+   if (vk_q && vk_q->real_queue)
+      vk_q = vk_q->real_queue;
+   struct hk_queue *hk_q = container_of(vk_q, struct hk_queue, vk);
 
    /* Flush AND collect fences from BOTH the primary kernel queue (drm.id) AND
     * all live G15+/G17P sibling compute queues (sib.id[1..count-1]). Pure-CDM
@@ -490,19 +492,36 @@ async_submit_worker_proc(LPVOID param)
          uint32_t n_ctxs = aurora_d3d12_end_submit_ctx_capture(cap_ctxs, ARRAY_SIZE(cap_ctxs));
 
          bool signaled = false;
-         if (vr == VK_SUCCESS && n_ctxs == 1 && n_fences <= 1 &&
+         if (vr == VK_SUCCESS && n_ctxs >= 1 &&
              dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
-            D3DKMT_HANDLE osync[1] = { q->outbound_sync };
-            UINT64 oval[1] = { item->out_val };
-            D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
-            memset(&sg, 0, sizeof(sg));
-            sg.hContext = cap_ctxs[0];
-            sg.ObjectCount = 1;
-            sg.ObjectHandleArray = osync;
-            sg.MonitoredFenceValueArray = oval;
-            if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
-                   dev->rt_device.handle, &sg))) {
-               signaled = true;
+            bool wait_ok = true;
+            if (n_fences > 1 &&
+                dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+               D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wg;
+               memset(&wg, 0, sizeof(wg));
+               wg.hContext = cap_ctxs[0];
+               wg.ObjectCount = n_fences;
+               wg.ObjectHandleArray = sync_arr;
+               wg.MonitoredFenceValueArray = val_arr;
+               if (FAILED(dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+                      dev->rt_device.handle, &wg)))
+                  wait_ok = false;
+            } else if (n_fences > 1) {
+               wait_ok = false;
+            }
+            if (wait_ok) {
+               D3DKMT_HANDLE osync[1] = { q->outbound_sync };
+               UINT64 oval[1] = { item->out_val };
+               D3DDDICB_SIGNALSYNCHRONIZATIONOBJECTFROMGPU sg;
+               memset(&sg, 0, sizeof(sg));
+               sg.hContext = cap_ctxs[0];
+               sg.ObjectCount = 1;
+               sg.ObjectHandleArray = osync;
+               sg.MonitoredFenceValueArray = oval;
+               if (SUCCEEDED(dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb(
+                      dev->rt_device.handle, &sg))) {
+                  signaled = true;
+               }
             }
          }
          if (!signaled) {
@@ -555,6 +574,10 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
    /* Serialize per-queue ExecuteCommandLists (EXECUTECOMMANDLISTS_PARALLELISM)
     * and always acquire q->exec_lock before submit_lock to prevent inversions. */
    AcquireSRWLockExclusive(&q->exec_lock);
+
+   /* Flush dirty 4 KiB pages from MEM_WRITE_WATCH UPLOAD heaps into WC backing
+    * and mark only modified UAT ranges for KMD shadow sync before submit. */
+   aurora_d3d12_flush_ww_heaps(dev);
 
    /* Materialize deferred UPDATE_AFTER_BIND descriptor sets before submit. */
    for (UINT i = 0; i < Count; i++) {
@@ -637,7 +660,7 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
             uint64_t done = q->inbound_cpu_va ? *q->inbound_cpu_va : sig_val;
             bool need_async =
                (InterlockedCompareExchange(&q->async_pending, 0, 0) != 0) ||
-               (sig_val > done + 8u);
+               (sig_val > done + 64u);
             if (need_async && q->outbound_sync && q->inbound_cpu_va &&
                 dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb &&
                 dev->kt_callbacks.pfnWaitForSynchronizationObjectFromCpuCb &&

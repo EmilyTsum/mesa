@@ -126,6 +126,9 @@ struct hk_descriptor_pool {
    /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
     * coherency as it is made, and queue submission fences those cleans. */
    bool cpu_cached;
+   /* The pool BO uses AGX_BO_EXPLICIT_CPU_SYNC (Windows D3DKMT v6): writes
+    * record dirty GPU VA ranges for one-shot UMA shadow sync. */
+   bool explicit_cpu_sync;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_descriptor_pool, base, VkDescriptorPool,
@@ -147,6 +150,8 @@ struct hk_descriptor_set {
    struct hk_descriptor_set_layout *layout;
    void *mapped_ptr;
    uint64_t addr;
+   uint64_t pool_bo_va;
+   uint64_t pool_bo_end;
    uint32_t size;
    /* Monotonic atomic update counter incremented on every descriptor write or
     * copy into this set, so command-buffer root retention detects in-place
@@ -154,6 +159,8 @@ struct hk_descriptor_set {
    uint32_t update_seq;
    /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
    bool cpu_cached;
+   /* mapped_ptr is in an AGX_BO_EXPLICIT_CPU_SYNC pool BO. */
+   bool explicit_cpu_sync;
 
    /* Exact-image bloom filter for vertex-visible image descriptors written
     * into this set (monotonic OR of hk_sync_image_bloom(plane->addr)).

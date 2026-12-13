@@ -151,6 +151,8 @@ struct hk_vdm_allocation {
    struct hk_vdm_slab *slab;
    uint64_t addr;
    uint64_t alias;
+   /* Writable VA aliasing addr on W^X platforms (HK_CMD_SLAB_IOTO_GPU on WDDM). */
+   uint64_t write_va;
    uint64_t size;
    /* High-water written byte extent in this recording (<= size). */
    uint32_t used_size;
@@ -159,6 +161,9 @@ struct hk_vdm_allocation {
 struct agx_device;
 struct agx_ptr;
 struct hk_device;
+
+const struct agx_bo *
+hk_vdm_allocation_bo(const struct hk_vdm_allocation *allocation);
 
 /* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
  * CPU-cached on single-die AGX3 chips; recording cleans what it wrote before

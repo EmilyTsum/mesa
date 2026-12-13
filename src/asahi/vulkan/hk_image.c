@@ -2692,6 +2692,18 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
       }
    }
 
+   if (layers > 0 && dst_image->planes[plane].mem &&
+       dst_image->planes[plane].mem->bo) {
+      struct agx_bo *bo = dst_image->planes[plane].mem->bo;
+      const uint64_t bo_off = dst_image->planes[plane].bo_offset_B + image_offset;
+      const uint64_t written_size =
+         (uint64_t)(layers - 1) * dst_layer_stride + level_size;
+      if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, bo_off, written_size);
+         agx_bo_mark_cpu_written(bo, bo_off, written_size);
+      }
+   }
+
    return VK_SUCCESS;
 }
 
@@ -2971,6 +2983,21 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
          }
 
          free(temp_tile);
+      }
+   }
+
+   if (layers_to_copy > 0 && dst_image->planes[dst_plane].mem &&
+       dst_image->planes[dst_plane].mem->bo) {
+      struct agx_bo *bo = dst_image->planes[dst_plane].mem->bo;
+      const uint64_t dst_level_size =
+         ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
+      const uint64_t bo_off =
+         dst_image->planes[dst_plane].bo_offset_B + dst_image_offset;
+      const uint64_t written_size =
+         (uint64_t)(layers_to_copy - 1) * dst_layer_stride + dst_level_size;
+      if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, bo_off, written_size);
+         agx_bo_mark_cpu_written(bo, bo_off, written_size);
       }
    }
 

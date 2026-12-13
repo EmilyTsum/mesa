@@ -3505,8 +3505,11 @@ bool
 agx_upload_compiled_shader(struct agx_device *dev,
                            struct agx_compiled_shader *cs)
 {
-   struct agx_bo *bo = agx_bo_create(dev, cs->b.info.binary_size, 0,
-                                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+   struct agx_bo *bo = agx_bo_create(
+      dev, cs->b.info.binary_size, 0,
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+         (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Executable");
    if (!bo)
       return false;
 
@@ -3517,6 +3520,7 @@ agx_upload_compiled_shader(struct agx_device *dev,
    }
 
    memcpy(map, cs->b.binary, cs->b.info.binary_size);
+   (void)agx_bo_sync_for_device(bo, 0, cs->b.info.binary_size);
    if (p_atomic_cmpxchg(&cs->bo, NULL, bo) != NULL)
       agx_bo_unreference(dev, bo);
 
@@ -6108,12 +6112,16 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
                                               blend_constant_base))
       goto fail;
 
-   fs->bo = agx_bo_create(dev, fs->b.info.binary_size, 0,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+   fs->bo = agx_bo_create(
+      dev, fs->b.info.binary_size, 0,
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+         (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Executable");
    if (!fs->bo)
       goto fail;
 
    memcpy(agx_bo_map(fs->bo), fs->b.binary, fs->b.info.binary_size);
+   (void)agx_bo_sync_for_device(fs->bo, 0, fs->b.info.binary_size);
    goto out;
 
 fail:
@@ -10811,7 +10819,9 @@ agx_g17p_append_compute(struct agx_batch *batch,
 
       if (cs && !cs->agx3_compute_bo) {
          struct agx_bo *bo = agx_bo_create(
-            dev, container_size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+            dev, container_size, 0,
+            AGX_BO_EXEC | AGX_BO_LOW_VA |
+               (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
             "Compute container");
          uint8_t *map = bo && bo->va ? agx_bo_map(bo) : NULL;
          if (map) {
@@ -10825,6 +10835,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
                                       container_cprog, false) &&
                 agx_va_in_usc_window(dev, va)) {
                agx_bo_assert_range(bo, 0, container_size);
+               (void)agx_bo_sync_for_device(bo, 0, container_size);
                cs->agx3_compute_bo = bo;
                cs->agx3_compute_va = va;
             } else {

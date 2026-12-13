@@ -1255,21 +1255,63 @@ libagx_robust_index_coalesce_empty_jump(
    return draws[first_nonempty - 1u].empty_draw_jump;
 }
 
-#define LIBAGX_INDIRECT_VDM_MAX_RELOCS 8u
-#define LIBAGX_INDIRECT_VDM_LANES_PER_DRAW 4u
+#define LIBAGX_INDIRECT_VDM_MAX_RELOCS        8u
+#define LIBAGX_INDIRECT_VDM_LANES_PER_DRAW    4u
+#define LIBAGX_INDIRECT_STATE_MAX_PUSH_COPIES 16u
+#define LIBAGX_INDIRECT_STATE_MAX_RELOCS      16u
 
 struct libagx_indirect_ioto_reloc {
    uint64_t dest_lo;
    uint64_t dest_hi;
    uint32_t delta;
    uint16_t offset;
-   /* 0 = DRAW_PARAMS, 1 = DRAW_ID */
+   /* 0 = DRAW_PARAMS, 1 = DRAW_ID, 2 = PER_DRAW_ROOT_OR_PUSH */
    uint8_t kind;
    /* bit 0: low LDIMM is 2-byte form, bit 1: high LDIMM is 2-byte form */
    uint8_t short_mask;
 };
 static_assert(sizeof(struct libagx_indirect_ioto_reloc) == 24,
               "indirect ioto reloc host/device ABI");
+
+struct libagx_indirect_state_push_copy {
+   uint16_t src_off_B;
+   uint16_t dst_off_B;
+   uint16_t size_B;
+   uint16_t pad;
+};
+static_assert(sizeof(struct libagx_indirect_state_push_copy) == 8,
+              "indirect state push copy host/device ABI");
+
+struct libagx_indirect_state_desc {
+   uint64_t root_out;
+   uint64_t root_template;
+   uint64_t fs_ioto_out;
+   uint64_t fs_ioto_write_out;
+   uint64_t fs_ioto_template;
+   uint64_t fs_ppp_out;
+   uint64_t fs_ppp_compact_base;
+   uint64_t fs_ppp_template;
+   uint32_t draw_op_off_B;
+   uint32_t root_copy_dwords;
+   uint32_t root_stride_B;
+   uint32_t root_push_off_B;
+   uint32_t root_write_self_addr;
+   uint32_t vdm_fs_ppp_word_off;
+   uint32_t fs_ioto_copy_dwords;
+   uint32_t fs_ioto_stride_B;
+   uint32_t fs_ppp_pipeline_raw_template;
+   uint32_t vs_reloc_count;
+   uint32_t fs_reloc_count;
+   uint32_t num_push_copies;
+   struct libagx_indirect_state_push_copy
+      push_copies[LIBAGX_INDIRECT_STATE_MAX_PUSH_COPIES];
+   struct libagx_indirect_ioto_reloc
+      vs_relocs[LIBAGX_INDIRECT_STATE_MAX_RELOCS];
+   struct libagx_indirect_ioto_reloc
+      fs_relocs[LIBAGX_INDIRECT_STATE_MAX_RELOCS];
+};
+static_assert(sizeof(struct libagx_indirect_state_desc) == 1008,
+              "indirect state VDM builder host/device ABI");
 
 struct libagx_indirect_vdm_desc {
    uint64_t sub_vdm;
@@ -1295,8 +1337,14 @@ struct libagx_indirect_vdm_desc {
    uint32_t ioto_stride_B;
    uint32_t reloc_count;
    struct libagx_indirect_ioto_reloc relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
+   /* 0 for ordinary multi-draw indirect; points to libagx_indirect_state_desc
+    * when per-draw state patching (root constants / FS PPP) is active. */
+   uint64_t state_desc;
+   /* Optional writable VA aliasing ioto_out for W^X platforms (e.g. WDDM) where
+    * USC-executable mappings are read+execute only. 0 means write to ioto_out. */
+   uint64_t ioto_write_out;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_desc) == 296,
+static_assert(sizeof(struct libagx_indirect_vdm_desc) == 312,
               "indirect VDM builder host/device ABI");
 
 static inline uint64_t
@@ -1368,10 +1416,103 @@ libagx_store_u32x4(GLOBAL uint32_t *dst, const uint32_t w[4])
 }
 
 static inline void
+libagx_stamp_ioto_program(uint64_t prog_va, uint64_t template_va,
+                          uint32_t copy_dwords, uint32_t sublane,
+                          CONST struct libagx_indirect_ioto_reloc *relocs,
+                          uint32_t reloc_count, uint64_t params_va,
+                          uint64_t draw_id_va, uint64_t root_va)
+{
+   GLOBAL uint32_t *ioto_dst = (GLOBAL uint32_t *)(uintptr_t)prog_va;
+   CONST uint32_t *ioto_src = (CONST uint32_t *)(uintptr_t)template_va;
+   const uint32_t ioto_quads = copy_dwords >> 2;
+
+   for (uint32_t q = sublane; q < ioto_quads;
+        q += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
+      uint32_t w[4];
+      libagx_load_u32x4(ioto_src + q * 4u, w);
+      const uint32_t quad_off = q * 16u;
+
+      for (uint32_t r = 0; r < reloc_count; ++r) {
+         const struct libagx_indirect_ioto_reloc rel = relocs[r];
+         const bool low_short = (rel.short_mask & 1u) != 0;
+         const bool hi_short = (rel.short_mask & 2u) != 0;
+         const uint32_t lo_off = rel.offset;
+         const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
+         const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
+
+         if (quad_off + 16u > lo_off && quad_off < hi_end) {
+            const uint64_t kind_base =
+               rel.kind == 0 ? params_va
+                             : (rel.kind == 1 ? draw_id_va : root_va);
+            const uint64_t base = kind_base + rel.delta;
+            const uint32_t lo_imm = (uint32_t)base;
+            const uint32_t hi_imm = (uint32_t)(base >> 32);
+            const uint64_t lo_word =
+               low_short
+                  ? 0
+                  : (rel.dest_lo | libagx_ioto_ldimm_long_immediate(lo_imm));
+            const uint64_t hi_word =
+               hi_short
+                  ? 0
+                  : (rel.dest_hi | libagx_ioto_ldimm_long_immediate(hi_imm));
+
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+               const uint32_t byte_off = quad_off + lane * 4u;
+               w[lane] = libagx_ioto_patch_dword(w[lane], byte_off, lo_off,
+                                                 low_short, lo_word, lo_imm);
+               w[lane] = libagx_ioto_patch_dword(w[lane], byte_off, hi_off,
+                                                 hi_short, hi_word, hi_imm);
+            }
+         }
+      }
+
+      libagx_store_u32x4(ioto_dst + q * 4u, w);
+   }
+
+   for (uint32_t k = (ioto_quads << 2) + sublane; k < copy_dwords;
+        k += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
+      uint32_t w = ioto_src[k];
+      const uint32_t byte_off = k * 4u;
+
+      for (uint32_t r = 0; r < reloc_count; ++r) {
+         const struct libagx_indirect_ioto_reloc rel = relocs[r];
+         const bool low_short = (rel.short_mask & 1u) != 0;
+         const bool hi_short = (rel.short_mask & 2u) != 0;
+         const uint32_t lo_off = rel.offset;
+         const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
+         const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
+
+         if (byte_off + 4u > lo_off && byte_off < hi_end) {
+            const uint64_t kind_base =
+               rel.kind == 0 ? params_va
+                             : (rel.kind == 1 ? draw_id_va : root_va);
+            const uint64_t base = kind_base + rel.delta;
+            const uint32_t lo_imm = (uint32_t)base;
+            const uint32_t hi_imm = (uint32_t)(base >> 32);
+            const uint64_t lo_word =
+               low_short
+                  ? 0
+                  : (rel.dest_lo | libagx_ioto_ldimm_long_immediate(lo_imm));
+            const uint64_t hi_word =
+               hi_short
+                  ? 0
+                  : (rel.dest_hi | libagx_ioto_ldimm_long_immediate(hi_imm));
+            w = libagx_ioto_patch_dword(w, byte_off, lo_off, low_short,
+                                        lo_word, lo_imm);
+            w = libagx_ioto_patch_dword(w, byte_off, hi_off, hi_short,
+                                        hi_word, hi_imm);
+         }
+      }
+
+      ioto_dst[k] = w;
+   }
+}
+
+static inline void
 libagx_build_indirect_vdm_sublane_slice(
    CONST struct libagx_indirect_vdm_desc *desc, uint32_t tid, uint32_t count,
-   uint64_t sub_vdm_base, uint64_t ioto_out_base, uint64_t src_buffer,
-   uint32_t src_stride_B, uint64_t end_link_compact)
+   uint64_t sub_vdm_base, uint64_t ioto_out_base, uint64_t ioto_write_base,
+   uint64_t src_buffer, uint32_t src_stride_B, uint64_t end_link_compact)
 {
    const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
    const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
@@ -1391,7 +1532,92 @@ libagx_build_indirect_vdm_sublane_slice(
       return;
    }
 
-   const uint64_t draw_va = src_buffer + (uint64_t)draw * src_stride_B;
+   const uint64_t rec_va = src_buffer + (uint64_t)draw * src_stride_B;
+   uint64_t draw_va = rec_va;
+   uint64_t root_dst_va = 0;
+   uint32_t fs_ppp_off = 0xffffffffu;
+   uint32_t fs_ppp_w0 = 0, fs_ppp_w1 = 0;
+
+   if (desc->state_desc) {
+      CONST struct libagx_indirect_state_desc *st =
+         (CONST struct libagx_indirect_state_desc *)(uintptr_t)desc->state_desc;
+      draw_va = rec_va + st->draw_op_off_B;
+
+      if (st->root_out) {
+         root_dst_va = st->root_out + (uint64_t)draw * st->root_stride_B;
+         GLOBAL uint32_t *root_dst = (GLOBAL uint32_t *)(uintptr_t)root_dst_va;
+         CONST uint32_t *root_src =
+            (CONST uint32_t *)(uintptr_t)st->root_template;
+         const uint32_t push_lo = st->root_push_off_B;
+         const uint32_t push_hi = push_lo + 256u;
+
+         for (uint32_t k = sublane; k < st->root_copy_dwords;
+              k += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
+            uint32_t w;
+            const uint32_t byte_off = k * 4u;
+            if (st->root_write_self_addr && k == 0u) {
+               w = (uint32_t)root_dst_va;
+            } else if (st->root_write_self_addr && k == 1u) {
+               w = (uint32_t)(root_dst_va >> 32);
+            } else {
+               w = root_src[k];
+               if (byte_off >= push_lo && byte_off < push_hi) {
+                  const uint32_t push_off = byte_off - push_lo;
+                  for (uint32_t c = 0; c < st->num_push_copies; ++c) {
+                     const uint32_t dst_off = st->push_copies[c].dst_off_B;
+                     const uint32_t sz = st->push_copies[c].size_B;
+                     if (push_off >= dst_off && push_off < dst_off + sz) {
+                        const uint64_t src_addr =
+                           rec_va + st->push_copies[c].src_off_B +
+                           (push_off - dst_off);
+                        w = *(const GLOBAL uint32_t *)(uintptr_t)src_addr;
+                        break;
+                     }
+                  }
+               }
+            }
+            root_dst[k] = w;
+         }
+      }
+
+      if (st->fs_ioto_out) {
+         const uint64_t fs_prog_va =
+            st->fs_ioto_out + (uint64_t)draw * st->fs_ioto_stride_B;
+         const uint64_t fs_write_base =
+            st->fs_ioto_write_out ? st->fs_ioto_write_out : st->fs_ioto_out;
+         const uint64_t fs_write_va =
+            fs_write_base + (uint64_t)draw * st->fs_ioto_stride_B;
+         libagx_stamp_ioto_program(fs_write_va, st->fs_ioto_template,
+                                   st->fs_ioto_copy_dwords, sublane,
+                                   st->fs_relocs, st->fs_reloc_count,
+                                   0, 0, root_dst_va);
+
+         const uint64_t fs_ppp_va = st->fs_ppp_out + (uint64_t)draw * 64u;
+         GLOBAL uint32_t *ppp_dst = (GLOBAL uint32_t *)(uintptr_t)fs_ppp_va;
+         CONST uint32_t *ppp_src =
+            (CONST uint32_t *)(uintptr_t)st->fs_ppp_template;
+         const uint32_t fs_w4 =
+            st->fs_ppp_pipeline_raw_template |
+            (uint32_t)(((fs_prog_va >> 38) & 0x3ffu) << 22);
+         const uint32_t fs_w5 = (uint32_t)(fs_prog_va >> 6);
+         for (uint32_t k = sublane; k < 7u;
+              k += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
+            uint32_t w = ppp_src[k];
+            if (k == 4u)
+               w = fs_w4;
+            else if (k == 5u)
+               w = fs_w5;
+            ppp_dst[k] = w;
+         }
+
+         const uint64_t fs_ppp_compact =
+            st->fs_ppp_compact_base + (uint64_t)draw * 64u;
+         fs_ppp_off = st->vdm_fs_ppp_word_off;
+         fs_ppp_w0 = (uint32_t)(fs_ppp_compact >> 32) | (7u << 8);
+         fs_ppp_w1 = (uint32_t)fs_ppp_compact;
+      }
+   }
+
    uint64_t prog_va = 0;
 
    if (ioto_out_base) {
@@ -1402,88 +1628,23 @@ libagx_build_indirect_vdm_sublane_slice(
       }
 
       prog_va = ioto_out_base + (uint64_t)draw * desc->ioto_stride_B;
-      GLOBAL uint32_t *ioto_dst = (GLOBAL uint32_t *)(uintptr_t)prog_va;
-      CONST uint32_t *ioto_src =
-         (CONST uint32_t *)(uintptr_t)desc->ioto_template;
+      const uint64_t vs_write_va =
+         (ioto_write_base ? ioto_write_base : ioto_out_base) +
+         (uint64_t)draw * desc->ioto_stride_B;
       const uint64_t params_va = draw_va + desc->param_offset_B;
       const uint64_t draw_id_va = desc->draw_ids_out + (uint64_t)draw * 4u;
-      const uint32_t ioto_quads = desc->ioto_copy_dwords >> 2;
-
-      for (uint32_t q = sublane; q < ioto_quads;
-           q += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
-         uint32_t w[4];
-         libagx_load_u32x4(ioto_src + q * 4u, w);
-         const uint32_t quad_off = q * 16u;
-
-         for (uint32_t r = 0; r < desc->reloc_count; ++r) {
-            const struct libagx_indirect_ioto_reloc rel = desc->relocs[r];
-            const bool low_short = (rel.short_mask & 1u) != 0;
-            const bool hi_short = (rel.short_mask & 2u) != 0;
-            const uint32_t lo_off = rel.offset;
-            const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
-            const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
-
-            if (quad_off + 16u > lo_off && quad_off < hi_end) {
-               const uint64_t base =
-                  (rel.kind == 0 ? params_va : draw_id_va) + rel.delta;
-               const uint32_t lo_imm = (uint32_t)base;
-               const uint32_t hi_imm = (uint32_t)(base >> 32);
-               const uint64_t lo_word =
-                  low_short
-                     ? 0
-                     : (rel.dest_lo | libagx_ioto_ldimm_long_immediate(lo_imm));
-               const uint64_t hi_word =
-                  hi_short
-                     ? 0
-                     : (rel.dest_hi | libagx_ioto_ldimm_long_immediate(hi_imm));
-
-               for (uint32_t lane = 0; lane < 4u; ++lane) {
-                  const uint32_t byte_off = quad_off + lane * 4u;
-                  w[lane] = libagx_ioto_patch_dword(w[lane], byte_off, lo_off,
-                                                    low_short, lo_word, lo_imm);
-                  w[lane] = libagx_ioto_patch_dword(w[lane], byte_off, hi_off,
-                                                    hi_short, hi_word, hi_imm);
-               }
-            }
-         }
-
-         libagx_store_u32x4(ioto_dst + q * 4u, w);
-      }
-
-      for (uint32_t k = (ioto_quads << 2) + sublane; k < desc->ioto_copy_dwords;
-           k += LIBAGX_INDIRECT_VDM_LANES_PER_DRAW) {
-         uint32_t w = ioto_src[k];
-         const uint32_t byte_off = k * 4u;
-
-         for (uint32_t r = 0; r < desc->reloc_count; ++r) {
-            const struct libagx_indirect_ioto_reloc rel = desc->relocs[r];
-            const bool low_short = (rel.short_mask & 1u) != 0;
-            const bool hi_short = (rel.short_mask & 2u) != 0;
-            const uint32_t lo_off = rel.offset;
-            const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
-            const uint32_t hi_end = hi_off + (hi_short ? 2u : 8u);
-
-            if (byte_off + 4u > lo_off && byte_off < hi_end) {
-               const uint64_t base =
-                  (rel.kind == 0 ? params_va : draw_id_va) + rel.delta;
-               const uint32_t lo_imm = (uint32_t)base;
-               const uint32_t hi_imm = (uint32_t)(base >> 32);
-               const uint64_t lo_word =
-                  low_short
-                     ? 0
-                     : (rel.dest_lo | libagx_ioto_ldimm_long_immediate(lo_imm));
-               const uint64_t hi_word =
-                  hi_short
-                     ? 0
-                     : (rel.dest_hi | libagx_ioto_ldimm_long_immediate(hi_imm));
-               w = libagx_ioto_patch_dword(w, byte_off, lo_off, low_short,
-                                           lo_word, lo_imm);
-               w = libagx_ioto_patch_dword(w, byte_off, hi_off, hi_short,
-                                           hi_word, hi_imm);
-            }
-         }
-
-         ioto_dst[k] = w;
+      if (desc->state_desc) {
+         CONST struct libagx_indirect_state_desc *st =
+            (CONST struct libagx_indirect_state_desc *)(uintptr_t)desc->state_desc;
+         libagx_stamp_ioto_program(vs_write_va, desc->ioto_template,
+                                   desc->ioto_copy_dwords, sublane,
+                                   st->vs_relocs, st->vs_reloc_count,
+                                   params_va, draw_id_va, root_dst_va);
+      } else {
+         libagx_stamp_ioto_program(vs_write_va, desc->ioto_template,
+                                   desc->ioto_copy_dwords, sublane,
+                                   desc->relocs, desc->reloc_count,
+                                   params_va, draw_id_va, 0);
       }
    }
 
@@ -1512,6 +1673,12 @@ libagx_build_indirect_vdm_sublane_slice(
                else if (k == pipe_off + 1u)
                   w[lane] = pipe_w1;
             }
+            if (fs_ppp_off != 0xffffffffu) {
+               if (k == fs_ppp_off)
+                  w[lane] = fs_ppp_w0;
+               else if (k == fs_ppp_off + 1u)
+                  w[lane] = fs_ppp_w1;
+            }
             if (k == ind_off)
                w[lane] = ind_w0;
             else if (k == ind_off + 1u)
@@ -1528,6 +1695,12 @@ libagx_build_indirect_vdm_sublane_slice(
                w = pipe_w0;
             else if (k == pipe_off + 1u)
                w = pipe_w1;
+         }
+         if (fs_ppp_off != 0xffffffffu) {
+            if (k == fs_ppp_off)
+               w = fs_ppp_w0;
+            else if (k == fs_ppp_off + 1u)
+               w = fs_ppp_w1;
          }
          if (k == ind_off)
             w = ind_w0;
@@ -1551,8 +1724,8 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
    }
 
    libagx_build_indirect_vdm_sublane_slice(
-      desc, tid, count, desc->sub_vdm, desc->ioto_out, desc->in_buffer,
-      desc->in_stride_B, desc->return_link_compact);
+      desc, tid, count, desc->sub_vdm, desc->ioto_out, desc->ioto_write_out,
+      desc->in_buffer, desc->in_stride_B, desc->return_link_compact);
 }
 
 /*
@@ -1590,7 +1763,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 320,
+static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 336,
               "coalesced indirect VDM builder host/device ABI");
 
 struct libagx_indirect_cmd_u32 {
@@ -1767,6 +1940,11 @@ libagx_indirect_vdm_coalesce_chunk_emit(
       desc->base.ioto_out
          ? (desc->base.ioto_out + (uint64_t)wg_start * desc->base.ioto_stride_B)
          : 0u;
+   const uint64_t wg_ioto_write_out =
+      desc->base.ioto_write_out
+         ? (desc->base.ioto_write_out +
+            (uint64_t)wg_start * desc->base.ioto_stride_B)
+         : 0u;
    const uint64_t wg_cmds_va =
       desc->coalesced_cmds_out + (uint64_t)wg_start * cmd_stride_B;
    const uint64_t end_link =
@@ -1777,8 +1955,8 @@ libagx_indirect_vdm_coalesce_chunk_emit(
    for (uint32_t tid = lid; tid < total_lanes;
         tid += LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE) {
       libagx_build_indirect_vdm_sublane_slice(
-         &desc->base, tid, num_runs, wg_sub_vdm, wg_ioto_out, wg_cmds_va,
-         cmd_stride_B, end_link);
+         &desc->base, tid, num_runs, wg_sub_vdm, wg_ioto_out,
+         wg_ioto_write_out, wg_cmds_va, cmd_stride_B, end_link);
    }
 }
 

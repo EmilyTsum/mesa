@@ -91,6 +91,26 @@ release_slot_views(struct aurora_d3d12_descriptor *slot)
 }
 
 static inline void
+note_heap_slot_written_locked(struct aurora_d3d12_device *dev,
+                              const struct aurora_d3d12_descriptor *slot)
+{
+   if (!dev || !slot)
+      return;
+   for (struct aurora_d3d12_desc_heap *h = dev->desc_heap_list; h; h = h->next) {
+      if (h->slots && slot >= h->slots && slot < h->slots + h->num_descriptors) {
+         uint32_t idx = (uint32_t)(slot - h->slots);
+         uint32_t end = idx + 1u;
+         if (end > h->max_written_plus1)
+            h->max_written_plus1 = end;
+         uint64_t gen = ++h->write_gen;
+         if (h->chunk_gens)
+            h->chunk_gens[idx >> AURORA_DESC_CHUNK_SHIFT] = gen;
+         break;
+      }
+   }
+}
+
+static inline void
 commit_descriptor_slot(struct aurora_d3d12_device *dev,
                        struct aurora_d3d12_descriptor *slot,
                        const struct aurora_d3d12_descriptor *tmp)
@@ -101,6 +121,7 @@ commit_descriptor_slot(struct aurora_d3d12_device *dev,
    struct aurora_d3d12_res_ref *old_rr = slot->res_ref;
    struct aurora_d3d12_res_ref *old_cr = slot->counter_res_ref;
    *slot = *tmp;
+   note_heap_slot_written_locked(dev, slot);
    if (dev)
       ReleaseSRWLockExclusive(&dev->desc_lock);
    aurora_d3d12_view_ref_release(old_vr);
@@ -649,14 +670,34 @@ aurora_d3d12_CreateDescriptorHeap(
    heap->type = pDesc->Type;
    heap->flags = pDesc->Flags;
    heap->num_descriptors = pDesc->NumDescriptors ? pDesc->NumDescriptors : 1u;
+   InitializeSRWLock(&heap->bindless_lock);
+   InitializeSRWLock(&heap->bindless_mat_lock);
 
    heap->slots = (struct aurora_d3d12_descriptor *)calloc(
       heap->num_descriptors, sizeof(struct aurora_d3d12_descriptor));
    if (!heap->slots)
       return E_OUTOFMEMORY;
 
+   heap->num_chunks =
+      (heap->num_descriptors + AURORA_DESC_CHUNK_SIZE - 1u) >> AURORA_DESC_CHUNK_SHIFT;
+   heap->chunk_gens = (uint64_t *)calloc(heap->num_chunks, sizeof(uint64_t));
+   if (!heap->chunk_gens) {
+      free(heap->slots);
+      heap->slots = NULL;
+      return E_OUTOFMEMORY;
+   }
+
    LONG64 id = InterlockedIncrement64(&g_gpu_heap_counter);
    heap->gpu_base = AURORA_D3D12_GPU_DESC_BASE | ((uint64_t)id << 32);
+
+   if (pDesc->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+       pDesc->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+      AcquireSRWLockExclusive(&dev->desc_lock);
+      heap->next = dev->desc_heap_list;
+      dev->desc_heap_list = heap;
+      heap->tracked_in_list = true;
+      ReleaseSRWLockExclusive(&dev->desc_lock);
+   }
    return S_OK;
 }
 
@@ -664,17 +705,49 @@ static VOID APIENTRY
 aurora_d3d12_DestroyDescriptorHeap(D3D12DDI_HDEVICE hDevice,
                                    D3D12DDI_HDESCRIPTORHEAP hHeap)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_desc_heap *heap =
       (struct aurora_d3d12_desc_heap *)hHeap.pDrvPrivate;
    if (!heap)
       return;
+   if (heap->tracked_in_list && dev) {
+      AcquireSRWLockExclusive(&dev->desc_lock);
+      struct aurora_d3d12_desc_heap **pp = &dev->desc_heap_list;
+      while (*pp) {
+         if (*pp == heap) {
+            *pp = heap->next;
+            heap->next = NULL;
+            break;
+         }
+         pp = &(*pp)->next;
+      }
+      heap->tracked_in_list = false;
+      ReleaseSRWLockExclusive(&dev->desc_lock);
+   }
+   if (dev && dev->hk_ready && dev->vkt) {
+      for (uint32_t i = 0; i < heap->bindless_pool_count; i++) {
+         if (heap->bindless_pools[i])
+            dev->vkt->DestroyDescriptorPool(dev->vk_device, heap->bindless_pools[i], NULL);
+      }
+   }
+   free(heap->bindless_pools);
+   heap->bindless_pools = NULL;
+   heap->bindless_pool_count = 0;
+   heap->bindless_pool_cap = 0;
+   free(heap->bindless_entries);
+   heap->bindless_entries = NULL;
+   heap->bindless_entry_count = 0;
+   heap->bindless_entry_cap = 0;
    if (heap->slots) {
       for (uint32_t i = 0; i < heap->num_descriptors; i++)
          release_slot_views(&heap->slots[i]);
       free(heap->slots);
       heap->slots = NULL;
    }
+   free(heap->chunk_gens);
+   heap->chunk_gens = NULL;
+   heap->num_chunks = 0;
 }
 
 static UINT APIENTRY
@@ -1225,6 +1298,7 @@ copy_descriptor_slot(struct aurora_d3d12_device *dev,
    aurora_d3d12_res_ref_add(new_rr);
    aurora_d3d12_res_ref_add(new_cr);
    *dst = *src;
+   note_heap_slot_written_locked(dev, dst);
    if (dev)
       ReleaseSRWLockExclusive(&dev->desc_lock);
    aurora_d3d12_view_ref_release(old_vr);

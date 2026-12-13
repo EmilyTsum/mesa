@@ -531,9 +531,13 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    uint32_t code_offset = 0;
    linked->bo = dev->code_alloc
                    ? dev->code_alloc(dev, alloc_size, &code_offset)
-                   : agx_bo_create(dev, alloc_size, 0,
-                                   AGX_BO_EXEC | AGX_BO_LOW_VA,
-                                   "Linked executable");
+                   : agx_bo_create(
+                        dev, alloc_size, 0,
+                        AGX_BO_EXEC | AGX_BO_LOW_VA |
+                           (dev->primary_write_contract
+                               ? AGX_BO_EXPLICIT_CPU_SYNC
+                               : 0),
+                        "Linked executable");
    linked->size = size;
    linked->entry_offset =
       code_offset + (container ? agx3_container_lead_size(dev) +

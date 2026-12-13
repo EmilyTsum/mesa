@@ -28,6 +28,7 @@
 #include "asahi/lib/agx_ppp_hal200_graphics_core.h"
 #include "asahi/lib/agx_ppp_hal300_graphics_core.h"
 #include "asahi/lib/agx_ppp_viewport_payload_core.h"
+#include "asahi/lib/agx_hal200_draw_state.h"
 #include "asahi/lib/agx_vdm_hal200_bind_tail_core.h"
 #include "asahi/lib/agx_vdm_mesh_core.h"
 #include "asahi/lib/agx_va_runtime_hole.h"
@@ -93,17 +94,11 @@ struct vk_shader;
  * (blend constants, vertex input, color write masks, etc.) never thrash the
  * HAL200 bind tail or its memo. */
 struct hk_g17p_bind_tail_dyn_state {
-   VkViewport viewports[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
-   VkRect2D scissors[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
+   /* Hot scalar dynamic state packed contiguously at the front so
+    * non-viewport capture/compare stays in 1-2 cache lines instead of
+    * striding past 640 bytes of mostly-unused multi-viewport arrays. */
    struct vk_stencil_test_face_state stencil_front;
    struct vk_stencil_test_face_state stencil_back;
-   uint32_t rasterization_stream;
-   uint32_t line_width_raw;
-   uint32_t depth_bias_constant_raw;
-   uint32_t depth_bias_clamp_raw;
-   uint32_t depth_bias_slope_raw;
-   VkDepthClampRangeEXT depth_clamp_range;
-   VkDepthClampModeEXT depth_clamp_mode;
    uint8_t depth_bias_representation;
    uint8_t viewport_count;
    uint8_t scissor_count;
@@ -125,6 +120,15 @@ struct hk_g17p_bind_tail_dyn_state {
    bool depth_write_enable;
    bool depth_bounds_test_enable;
    bool stencil_test_enable;
+   uint32_t rasterization_stream;
+   uint32_t line_width_raw;
+   uint32_t depth_bias_constant_raw;
+   uint32_t depth_bias_clamp_raw;
+   uint32_t depth_bias_slope_raw;
+   VkDepthClampRangeEXT depth_clamp_range;
+   VkDepthClampModeEXT depth_clamp_mode;
+   VkViewport viewports[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
+   VkRect2D scissors[AGX_PPP_VIEWPORT_PAYLOAD_MAX_VIEWPORTS];
 };
 
 /* A complete but unpublished HAL200 state update.  The referenced VDM state
@@ -1776,8 +1780,9 @@ struct hk_graphics_state {
     * hk_g17p_build_native_bind_tail(). */
    struct {
       struct agx_ppp_hal200_fragment_fields fs_fields;
-      /* The state block of the last build or memo rebuild: CPU copy, its
-       * compact address and size. */
+      /* The state block of the last build or memo rebuild: CPU-readable copy
+       * (either L1-cached state_shadow on WC command memory or cached VDM),
+       * its compact address and size. */
       const uint8_t *state_cpu;
       uint32_t state_compact;
       uint32_t state_size;
@@ -1794,6 +1799,12 @@ struct hk_graphics_state {
        * for reuse across material switches when viewport/scissor/depth-bias
        * state is unchanged. */
       bool viewport_valid;
+      /* CPU-cached RAM shadow of the last uploaded bind-state block so memo
+       * copies and viewport reuse never read from write-combined VDM memory
+       * when hk_g17p_cached_cmd_memory() is false (e.g. Windows ARM64). */
+      uint8_t state_shadow[AGX_G17P_BIND_GROUP_BYTES +
+                           AGX_G17P_VIEWPORT_RECORD_MAX_BYTES +
+                           AGX_G17P_VARYING_RECORD_BYTES];
    } g17p_bind_tail_memo;
 
    /* Per vertex-attribute slot: the last API format seen and the pipe format
@@ -2342,6 +2353,7 @@ struct hk_cs {
     * never-shared driver BO (hk_queue_write outside a proven helper scope). */
    bool imm_writes_unproven;
    struct agx_primary_write_set primary_writes;
+   bool primary_writes_attachments_captured;
 
    /* Guards for the latched PPP / VDM / render-resource / OQ-pending caches
     * stored in the unzeroed guarded tail section below. */
@@ -4045,6 +4057,24 @@ hk_primary_private_end(struct hk_cmd_buffer *cmd)
 
 void hk_primary_note_render(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
+static inline void
+hk_primary_note_render_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (!dev->dev.primary_write_contract)
+      return;
+   if (unlikely(!cs->primary_writes_attachments_captured)) {
+      hk_primary_note_render(cmd, cs);
+      return;
+   }
+   if (unlikely(cs->m5_shader_writes_memory))
+      agx_primary_write_refuse(&cs->primary_writes,
+                               AGX_PRIMARY_WRITE_CAUSE_SHADER_WRITES);
+   if (unlikely(!cmd->in_meta && cmd->state.gfx.xfb_enabled))
+      agx_primary_write_refuse(&cs->primary_writes,
+                               AGX_PRIMARY_WRITE_CAUSE_XFB);
+}
+
 /* The latest stream of best and every noted stream: graphics work that may
  * access memory this command buffer cannot see. */
 static inline struct hk_cs *
@@ -5216,6 +5246,7 @@ hk_cs_recycle(struct hk_cmd_pool *pool, struct hk_cs *cs)
    cs->imm_writes_ordered = false;
    cs->imm_writes_unproven = false;
    cs->primary_writes = (struct agx_primary_write_set){0};
+   cs->primary_writes_attachments_captured = false;
    hk_cs_recycle_dynarray(&cs->imm_write_query_ranges);
    hk_cs_recycle_dynarray(&cs->oq_stamps);
    hk_cs_recycle_dynarray(&cs->query_access_ranges);
@@ -5694,6 +5725,57 @@ bool hk_agx3_indirect_ioto_prepare(
    uint64_t *ioto_template_gpu, uint32_t *ioto_copy_dwords,
    uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
    uint32_t *reloc_count);
+
+#define HK_INDIRECT_STATE_MAX_PUSH_COPIES 16u
+
+struct hk_indirect_push_copy {
+   uint16_t src_off_B;
+   uint16_t dst_off_B;
+   uint16_t size_B;
+   uint16_t pad;
+};
+
+struct hk_indirect_state_info {
+   VkBuffer arg_buffer;
+   uint64_t arg_offset;
+   VkBuffer count_buffer;
+   uint64_t count_offset;
+   uint32_t max_draw_count;
+   uint32_t stride;
+   uint32_t draw_op_offset;
+   bool indexed;
+   uint32_t num_push_copies;
+   struct hk_indirect_push_copy push_copies[HK_INDIRECT_STATE_MAX_PUSH_COPIES];
+};
+
+struct hk_agx3_indirect_stage_ranges {
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t count;
+   bool needs_push;
+   bool needs_full_root;
+   bool needs_draw_params;
+   bool needs_draw_id;
+};
+
+bool hk_agx3_indirect_state_probe_stage(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   const struct hk_linked_shader *linked,
+   struct hk_agx3_indirect_stage_ranges *out);
+
+bool hk_agx3_indirect_state_ioto_prepare(
+   struct hk_cmd_buffer *cmd, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct hk_agx3_indirect_stage_ranges *probed,
+   uint64_t draw_op_in_va, uint32_t stride_B, uint32_t param_offset_B,
+   uint64_t draw_ids_va, uint64_t root_out_va, uint32_t root_stride_B,
+   bool is_push_only, uint32_t max_draw_count, uint64_t *ioto_template_gpu,
+   uint32_t *ioto_copy_dwords, uint32_t *ioto_stride_B,
+   struct libagx_indirect_ioto_reloc *relocs, uint32_t *reloc_count);
+
+bool hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
+                                   const struct hk_indirect_state_info *info,
+                                   uint32_t *fail_line_out);
 
 /* Dispatch a 1-thread PREGFX compute kernel to materialize a hoisted AGX3
  * vertex preamble from root_ptr into out_ptr before the render pass runs. */
