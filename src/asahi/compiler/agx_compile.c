@@ -7966,6 +7966,141 @@ agx_lower_agx3_half_iadd_constants(agx_context *ctx)
    return progress;
 }
 
+/* Several packed descriptor indices share one uniform base. The M5 register
+ * form adds a zero-extended half directly (shift 0..4 when non-negated).
+ * Materialize the base once for a local group instead of widening each half
+ * separately, but only when the block's register demand stays safely below
+ * the shader's current occupancy bucket ceiling so sharing the base across
+ * the span cannot trigger an occupancy regression.
+ */
+static bool
+agx3c_index_add(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_IADD && I->shift <= 4 && !I->saturate &&
+          I->dest[0].size == AGX_SIZE_32 && agx_channels(I->dest[0]) == 1 &&
+          I->src[0].type == AGX_INDEX_UNIFORM &&
+          I->src[0].size == AGX_SIZE_32 && !I->src[0].neg && !I->src[0].abs &&
+          agx_channels(I->src[0]) == 1 &&
+          I->src[1].type == AGX_INDEX_NORMAL && !I->src[1].memory &&
+          I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1 &&
+          I->src[1].abs && !I->src[1].neg;
+}
+
+static bool
+agx3c_share_index_base(agx_context *ctx)
+{
+   bool any_candidate = false;
+   unsigned max_block_idx = 0;
+   agx_foreach_block(ctx, block) {
+      if (block->index > max_block_idx)
+         max_block_idx = block->index;
+      if (any_candidate)
+         continue;
+      agx_foreach_instr_in_block(block, I) {
+         if (!agx3c_index_add(I))
+            continue;
+         unsigned count = 1, distance = 0;
+         for (struct list_head *it = I->link.next;
+              it != &block->instructions && distance < 48; it = it->next) {
+            agx_instr *J = list_entry(it, agx_instr, link);
+            if (J->op == AGX_OPCODE_UNIFORM_STORE)
+               break;
+            if (agx3c_index_add(J) && I->src[0].value == J->src[0].value) {
+               if (++count >= 3) {
+                  any_candidate = true;
+                  break;
+               }
+            }
+            distance++;
+         }
+         if (any_candidate)
+            break;
+      }
+   }
+   if (!any_candidate)
+      return false;
+
+   const unsigned nr_blocks = max_block_idx + 1;
+   unsigned *block_demand = calloc(nr_blocks, sizeof(*block_demand));
+   bool *in_loop = calloc(nr_blocks, sizeof(*in_loop));
+   if (!block_demand || !in_loop) {
+      free(block_demand);
+      free(in_loop);
+      return false;
+   }
+
+   agx_foreach_block(ctx, block) {
+      agx_foreach_successor(block, succ) {
+         if (succ->loop_header && succ->index <= block->index) {
+            for (unsigned i = succ->index; i <= block->index && i < nr_blocks; ++i)
+               in_loop[i] = true;
+         }
+      }
+      if (block->loop_header && block->index < nr_blocks)
+         in_loop[block->index] = true;
+   }
+
+   agx_compute_liveness(ctx);
+   const unsigned file_budget = agx3_register_budget(ctx);
+   const unsigned base_demand =
+      agx_calc_register_demand_per_block(ctx, false, block_demand, nr_blocks);
+   if (base_demand >= file_budget) {
+      free(block_demand);
+      free(in_loop);
+      return false;
+   }
+   const struct agx_occupancy occ =
+      agx_occupancy_for_register_count(base_demand);
+   const unsigned step_bound = MIN2(occ.max_registers, file_budget);
+   const unsigned safe_step = step_bound >= 8 ? step_bound - 8 : 0;
+
+   bool progress = false;
+   agx_foreach_block(ctx, block) {
+      if (block->index >= nr_blocks || block_demand[block->index] + 2 > safe_step)
+         continue;
+      /* Inside a fragment loop, materializing a shared uniform base adds a
+       * per-iteration uniform copy and extends a 32-bit live range across loop
+       * memory loads; require >= 4 adds before sharing there. */
+      const unsigned min_count =
+         (ctx->stage == MESA_SHADER_FRAGMENT && in_loop[block->index]) ? 4 : 3;
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (block_demand[block->index] + 2 > safe_step)
+            break;
+         if (!agx3c_index_add(I))
+            continue;
+
+         agx_instr *group[8] = {I};
+         unsigned count = 1, distance = 0;
+         for (struct list_head *it = I->link.next;
+              it != &block->instructions && distance < 48; it = it->next) {
+            agx_instr *J = list_entry(it, agx_instr, link);
+            if (J->op == AGX_OPCODE_UNIFORM_STORE)
+               break;
+            if (agx3c_index_add(J) && I->src[0].value == J->src[0].value) {
+               group[count++] = J;
+               if (count == ARRAY_SIZE(group))
+                  break;
+            }
+            distance++;
+         }
+
+         if (count < min_count)
+            continue;
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_index base = agx_temp(ctx, AGX_SIZE_32);
+         agx_mov_to(&b, base, I->src[0]);
+         for (unsigned j = 0; j < count; ++j)
+            group[j]->src[0] = base;
+         block_demand[block->index] += 2;
+         progress = true;
+      }
+   }
+
+   free(block_demand);
+   free(in_loop);
+   return progress;
+}
+
 /* Lower 32-bit integer adds or multiply-adds of half sources -- 16-bit
  * integer arithmetic the optimizer widened, as hk's int16 shaders and
  * dynamically indexed uniform arrays produce -- that have no native
@@ -7988,6 +8123,12 @@ agx_lower_agx3_widening_int(agx_context *ctx)
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    const bool g18g = agx_is_g18g(&ctx->key->dev);
    bool progress = false;
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+       (ctx->stage == MESA_SHADER_FRAGMENT ||
+        ctx->stage == MESA_SHADER_COMPUTE))
+      progress |= agx3c_share_index_base(ctx);
+
    agx_foreach_instr_global_safe(ctx, I) {
       const bool wide_imad =
          (agx3b || g18g) && I->op == AGX_OPCODE_IMAD && I->nr_srcs == 3 &&
@@ -17790,6 +17931,50 @@ agx3_registers_overlap(agx_index a, agx_index b)
           b.value < a.value + agx_index_size_16(a);
 }
 
+/* Spilling leaves each fill directly before its consumer. Give the
+ * thread-private read some independent FP work to overlap, after register
+ * assignment so the longer live range cannot itself cause another spill.
+ * Preserve the order of every memory operation. Only cross scalar ALU,
+ * checking even partial register overlaps before the last-use pass.
+ */
+void
+agx3_schedule_static_fills(agx_context *ctx)
+{
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block_safe(block, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD || I->nr_srcs != 1 ||
+             I->src[0].type != AGX_INDEX_IMMEDIATE || I->nr_dests != 1 ||
+             I->dest[0].type != AGX_INDEX_REGISTER || I->dest[0].memory ||
+             I->mask != 1)
+            continue;
+
+         agx_instr *first = I;
+         for (unsigned i = 0; i < 8; ++i) {
+            if (first->link.prev == &block->instructions)
+               break;
+            agx_instr *J = list_entry(first->link.prev, agx_instr, link);
+            if ((J->op != AGX_OPCODE_FFMA && J->op != AGX_OPCODE_FADD &&
+                 J->op != AGX_OPCODE_FMUL) ||
+                J->nr_dests != 1 || J->dest[0].type != AGX_INDEX_REGISTER ||
+                J->dest[0].memory || agx_channels(J->dest[0]) != 1 ||
+                agx3_registers_overlap(I->dest[0], J->dest[0]))
+               break;
+            bool conflict = false;
+            agx_foreach_src(J, s)
+               conflict |= agx3_registers_overlap(I->dest[0], J->src[s]);
+            if (conflict)
+               break;
+            first = J;
+         }
+
+         if (first != I) {
+            list_del(&I->link);
+            list_addtail(&I->link, &first->link);
+         }
+      }
+   }
+}
+
 static bool
 agx3_loads_independent(const agx_instr *A, const agx_instr *B)
 {
@@ -20773,6 +20958,11 @@ agx_compile_function_nir(nir_shader *nir, nir_function_impl *impl,
    /* Before the last-use pass too, which depends on instruction order */
    if (ctx->spilled_by_load)
       agx3_order_fragment_device_loads_after_ra(ctx);
+
+   if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       !ctx->key->dev.emit_agx3d && ctx->scratch_size_B)
+      agx3_schedule_static_fills(ctx);
 
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);

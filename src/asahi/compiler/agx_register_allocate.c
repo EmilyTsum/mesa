@@ -2146,34 +2146,109 @@ pick_collect_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
       }
    }
    assert(our_source < collect->nr_srcs);
+
+   /* Real COLLECT instructions are linked into a basic block and carry exact
+    * .kill flags from liveness; pseudo-collects from collect_split_hints are
+    * unlinked (link.next == NULL). For a real collect, a source that stays
+    * live past the collect (!kill) remains occupied in used_regs when the
+    * collect is allocated, so the collect can never coalesce onto its slot.
+    * Do not let such a live-across source (e.g. a shared shadow array layer
+    * across a PCF cascade) anchor its killed coordinate siblings onto an
+    * uncoalescable base. */
+   const bool real_collect = collect->link.next != NULL;
+   const bool our_killed = real_collect && collect->src[our_source].kill;
+
+   const unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+   if (!collect_align)
+      return false;
+   const unsigned collect_span = collect->nr_srcs * align;
+   const unsigned collect_min =
+      real_collect ? dest_minimum(rctx, collect, 0) : 0;
+   const unsigned collect_lim =
+      real_collect ? MIN2(dest_limit(rctx, collect, 0), rctx->bound[cls])
+                   : MIN2(limit, rctx->bound[cls]);
+   /* Cap affinity placement to the current GPR occupancy bucket ceiling so
+    * searching for a wide aligned collect hole never jumps into a higher
+    * occupancy tier when lower registers are tight; fall back to find_regs()
+    * instead. */
+   const unsigned occ_cap =
+      cls == RA_GPR
+         ? agx_occupancy_for_register_count(
+              MIN2(*rctx->count[RA_GPR], (unsigned)AGX_NUM_REGS))
+              .max_registers
+         : rctx->bound[cls];
+   const unsigned scan_lim = MIN2(collect_lim, occ_cap);
+   const unsigned fallback_lim = MIN2(limit, occ_cap);
+
    agx_foreach_ssa_src(collect, s) {
       if (!BITSET_TEST(rctx->visited, collect->src[s].value))
          continue;
+      if (our_killed && !collect->src[s].kill)
+         continue;
       unsigned base = affinity_base_of_collect(rctx, collect, s);
-      if (base >= rctx->bound[cls])
+      if (base == ~0u || base < collect_min ||
+          base + collect_align > collect_lim ||
+          (real_collect && (base % collect_align) != 0))
+         continue;
+      /* Reject a base whose collect footprint is already blocked by a
+       * live-across sibling source of the same collect. */
+      bool blocked_by_live_sibling = false;
+      if (our_killed) {
+         agx_foreach_ssa_src(collect, t) {
+            if (collect->src[t].kill ||
+                !BITSET_TEST(rctx->visited, collect->src[t].value))
+               continue;
+            unsigned treg = rctx->ssa_to_reg[collect->src[t].value];
+            unsigned tcnt = rctx->ncomps[collect->src[t].value];
+            if (treg < base + collect_align && base < treg + tcnt) {
+               blocked_by_live_sibling = true;
+               break;
+            }
+         }
+      }
+      if (blocked_by_live_sibling)
          continue;
       unsigned reg = base + our_source * align;
-      if (reg < minimum || reg + count > limit || reg % align)
+      if (reg < minimum || reg + count > fallback_lim || reg % align)
          continue;
       if (!BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
          *out = reg;
          return true;
       }
    }
-   unsigned collect_align = rctx->ncomps[collect->dest[0].value];
+
+   const unsigned base_start =
+      util_is_power_of_two_nonzero(collect_align)
+         ? ALIGN_POT(collect_min, collect_align)
+         : ALIGN_NPOT(collect_min, collect_align);
    unsigned offset = our_source * align;
-   for (unsigned base = 0; base + collect->nr_srcs * align <= limit;
-        base += collect_align) {
-      if (base + offset >= minimum &&
-          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect->nr_srcs * align)) {
+   /* First search for a base where the collect's full aligned allocation
+    * footprint (collect_align, e.g. 8 halves for a 3-channel f32 tuple) is
+    * free inside both our limits, the collect's own bank limits, and the
+    * current occupancy bucket. */
+   for (unsigned base = base_start;
+        base + collect_align <= scan_lim; base += collect_align) {
+      if (base + offset >= minimum && base + offset + count <= fallback_lim &&
+          !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_align)) {
          *out = base + offset;
          return true;
       }
    }
+   if (collect_span < collect_align) {
+      for (unsigned base = base_start;
+           base + collect_span <= scan_lim; base += collect_align) {
+         if (base + offset >= minimum &&
+             base + offset + count <= fallback_lim &&
+             !BITSET_TEST_COUNT(rctx->used_regs[cls], base, collect_span)) {
+            *out = base + offset;
+            return true;
+         }
+      }
+   }
    if (collect_align > align) {
-      for (unsigned reg = offset; reg + collect_align <= limit;
+      for (unsigned reg = offset; reg + collect_align <= fallback_lim;
            reg += collect_align) {
-         if (reg >= minimum &&
+         if (reg >= minimum && reg + count <= fallback_lim &&
              !BITSET_TEST_COUNT(rctx->used_regs[cls], reg, count)) {
             *out = reg;
             return true;

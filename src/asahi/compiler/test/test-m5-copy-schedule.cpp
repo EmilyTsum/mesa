@@ -48,18 +48,89 @@ copy_shader_init(copy_shader *s, mesa_shader_stage stage, bool loop)
 
 TEST(M5SampleSetup, HoistSharedUniformLod)
 {
-   for (unsigned count : {3u, 4u}) {
-      copy_shader s;
-      copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
-      agx_builder *b = s.b;
-      b->shader->loop_count = 1;
+   for (unsigned loops : {1u, 2u}) {
+      for (unsigned count : {3u, 4u}) {
+         copy_shader s;
+         copy_shader_init(&s, MESA_SHADER_COMPUTE, true);
+         agx_builder *b = s.b;
+         b->shader->loop_count = loops;
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+         b->cursor = agx_after_block(s.body);
+         agx_index lod = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
+         agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
+         agx_pack_sampler_lod_agx3_to(b, packed, lod);
+         for (unsigned i = 0; i < count; ++i) {
+            agx_index dest = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            agx_instr *tex = agx_texture_sample_to(
+               b, dest, coords, packed, agx_zero(), agx_immediate(i), agx_zero(),
+               agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+               false, AGX_GATHER_NONE, false);
+            tex->memory_is_packed = true;
+            agx_unit_test(b, dest);
+         }
+         agx_pressure_schedule(b->shader);
+         unsigned packs = 0;
+         const bool expect_hoist = (loops == 2 && count == 4);
+         agx_foreach_block(b->shader, block) {
+            agx_foreach_instr_in_block(block, I) {
+               if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+                  packs++;
+                  EXPECT_EQ(block, expect_hoist ? agx_start_block(b->shader)
+                                                : s.body);
+               }
+            }
+         }
+         EXPECT_EQ(packs, 1u);
+         ralloc_free(s.mem);
+      }
+   }
+
+   /* A 3-loop compute shader (such as a versioned inner loop inside an outer
+    * loop) hoists shared uniform LOD out of a nested inner loop header, while
+    * a non-nested top-level loop in a 3-loop shader stays unhoisted. */
+   for (bool nested : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17C;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->key = &key;
+      b->shader->loop_count = 3;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *outer_hdr = nested ? agx_test_block(b->shader) : NULL;
+      agx_block *pre = agx_test_block(b->shader);
+      agx_block *inner_hdr = agx_test_block(b->shader);
+      agx_block *outer_latch = nested ? agx_test_block(b->shader) : NULL;
+      agx_block *exit = agx_test_block(b->shader);
+
+      inner_hdr->loop_header = true;
+      if (nested) {
+         outer_hdr->loop_header = true;
+         agx_block_add_successor(entry, outer_hdr);
+         agx_block_add_successor(outer_hdr, pre);
+         agx_block_add_successor(pre, inner_hdr);
+         agx_block_add_successor(inner_hdr, inner_hdr);
+         agx_block_add_successor(inner_hdr, outer_latch);
+         agx_block_add_successor(outer_latch, outer_hdr);
+         agx_block_add_successor(outer_latch, exit);
+      } else {
+         agx_block_add_successor(entry, pre);
+         agx_block_add_successor(pre, inner_hdr);
+         agx_block_add_successor(inner_hdr, inner_hdr);
+         agx_block_add_successor(inner_hdr, exit);
+      }
+
+      b->cursor = agx_after_block(entry);
       agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
       agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
-      b->cursor = agx_after_block(s.body);
+      b->cursor = agx_after_block(inner_hdr);
       agx_index lod = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
       agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
       agx_pack_sampler_lod_agx3_to(b, packed, lod);
-      for (unsigned i = 0; i < count; ++i) {
+      for (unsigned i = 0; i < 4; ++i) {
          agx_index dest = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
          agx_instr *tex = agx_texture_sample_to(
             b, dest, coords, packed, agx_zero(), agx_immediate(i), agx_zero(),
@@ -68,18 +139,19 @@ TEST(M5SampleSetup, HoistSharedUniformLod)
          tex->memory_is_packed = true;
          agx_unit_test(b, dest);
       }
+
       agx_pressure_schedule(b->shader);
       unsigned packs = 0;
       agx_foreach_block(b->shader, block) {
          agx_foreach_instr_in_block(block, I) {
             if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
                packs++;
-               EXPECT_EQ(block, count == 4 ? agx_start_block(b->shader) : s.body);
+               EXPECT_EQ(block, nested ? pre : inner_hdr);
             }
          }
       }
       EXPECT_EQ(packs, 1u);
-      ralloc_free(s.mem);
+      ralloc_free(mem);
    }
 }
 

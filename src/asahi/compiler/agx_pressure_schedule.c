@@ -846,6 +846,20 @@ hoist_sample_lod(agx_block *header)
    }
 }
 
+static bool
+block_in_outer_loop(const agx_context *ctx, const agx_block *header)
+{
+   agx_foreach_block(ctx, outer) {
+      if (!outer->loop_header || outer->index >= header->index)
+         continue;
+      agx_foreach_predecessor(outer, pred) {
+         if ((*pred)->index > header->index)
+            return true;
+      }
+   }
+   return false;
+}
+
 void
 agx_pressure_schedule(agx_context *ctx)
 {
@@ -858,12 +872,14 @@ agx_pressure_schedule(agx_context *ctx)
                          I->op == AGX_OPCODE_UNIFORM_STORE;
    }
 
-   if (!native_uniforms && !ctx->is_preamble && ctx->loop_count &&
+   if (!native_uniforms && !ctx->is_preamble && ctx->loop_count >= 2 &&
        ctx->stage == MESA_SHADER_COMPUTE && ctx->key && !ctx->key->is_helper &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        !ctx->key->dev.emit_agx3d) {
-      agx_foreach_block(ctx, block)
-         hoist_sample_lod(block);
+      agx_foreach_block(ctx, block) {
+         if (ctx->loop_count == 2 || block_in_outer_loop(ctx, block))
+            hoist_sample_lod(block);
+      }
    }
 
    agx_compute_liveness(ctx);

@@ -1426,6 +1426,7 @@ bool agx_opt_select_shifted_half(agx_context *ctx);
 bool agx_compile_shader_nir_without_select_shifted_half(
    nir_shader *nir, struct agx_shader_key *key, struct agx_shader_part *out);
 void agx_lower_spill(agx_context *ctx);
+void agx3_schedule_static_fills(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch_xy(const agx_block *block,
@@ -1576,6 +1577,7 @@ bool agx_unroll_tie_prefers_narrower(const struct agx_shader_info *base,
 unsigned agx_spill_min_registers(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
+void agx_spill_sink_fills(agx_context *ctx);
 void agx_repair_ssa(agx_context *ctx);
 void agx_reindex_ssa(agx_context *ctx);
 void agx_ra(agx_context *ctx);

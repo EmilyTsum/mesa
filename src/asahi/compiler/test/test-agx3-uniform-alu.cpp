@@ -3677,3 +3677,106 @@ TEST(AGX3UniformALU, M5NegateUniformFmaDoesNotBreakUniformConsumer)
    EXPECT_FALSE(add->src[0].neg);
    ralloc_free(mem);
 }
+
+TEST(AGX3UniformALU, ShareBaseForPackedIndices)
+{
+   for (unsigned n : {2u, 3u, 4u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_instr *adds[4];
+      agx_index idx[4];
+      for (unsigned i = 0; i < n; ++i) {
+         idx[i] = agx_abs(agx_temp(b->shader, AGX_SIZE_16));
+         adds[i] = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                               agx_uniform(38, AGX_SIZE_32), idx[i], 0);
+      }
+
+      agx_instr *other = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                                     agx_uniform(40, AGX_SIZE_32), idx[0], 0);
+      ASSERT_TRUE(agx_lower_agx3_widening_int(b->shader));
+      EXPECT_EQ(other->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(other->src[1].size, AGX_SIZE_32);
+      for (unsigned i = 0; i < n; ++i) {
+         EXPECT_EQ(adds[i]->src[0].type,
+                   n == 2 ? AGX_INDEX_UNIFORM : AGX_INDEX_NORMAL);
+         EXPECT_EQ(adds[i]->src[0].value, adds[0]->src[0].value);
+         EXPECT_EQ(adds[i]->src[1].size, n == 2 ? AGX_SIZE_32 : AGX_SIZE_16);
+         if (n > 2) {
+            EXPECT_TRUE(adds[i]->src[1].abs);
+            EXPECT_EQ(adds[i]->src[1].value, idx[i].value);
+         }
+      }
+      ralloc_free(mem);
+   }
+
+   /* High register pressure near the 112-half occupancy bucket ceiling must
+    * skip base sharing so extending the 32-bit base live range across the
+    * span cannot cause an occupancy regression. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      /* Keep 49 live 32-bit values (~107 halves total, inside the 112-half
+       * bucket with < 8 halves headroom) live across the 3 packed-index adds. */
+      agx_index live[49];
+      for (unsigned i = 0; i < 49; ++i)
+         live[i] = agx_mov_imm(b, 32, i + 1);
+
+      agx_instr *adds[3];
+      agx_index idx[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         idx[i] = agx_abs(agx_mov_imm(b, 16, i));
+         adds[i] = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                               agx_uniform(38, AGX_SIZE_32), idx[i], 0);
+      }
+
+      for (unsigned i = 0; i < 49; ++i)
+         agx_unit_test(b, live[i]);
+      for (unsigned i = 0; i < 3; ++i)
+         agx_unit_test(b, adds[i]->dest[0]);
+
+      ASSERT_TRUE(agx_lower_agx3_widening_int(b->shader));
+      for (unsigned i = 0; i < 3; ++i) {
+         EXPECT_EQ(adds[i]->src[0].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(adds[i]->src[1].size, AGX_SIZE_32);
+      }
+      ralloc_free(mem);
+   }
+
+   /* Inside a fragment loop, require >= 4 packed-index adds before sharing
+    * the uniform base (3 adds stay unshared, 4 adds share). */
+   for (unsigned n : {3u, 4u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->cursor.block->loop_header = true;
+
+      agx_instr *adds[4];
+      agx_index idx[4];
+      for (unsigned i = 0; i < n; ++i) {
+         idx[i] = agx_abs(agx_mov_imm(b, 16, i));
+         adds[i] = agx_iadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
+                               agx_uniform(38, AGX_SIZE_32), idx[i], 0);
+         agx_unit_test(b, adds[i]->dest[0]);
+      }
+
+      ASSERT_TRUE(agx_lower_agx3_widening_int(b->shader));
+      for (unsigned i = 0; i < n; ++i) {
+         EXPECT_EQ(adds[i]->src[0].type,
+                   n == 3 ? AGX_INDEX_UNIFORM : AGX_INDEX_NORMAL);
+         EXPECT_EQ(adds[i]->src[1].size, n == 3 ? AGX_SIZE_32 : AGX_SIZE_16);
+      }
+      ralloc_free(mem);
+   }
+}

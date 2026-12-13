@@ -877,3 +877,205 @@ TEST(SpillSlots, Agx2SpillBoundHonorsImmediateOffsetCeiling)
    EXPECT_TRUE(b->shader->ra_mem_exhausted);
    ralloc_free(mem);
 }
+
+TEST_F(LowerSpill, ScheduleStaticFills)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_index x = agx_register(6, AGX_SIZE_32);
+   agx_index y = agx_register(8, AGX_SIZE_32);
+   agx_index hi = agx_register(7, AGX_SIZE_16);
+   auto *store = agx_stack_store(b, y, agx_immediate(4), i32, scalar);
+   auto *add = agx_fadd_to(b, y, y, wx);
+   auto *mul = agx_fmul_to(b, wx, y, wx);
+   auto *load = agx_stack_load_to(b, x, agx_immediate(4), i32, scalar);
+   auto *use = agx_ffma_to(b, y, x, wx, y);
+   auto *next = agx_stack_load_to(b, hi, agx_immediate(8), i16, scalar);
+   auto *write = agx_fadd_to(b, hi, hy, hy);
+   auto *last = agx_stack_load_to(b, x, agx_immediate(12), i32, scalar);
+
+   agx3_schedule_static_fills(b->shader);
+   EXPECT_EQ(store->link.next, &load->link);
+   EXPECT_EQ(load->link.next, &add->link);
+   EXPECT_EQ(add->link.next, &mul->link);
+   EXPECT_EQ(mul->link.next, &use->link);
+   EXPECT_EQ(use->link.next, &next->link);
+   EXPECT_EQ(next->link.next, &write->link);
+   EXPECT_EQ(write->link.next, &last->link);
+}
+
+static unsigned
+count_op_spill(agx_context *ctx, enum agx_opcode op)
+{
+   unsigned count = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == op)
+         count++;
+   }
+   return count;
+}
+
+TEST_F(LowerSpill, CollectAffinityIgnoresLiveAcrossSibling)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G17G;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   b->shader->nir = rzalloc(mem_ctx, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+   b->shader->max_reg = AGX_NUM_REGS;
+
+   /* Simulate a 2-tap 2d_array shadow PCF cascade where `layer` is live across
+    * both collects while (u0, v0) and (u1, v1) are killed at each collect. */
+   agx_index base_u = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index base_v = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index layer = agx_preload(b, agx_register(12, AGX_SIZE_32));
+
+   agx_index u0 = agx_fadd(b, base_u, agx_immediate_f(1.0f));
+   agx_index v0 = agx_fadd(b, base_v, agx_immediate_f(1.0f));
+   agx_index c0 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *col0 = agx_collect_to(b, c0, 3);
+   col0->src[0] = u0;
+   col0->src[1] = v0;
+   col0->src[2] = layer;
+   agx_unit_test(b, c0);
+
+   agx_index u1 = agx_fadd(b, base_u, agx_immediate_f(2.0f));
+   agx_index v1 = agx_fadd(b, base_v, agx_immediate_f(2.0f));
+   agx_index c1 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *col1 = agx_collect_to(b, c1, 3);
+   col1->src[0] = u1;
+   col1->src[1] = v1;
+   col1->src[2] = layer;
+   agx_unit_test(b, c1);
+
+   agx_ra(b->shader);
+
+   EXPECT_LE(count_op_spill(b->shader, AGX_OPCODE_MOV), 2u);
+}
+
+TEST_F(LowerSpill, SinkFillBehindPredicate)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *hdr = agx_start_block(ctx);
+   agx_block *then_blk = agx_test_block(ctx);
+   agx_block *else_blk = agx_test_block(ctx);
+   agx_block *after = agx_test_block(ctx);
+
+   agx_block_add_successor(hdr, then_blk);
+   agx_block_add_successor(hdr, else_blk);
+   agx_block_add_successor(then_blk, after);
+   agx_block_add_successor(else_blk, after);
+
+   b->cursor = agx_after_block(hdr);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, val);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+   agx_if_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, else_blk);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_index sum = agx_fadd(b, filled, agx_immediate_f(1.0f));
+   agx_unit_test(b, sum);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_else_fcmp(b, agx_zero(), agx_zero(), 1, AGX_FCOND_EQ, false, else_blk);
+   agx_pop_exec(b, 1);
+
+   b->cursor = agx_after_block(after);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+
+   bool in_hdr = false, in_then = false;
+   agx_foreach_instr_in_block(hdr, I)
+      in_hdr |= (I == fill);
+   agx_foreach_instr_in_block(then_blk, I)
+      in_then |= (I == fill);
+   EXPECT_FALSE(in_hdr);
+   EXPECT_TRUE(in_then);
+   EXPECT_EQ(agx_first_instr(then_blk), fill);
+}
+
+TEST_F(LowerSpill, DoNotSinkFillIntoLoop)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   agx_block *pre = agx_start_block(ctx);
+   agx_block *loop_hdr = agx_test_block(ctx);
+   agx_block *exit_blk = agx_test_block(ctx);
+
+   agx_block_add_successor(pre, loop_hdr);
+   agx_block_add_successor(loop_hdr, loop_hdr);
+   agx_block_add_successor(loop_hdr, exit_blk);
+
+   b->cursor = agx_after_block(pre);
+   agx_index cond = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index val = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, val);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+
+   b->cursor = agx_after_block(loop_hdr);
+   agx_index sum = agx_fadd(b, filled, agx_immediate_f(1.0f));
+   agx_unit_test(b, sum);
+   agx_while_icmp(b, cond, agx_zero(), 1, AGX_ICOND_UEQ, true, loop_hdr);
+
+   b->cursor = agx_after_block(exit_blk);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+
+   bool in_pre = false, in_loop = false;
+   agx_foreach_instr_in_block(pre, I)
+      in_pre |= (I == fill);
+   agx_foreach_instr_in_block(loop_hdr, I)
+      in_loop |= (I == fill);
+   EXPECT_TRUE(in_pre);
+   EXPECT_FALSE(in_loop);
+}
+
+TEST_F(LowerSpill, SinkFillPreservesOrderedStTileRun)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.fs.nr_samples = 1;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   agx_context *ctx = b->shader;
+   ctx->key = &key;
+   ctx->agx3_mrt_tile_ops_ordered = true;
+
+   agx_block *blk = agx_start_block(ctx);
+   b->cursor = agx_after_block(blk);
+   agx_index v0 = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index v1 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index mem = agx_temp(ctx, AGX_SIZE_32);
+   mem.memory = true;
+   agx_mov_to(b, mem, v1);
+
+   agx_index filled = agx_temp(ctx, AGX_SIZE_32);
+   agx_instr *fill = agx_mov_to(b, filled, mem);
+   agx_index work = agx_fadd(b, v0, agx_immediate_f(1.0f));
+
+   agx_instr *st0 = agx_st_tile(b, work, agx_immediate(0), agx_immediate(0),
+                                AGX_FORMAT_F16, 0xf, 0, false, 0);
+   agx_instr *st1 = agx_st_tile(b, filled, agx_immediate(0), agx_immediate(0),
+                                AGX_FORMAT_F16, 0xf, 1, false, 0);
+   agx_stop(b);
+
+   agx_spill_sink_fills(ctx);
+
+   EXPECT_EQ(st0->link.next, &st1->link);
+   EXPECT_EQ(fill->link.next, &st0->link);
+}
