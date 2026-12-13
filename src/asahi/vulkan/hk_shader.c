@@ -285,7 +285,8 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
    return (struct spirv_to_nir_options){
       .ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
-         hk_ssbo_addr_has_map(((struct hk_physical_device *)vk_pdev)->dev.chip)),
+         hk_device_ssbo_addr_has_map(
+            &((struct hk_physical_device *)vk_pdev)->dev)),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .ubo_addr_format = hk_ubo_addr_format(rs->uniform_buffers),
       .shared_addr_format = nir_address_format_32bit_offset,
@@ -1432,7 +1433,7 @@ hk_hash_graphics_state_with_hints(struct vk_physical_device *device,
     * binaries do not depend on them stay cached across a 0 -> 1 transition. */
    struct hk_physical_device *pdev =
       container_of(device, struct hk_physical_device, vk);
-   if (agx_chip_g17p_or_m5(pdev->dev.chip)) {
+   if (agx_sparse_map_scheme(&pdev->dev)) {
       const uint32_t sparse_bda =
          p_atomic_read(&pdev->sparse_bda_residency) != 0;
       _mesa_blake3_update(&blake3_ctx, &sparse_bda, sizeof(sparse_bda));
@@ -11882,7 +11883,7 @@ hk_nir_has_sparse_buffer_ops(const struct hk_device *dev, nir_shader *nir)
 static bool
 hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
 {
-   return agx_chip_g17p_or_m5(dev->dev.chip) &&
+   return agx_sparse_map_scheme(&dev->dev) &&
           dev->vk.enabled_features.sparseResidencyBuffer &&
           !nir->info.internal;
 }
@@ -12056,7 +12057,7 @@ hk_lower_nir_post_sparse(struct hk_device *dev, nir_shader *nir,
    const nir_address_format ssbo_addr_format =
       hk_buffer_addr_format(rs->storage_buffers,
                             rs->null_storage_buffer_descriptor,
-                            hk_ssbo_addr_has_map(dev->dev.chip));
+                            hk_device_ssbo_addr_has_map(&dev->dev));
 
    if (lower_sparse) {
       if (agx_chip_g17_m5(dev->dev.chip)) {
@@ -12859,7 +12860,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(lowered_desc, nir, hk_nir_lower_descriptors_ex, rs,
             set_layout_count, set_layouts, sparse_store_guards,
             sparse_store_guards, defer_sparse_bda,
-            hk_ssbo_addr_has_map(dev->dev.chip), dev->dev.sparse_ro_offset,
+            hk_device_ssbo_addr_has_map(&dev->dev), dev->dev.sparse_ro_offset,
             hk_device_physical(dev)->scaled_sampling,
             agx_chip_sampler_has_lod_bias(dev->dev.chip),
             instance->drirc.misc.d3d_nearest_mip,
@@ -12907,7 +12908,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (!defer_sparse_bda) {
       const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
          rs->storage_buffers, rs->null_storage_buffer_descriptor,
-         hk_ssbo_addr_has_map(dev->dev.chip));
+         hk_device_ssbo_addr_has_map(&dev->dev));
       NIR_PASS(lowered_buf_io, nir, hk_nir_lower_bounded_ssbo_vector_stores,
                rs->storage_buffers, ssbo_addr_format);
       NIR_PASS(lowered_buf_io, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
@@ -18282,7 +18283,7 @@ hk_maybe_build_byte_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_ssbo_addr_has_map(dev->dev.chip));
+      hk_device_ssbo_addr_has_map(&dev->dev));
    out->tiled_nir = hk_nir_build_tiled_byte_stencil(NULL, nir, &out->plan,
                                                     ssbo_addr_format);
    return out->tiled_nir != NULL;
@@ -18304,7 +18305,7 @@ hk_maybe_build_2d_stencil(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_ssbo_addr_has_map(dev->dev.chip));
+      hk_device_ssbo_addr_has_map(&dev->dev));
    out->tiled_nir = hk_nir_build_tiled_2d_stencil(NULL, nir, &out->plan,
                                                   ssbo_addr_format);
    if (out->tiled_nir && hk_2d_stencil_sobel_nms_supported(&out->plan))
@@ -18334,7 +18335,7 @@ hk_maybe_build_compute_opt(struct hk_device *dev, const nir_shader *nir,
    const nir_address_format ssbo_addr_format = hk_buffer_addr_format(
       info->robustness->storage_buffers,
       info->robustness->null_storage_buffer_descriptor,
-      hk_ssbo_addr_has_map(dev->dev.chip));
+      hk_device_ssbo_addr_has_map(&dev->dev));
    out->opt_nir = hk_nir_build_compute_opt(NULL, nir, &out->plan,
                                            ssbo_addr_format);
    return out->opt_nir != NULL;
@@ -18556,7 +18557,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
    size_t min_lod_nir_size = 0;
    if (twin_of && twin_kind == HK_TWIN_MIN_LOD) {
       const bool min_lod_sparse_texel =
-         !agx_chip_g17p_or_m5(dev->dev.chip) || sparse_bda_guarded ||
+         !agx_sparse_map_scheme(&dev->dev) || sparse_bda_guarded ||
          hk_sparse_bda_guarded(dev);
       can_post_lower = hk_lower_nir_post_tex(dev, nir, info->robustness, true,
                                              min_lod_sparse_texel, false);
@@ -22460,7 +22461,7 @@ hk_deserialize_api_shader_impl(struct vk_device *vk_dev,
        (clip_z ? !dev->vk.physical->supported_features.depthClipControl
                : dev->vk.enabled_features.depthClipControl) ||
        ((has_sparse_bda_source || sparse_bda_guarded) &&
-        !agx_chip_g17p_or_m5(dev->dev.chip)) ||
+        !agx_sparse_map_scheme(&dev->dev)) ||
        (has_sparse_bda_source && sparse_bda_guarded) ||
        (has_border_source && border_emulating) ||
        (has_min_lod_source && min_lod_emulating) ||
