@@ -155,6 +155,10 @@ struct agx_bo {
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
 
+   /* True if this BO handle was fetched from dev->bo_cache rather than freshly
+    * allocated from the kernel/OS (whose pages are guaranteed zeroed). */
+   bool reused;
+
    /* Creation attributes */
    enum agx_bo_flags flags;
    size_t size;

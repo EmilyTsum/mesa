@@ -129,6 +129,12 @@ struct hk_descriptor_pool {
    /* The pool BO uses AGX_BO_EXPLICIT_CPU_SYNC (Windows D3DKMT v6): writes
     * record dirty GPU VA ranges for one-shot UMA shadow sync. */
    bool explicit_cpu_sync;
+   /* True iff pool->bo was freshly allocated from the OS/kernel (guaranteed
+    * zero-initialized in both CPU RAM and freshly leased KMD shadows). Any
+    * byte at or above dirty_end remains zero and needs no zeroing or shadow
+    * sync on descriptor set allocation or pool reset. */
+   bool bo_fresh_zero;
+   uint64_t dirty_end;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_descriptor_pool, base, VkDescriptorPool,
@@ -148,6 +154,7 @@ struct hk_descriptor_set {
    struct list_head link;
 
    struct hk_descriptor_set_layout *layout;
+   struct hk_descriptor_pool *pool;
    void *mapped_ptr;
    uint64_t addr;
    uint64_t pool_bo_va;

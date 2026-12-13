@@ -122,8 +122,8 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    const enum agx_bo_flags explicit_sync =
 #ifdef _WIN32
       (dev->dev.primary_write_contract &&
-       (type == HK_CMD_BO_USC || type == HK_CMD_BO_ROOT ||
-        type == HK_CMD_BO_STREAM))
+       (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_USC ||
+        type == HK_CMD_BO_ROOT || type == HK_CMD_BO_STREAM))
          ? AGX_BO_EXPLICIT_CPU_SYNC
          : 0;
 #else
@@ -217,8 +217,9 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    const enum agx_bo_flags explicit_sync =
 #ifdef _WIN32
       (dev->dev.primary_write_contract &&
-       (class == HK_CMD_SLAB_USC || class == HK_CMD_SLAB_RO ||
-        class == HK_CMD_SLAB_VDM || class == HK_CMD_SLAB_IOTO))
+       (class == HK_CMD_SLAB_MAIN || class == HK_CMD_SLAB_USC ||
+        class == HK_CMD_SLAB_RO || class == HK_CMD_SLAB_VDM ||
+        class == HK_CMD_SLAB_IOTO))
          ? AGX_BO_EXPLICIT_CPU_SYNC
          : 0;
 #else

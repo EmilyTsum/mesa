@@ -3720,6 +3720,10 @@ struct hk_cmd_buffer {
 
    /* Owned BOs and retained references needed by recorded commands. */
    struct util_dynarray large_bos;
+   /* Non-owning subset of large_bos that this command buffer allocated and
+    * CPU-wrote directly (excluding read-only retained shader/descriptor BOs
+    * synced elsewhere). Used by hk_cmd_buffer_collect_explicit_cpu_ranges(). */
+   struct util_dynarray written_large_bos;
    /* Direct-mapped temporal cache avoids rescanning large_bos for the linked
     * vertex/fragment shader, setup and rodata BOs repeated by every draw. */
    struct agx_bo *recent_retained_bos[16];

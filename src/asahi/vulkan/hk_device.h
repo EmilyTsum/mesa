@@ -550,6 +550,13 @@ struct hk_device {
     * dies it was measured on, the full word elsewhere. */
    uint32_t cdm_barrier_default_mask;
 
+   /* Direct3D 12 finite-overflow clamping (D3D12 Spec §3.2.3.4 / §3.2.3.5) for
+    * R11G11B10_FLOAT and R16*_FLOAT render-target and UAV stores: finite values
+    * exceeding format range clamp to max finite instead of overflowing to +Inf,
+    * while preserving genuine +/-Inf (except -Inf->0 on unsigned R11G11B10F)
+    * and NaN. Enabled only by AuroraD3D12; native Vulkan leaves IEEE rounding. */
+   bool d3d12_finite_float_clamp;
+
    struct {
       struct u_rwlock lock;
       struct util_dynarray list;

@@ -239,6 +239,10 @@ bool agx_nir_lower_tilebuffer_with_conversions_info(
    bool *translucent, bool preserve_zero_mask, bool lower_srgb,
    bool lower_r11g11b10, bool ms_whole_sample, bool lower_g17p_formats,
    bool x_alpha_one, struct agx_tilebuffer_lower_info *info_out);
+/* Clamp finite fragment outputs for R11G11B10_FLOAT and R16*_FLOAT targets per
+ * D3D12 Spec §3.2.3.4 / §3.2.3.5 (finite overflow -> max finite, not +Inf). */
+bool agx_nir_clamp_d3d12_float_outputs(struct nir_shader *shader,
+                                       const struct agx_tilebuffer_layout *tib);
 /* Put spilled render target accesses back on immediate texture state slots
  * after descriptor crawling has run (G17G's bindful image accesses). */
 bool agx_nir_rebind_spilled_rts(struct nir_shader *shader);

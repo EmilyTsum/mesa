@@ -1161,6 +1161,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       return NULL;
    }
 
+   bo->reused = reused;
+
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */

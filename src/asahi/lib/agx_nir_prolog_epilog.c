@@ -1206,6 +1206,8 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
    }
    unsigned rt_spill = key->link.rt_spill_base;
    struct agx_tilebuffer_lower_info tib_info = {0};
+   if (key->d3d12_finite_float_clamp)
+      NIR_PASS(_, b->shader, agx_nir_clamp_d3d12_float_outputs, &tib);
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer_with_conversions_info, &tib,
             colormasks, &rt_spill, store_samples, &force_translucent,
             preserve_zero_mask, key->lower_srgb, key->lower_r11g11b10,

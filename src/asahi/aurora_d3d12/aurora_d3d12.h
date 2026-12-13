@@ -114,7 +114,7 @@ struct aurora_d3d12_resource_private {
 #define AURORA_D3D12_MAX_QUEUES_PER_FAM   8u
 #define AURORA_D3D12_MAX_DSV_VARIANTS     32u
 #define AURORA_D3D12_MAX_BINDLESS_COUNT   131072u
-#define AURORA_D3D12_MAX_BINDLESS_SETS    12u
+#define AURORA_D3D12_MAX_BINDLESS_SETS    15u
 #define AURORA_D3D12_BINDLESS_THRESHOLD   256u
 #define AURORA_D3D12_GPU_DESC_BASE        UINT64_C(0xD312000000000000)
 #define AURORA_ROOT_PARAM_DIRECT_HEAP     (UINT32_MAX - 1u)
@@ -458,6 +458,7 @@ struct aurora_d3d12_heap {
    bool owns_km_alloc;
    bool is_primary;
    bool track_external_map;
+   bool readback_only;
    bool use_write_watch;
    bool in_ww_list;
    bool wc_via_vk;
@@ -887,10 +888,17 @@ struct aurora_d3d12_cmdalloc {
    uint32_t cmdbuf_count;
    uint32_t cmdbuf_cap;
 
-   /* Growable descriptor pool chain (Set 0 non-bindless sets) */
+   /* Growable descriptor pool chains (Set 0 non-bindless sets, partitioned
+    * into ordinary compact pools and large-set pools so reset pools are reused
+    * sequentially without thrashing Destroy/CreateDescriptorPool every frame). */
    VkDescriptorPool *desc_pools;
    uint32_t desc_pool_count;
    uint32_t desc_pool_cap;
+   uint32_t desc_pool_cursor;
+   VkDescriptorPool *large_desc_pools;
+   uint32_t large_desc_pool_count;
+   uint32_t large_desc_pool_cap;
+   uint32_t large_desc_pool_cursor;
 
    /* Retained descriptor view refs alive until pool reset/destroy */
    struct aurora_d3d12_view_ref **retained_views;
@@ -1377,6 +1385,7 @@ void aurora_d3d12_rt_set_pso1(struct aurora_d3d12_cmdlist *cmd,
 
 /* Raytracing pipelines and collections (aurora_d3d12_rt_pipeline.c) */
 void aurora_d3d12_flush_ww_heaps(struct aurora_d3d12_device *dev);
+void aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap);
 void aurora_d3d12_rt_pipeline_fill_device_0054(D3D12DDI_DEVICE_FUNCS_CORE_0054 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);

@@ -98,6 +98,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 
    /* The chunk is retained exactly like the per-program BOs it replaces. */
    util_dynarray_append(&cmd->large_bos, bo);
+   util_dynarray_append(&cmd->written_large_bos, bo);
 
    arena->bo = bo;
    arena->map = map;

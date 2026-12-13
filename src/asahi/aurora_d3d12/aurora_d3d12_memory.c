@@ -841,26 +841,45 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
           * ExecuteCommandLists copies ONLY actually-modified 4 KiB pages into
           * the WC allocation (17 GB/s) and marks only those exact ranges dirty
           * for KMD—eliminating 100 MB/s Apple Silicon WC shadow re-copies of
-          * untouched persistently mapped upload heaps. Other CPU-mappable
-          * heaps (e.g. READBACK / WRITE_BACK / UAV-capable CUSTOM) keep direct
-          * Lock2 gated by MapHeap/UnmapHeap. */
-         if (cpu_mappable && !want_shared && heap->agx_bo && heap->agx_bo->dev) {
-            bool gpu_writable_res =
-               rdesc && (rdesc->Flags &
-                         (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                          D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
-                          D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
-            agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
-                                               false, false);
-            if (!want_primary && !gpu_writable_res && hdesc &&
-                hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE) {
-               heap->use_write_watch = true;
-               heap->track_external_map = false;
-               agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev,
-                                                    heap->agx_bo, false);
-            } else {
-               heap->use_write_watch = false;
-               heap->track_external_map = true;
+          * untouched persistently mapped upload heaps.
+          * READBACK-shaped WRITE_BACK heaps (GPU-written COPY_DEST buffers read
+          * by the CPU) also stay excluded from ambient per-submit CPU->GPU
+          * read_ranges unless promoted by a non-COPY_DEST placed resource,
+          * barrier, or GPU copy-source use.
+          * Non-primary GPU-only shared heaps (!cpu_mappable) are never CPU-
+          * mapped on this device and stay excluded from ambient CPU reads too. */
+         if (heap->agx_bo && heap->agx_bo->dev) {
+            if (cpu_mappable && !want_shared) {
+               bool gpu_writable_res =
+                  rdesc && (rdesc->Flags &
+                            (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                             D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
+                             D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
+               bool readback_shaped =
+                  !want_primary && !gpu_writable_res && hdesc &&
+                  hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK &&
+                  (!rdesc ||
+                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+                    rdesc->InitialResourceState == D3D12DDI_RESOURCE_STATE_COPY_DEST));
+               agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
+                                                  false, false);
+               if (!want_primary && !gpu_writable_res && hdesc &&
+                   hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE) {
+                  heap->use_write_watch = true;
+                  heap->track_external_map = false;
+                  agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev,
+                                                       heap->agx_bo, false);
+               } else if (readback_shaped) {
+                  heap->use_write_watch = false;
+                  heap->track_external_map = false;
+                  heap->readback_only = true;
+               } else {
+                  heap->use_write_watch = false;
+                  heap->track_external_map = true;
+               }
+            } else if (!want_primary && !cpu_mappable) {
+               agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
+                                                  false, false);
             }
          }
 
@@ -1522,6 +1541,15 @@ create_heap_and_resource_common(
          if (!pCreateHeap) {
             res->is_placed = true;
             res->heap_offset = res_offset;
+            if (res_heap->readback_only &&
+                (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
+                 pCreateResource->InitialResourceState != D3D12DDI_RESOURCE_STATE_COPY_DEST ||
+                 (pCreateResource->Flags &
+                  (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                   D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
+                   D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS)))) {
+               aurora_d3d12_heap_promote_cpu_write(res_heap);
+            }
             if (res_heap->use_write_watch &&
                 (pCreateResource->Flags &
                  (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
@@ -1737,6 +1765,12 @@ aurora_d3d12_OpenHeapAndResource_0003(
                hk_device_memory_from_handle(heap->vk_mem);
             heap->agx_bo = hk_mem->bo;
             heap->gpu_va = hk_mem->bo->va->addr;
+            if (heap->agx_bo && heap->agx_bo->dev &&
+                !(heap->agx_bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP))) {
+               agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev,
+                                                  heap->agx_bo, false, false);
+               heap->track_external_map = true;
+            }
 
             VkBufferCreateInfo bci = {
                .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -2125,6 +2159,27 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
          heap->km_alloc = 0;
       }
    }
+}
+
+void
+aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap)
+{
+   if (!heap || !__atomic_load_n(&heap->readback_only, __ATOMIC_ACQUIRE))
+      return;
+   AcquireSRWLockExclusive(&heap->map_lock);
+   if (heap->readback_only) {
+      __atomic_store_n(&heap->readback_only, false, __ATOMIC_RELEASE);
+      heap->track_external_map = true;
+      if (heap->agx_bo && heap->agx_bo->dev) {
+         if (heap->cpu_ptr) {
+            agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
+                                               true, false);
+         } else if (heap->agx_bo->va && heap->agx_bo->size > 0) {
+            agx_bo_mark_cpu_written(heap->agx_bo, 0, heap->agx_bo->size);
+         }
+      }
+   }
+   ReleaseSRWLockExclusive(&heap->map_lock);
 }
 
 static HRESULT APIENTRY

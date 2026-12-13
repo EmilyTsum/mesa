@@ -233,41 +233,80 @@ alloc_dset_typed(struct aurora_d3d12_device *dev,
 
    AcquireSRWLockExclusive(&alloc->lock);
    VkDescriptorSet dset = VK_NULL_HANDLE;
-   /* Check up to the 8 most recent pools before growing so small general draws
-    * and large bindless draws share existing pools without ping-pong growth. */
-   uint32_t min_pi = alloc->desc_pool_count > 8u ? alloc->desc_pool_count - 8u : 0u;
-   for (uint32_t pi = alloc->desc_pool_count; pi > min_pi; pi--) {
+   const bool is_large = (counts && counts->total > 4096u);
+   VkDescriptorPool **pools_ptr =
+      is_large ? &alloc->large_desc_pools : &alloc->desc_pools;
+   uint32_t *count_ptr =
+      is_large ? &alloc->large_desc_pool_count : &alloc->desc_pool_count;
+   uint32_t *cap_ptr =
+      is_large ? &alloc->large_desc_pool_cap : &alloc->desc_pool_cap;
+   uint32_t *cursor_ptr =
+      is_large ? &alloc->large_desc_pool_cursor : &alloc->desc_pool_cursor;
+
+   /* Walk forward from cursor across kept/reset pools so ResetCommandAllocator
+    * reuses every reset pool sequentially instead of bypassing [0..count-9]
+    * and allocating/destroying fresh pools every frame. */
+   const uint32_t pcount = *count_ptr;
+   const uint32_t start_pi = (*cursor_ptr < pcount) ? *cursor_ptr : 0u;
+   for (uint32_t pi = start_pi; pi < pcount; pi++) {
+      if (!(*pools_ptr)[pi])
+         continue;
       VkDescriptorSetAllocateInfo dsai = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
          .pNext = has_var_count ? &vci : NULL,
-         .descriptorPool = alloc->desc_pools[pi - 1u],
+         .descriptorPool = (*pools_ptr)[pi],
          .descriptorSetCount = 1,
          .pSetLayouts = &layout,
       };
       VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
       if (vr == VK_SUCCESS && dset) {
+         *cursor_ptr = pi;
          ReleaseSRWLockExclusive(&alloc->lock);
          return dset;
       }
       dset = VK_NULL_HANDLE;
    }
+   if (is_large) {
+      /* Large pools can have different descriptor-type mixes; check earlier
+       * pools before allocating a fresh pool. */
+      for (uint32_t pi = 0; pi < start_pi; pi++) {
+         if (!(*pools_ptr)[pi])
+            continue;
+         VkDescriptorSetAllocateInfo dsai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .pNext = has_var_count ? &vci : NULL,
+            .descriptorPool = (*pools_ptr)[pi],
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+         };
+         VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
+         if (vr == VK_SUCCESS && dset) {
+            *cursor_ptr = pi;
+            ReleaseSRWLockExclusive(&alloc->lock);
+            return dset;
+         }
+         dset = VK_NULL_HANDLE;
+      }
+   }
 
    VkDescriptorPool np = create_growable_desc_pool_typed(dev, counts);
    if (np) {
-      if (alloc->desc_pool_count == alloc->desc_pool_cap) {
-         uint32_t ncap = alloc->desc_pool_cap ? alloc->desc_pool_cap * 2u : 4u;
+      if (*count_ptr == *cap_ptr) {
+         uint32_t ncap = *cap_ptr ? (*cap_ptr * 2u) : 4u;
          VkDescriptorPool *arr = (VkDescriptorPool *)realloc(
-            alloc->desc_pools, ncap * sizeof(*arr));
+            *pools_ptr, ncap * sizeof(*arr));
          if (!arr) {
             dev->vkt->DestroyDescriptorPool(dev->vk_device, np, NULL);
             np = VK_NULL_HANDLE;
          } else {
-            alloc->desc_pools = arr;
-            alloc->desc_pool_cap = ncap;
+            *pools_ptr = arr;
+            *cap_ptr = ncap;
          }
       }
       if (np) {
-         alloc->desc_pools[alloc->desc_pool_count++] = np;
+         const uint32_t new_idx = (*count_ptr)++;
+         (*pools_ptr)[new_idx] = np;
+         *cursor_ptr = new_idx;
          VkDescriptorSetAllocateInfo dsai = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .pNext = has_var_count ? &vci : NULL,
@@ -625,17 +664,34 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
       for (uint32_t i = 0; i < alloc->desc_pool_count; i++) {
          if (!alloc->desc_pools[i])
             continue;
-         if (destroying || i >= 8u) {
+         if (destroying || i >= 64u) {
             dev->vkt->DestroyDescriptorPool(dev->vk_device, alloc->desc_pools[i], NULL);
             alloc->desc_pools[i] = VK_NULL_HANDLE;
          } else {
             dev->vkt->ResetDescriptorPool(dev->vk_device, alloc->desc_pools[i], 0);
          }
       }
-      if (!destroying && alloc->desc_pool_count > 8u)
-         alloc->desc_pool_count = 8u;
+      if (!destroying && alloc->desc_pool_count > 64u)
+         alloc->desc_pool_count = 64u;
       if (destroying)
          alloc->desc_pool_count = 0;
+      alloc->desc_pool_cursor = 0;
+
+      for (uint32_t i = 0; i < alloc->large_desc_pool_count; i++) {
+         if (!alloc->large_desc_pools[i])
+            continue;
+         if (destroying || i >= 64u) {
+            dev->vkt->DestroyDescriptorPool(dev->vk_device, alloc->large_desc_pools[i], NULL);
+            alloc->large_desc_pools[i] = VK_NULL_HANDLE;
+         } else {
+            dev->vkt->ResetDescriptorPool(dev->vk_device, alloc->large_desc_pools[i], 0);
+         }
+      }
+      if (!destroying && alloc->large_desc_pool_count > 64u)
+         alloc->large_desc_pool_count = 64u;
+      if (destroying)
+         alloc->large_desc_pool_count = 0;
+      alloc->large_desc_pool_cursor = 0;
    }
    alloc->temp_view_count = 0;
    alloc->temp_buf_count = 0;
@@ -646,6 +702,7 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
    if (destroying) {
       free(alloc->cmdbufs); alloc->cmdbufs = NULL; alloc->cmdbuf_cap = 0;
       free(alloc->desc_pools); alloc->desc_pools = NULL; alloc->desc_pool_cap = 0;
+      free(alloc->large_desc_pools); alloc->large_desc_pools = NULL; alloc->large_desc_pool_cap = 0;
       free(alloc->retained_views); alloc->retained_views = NULL; alloc->retained_view_cap = 0;
       free(alloc->retained_res_refs); alloc->retained_res_refs = NULL; alloc->retained_res_ref_cap = 0;
       free(alloc->temp_views); alloc->temp_views = NULL; alloc->temp_view_cap = 0;
@@ -3351,6 +3408,8 @@ aurora_d3d12_CopyBufferRegion(D3D12DDI_HCOMMANDLIST hCmd,
       (struct aurora_d3d12_resource *)Src.BaseAddress.UMD.hResource.pDrvPrivate;
    if (!dst_res || !src_res || !dst_res->vk_buffer || !src_res->vk_buffer)
       return;
+   if (src_res->heap)
+      aurora_d3d12_heap_promote_cpu_write(src_res->heap);
 
    end_render_pass_if_active(cmd);
    VkBufferCopy region = {
@@ -3385,6 +3444,8 @@ aurora_d3d12_CopyTextureRegion(
       (struct aurora_d3d12_resource *)pSrc->BaseAddress.UMD.hResource.pDrvPrivate;
    if (!dst || !src)
       return;
+   if (src->heap)
+      aurora_d3d12_heap_promote_cpu_write(src->heap);
 
    end_render_pass_if_active(cmd);
 
@@ -4736,6 +4797,10 @@ aurora_d3d12_ResourceBarrier(
             continue;
          struct aurora_d3d12_resource *res =
             (struct aurora_d3d12_resource *)b->Transition.hResource.pDrvPrivate;
+         if (res && res->heap &&
+             b->Transition.StateAfter != D3D12DDI_RESOURCE_STATE_COPY_DEST) {
+            aurora_d3d12_heap_promote_cpu_write(res->heap);
+         }
          if (res && res->vk_image) {
             VkImageLayout nl = d3d12_state_to_vk_layout(
                b->Transition.StateAfter, res_is_ds_vk(res));
@@ -4779,6 +4844,15 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
             need_mem_barrier = true;
          }
       } else {
+         if (b->Type == D3D12DDI_BARRIER_TYPE_BUFFER) {
+            struct aurora_d3d12_resource *res =
+               (struct aurora_d3d12_resource *)b->BufferBarrier.hResource.pDrvPrivate;
+            if (res && res->heap &&
+                b->BufferBarrier.AccessAfter != D3D12DDI_BARRIER_ACCESS_COPY_DEST &&
+                b->BufferBarrier.AccessAfter != D3D12DDI_BARRIER_ACCESS_NO_ACCESS) {
+               aurora_d3d12_heap_promote_cpu_write(res->heap);
+            }
+         }
          need_mem_barrier = true;
       }
    }

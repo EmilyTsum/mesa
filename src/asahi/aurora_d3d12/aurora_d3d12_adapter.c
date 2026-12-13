@@ -1192,6 +1192,8 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    }
 
    struct hk_device *hk_dev = hk_device_from_handle(dev->vk_device);
+   if (hk_dev)
+      hk_dev->d3d12_finite_float_clamp = true;
    dev->vkt = &hk_dev->vk.dispatch_table;
 
    /* Retrieve handles for ALL created queues across Direct / Compute / Copy families */

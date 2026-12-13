@@ -2277,8 +2277,11 @@ hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
    if (queue->ts_carrier_bo)
       return VK_SUCCESS;
 
+   const enum agx_bo_flags flags =
+      AGX_BO_READONLY |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "Timestamp carrier");
+      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Timestamp carrier");
    if (!bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -2289,7 +2292,8 @@ hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
    uint8_t record[AGX3_CDM_BARRIER_SIZE];
    if (!agx3_cdm_barrier_pack(&barrier, record) ||
        !hk_queue_flush_stream_write(dev->dev.chip, agx_bo_map(bo), bo->size,
-                                    record, sizeof(record))) {
+                                    record, sizeof(record)) ||
+       agx_bo_sync_for_device(bo, 0, bo->size)) {
       agx_bo_unreference(&dev->dev, bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -2308,15 +2312,19 @@ hk_queue_ensure_host_flush(struct hk_device *dev, struct hk_queue *queue)
    if (queue->host_flush_bo)
       return VK_SUCCESS;
 
+   const enum agx_bo_flags flags =
+      AGX_BO_READONLY |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "Host flush");
+      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Host flush");
    if (!bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    uint8_t record[AGX3_CDM_BARRIER_SIZE];
    if (!hk_cdm_pack_visibility_flush(dev, true, record) ||
        !hk_queue_flush_stream_write(dev->dev.chip, agx_bo_map(bo), bo->size,
-                                    record, sizeof(record))) {
+                                    record, sizeof(record)) ||
+       agx_bo_sync_for_device(bo, 0, bo->size)) {
       agx_bo_unreference(&dev->dev, bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }

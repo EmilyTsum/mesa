@@ -483,6 +483,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->alias_sites);
    util_dynarray_fini(&cmd->sparse_sites);
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->written_large_bos);
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
    if (cmd->m5_pushed_images)
@@ -526,6 +527,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    }
 
    cmd->large_bos = UTIL_DYNARRAY_INIT;
+   cmd->written_large_bos = UTIL_DYNARRAY_INIT;
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
@@ -931,8 +933,8 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
       const enum agx_bo_flags explicit_sync =
 #ifdef _WIN32
          (dev->dev.primary_write_contract &&
-          (type == HK_CMD_BO_USC || type == HK_CMD_BO_ROOT ||
-           type == HK_CMD_BO_STREAM))
+          (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_USC ||
+           type == HK_CMD_BO_ROOT || type == HK_CMD_BO_STREAM))
             ? AGX_BO_EXPLICIT_CPU_SYNC
             : 0;
 #else
@@ -968,6 +970,7 @@ hk_pool_alloc_from_slow_cached(struct hk_cmd_buffer *cmd,
          return (struct agx_ptr){0};
       }
       *slot = bo;
+      util_dynarray_append(&cmd->written_large_bos, bo);
       if (cpu_cached_out)
          *cpu_cached_out = (bo->flags & AGX_BO_WRITEBACK) != 0;
       return (struct agx_ptr){
@@ -1789,7 +1792,7 @@ hk_cmd_buffer_collect_explicit_cpu_ranges(const struct hk_cmd_buffer *cmd,
          return false;
    }
 
-   util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, bop) {
+   util_dynarray_foreach(&cmd->written_large_bos, struct agx_bo *, bop) {
       const struct agx_bo *bo = *bop;
       if (!bo || !bo->va || !(bo->flags & AGX_BO_EXPLICIT_CPU_SYNC))
          continue;

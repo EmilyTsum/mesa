@@ -8475,7 +8475,7 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
                   size >> 20);
 
    struct agx_bo *heap =
-      agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
+      agx_bo_create(&dev->dev, size, 0, AGX_BO_NO_CPU_MAP, "Geometry heap");
    if (!heap)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -16278,6 +16278,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
                                : 0,
       .defer_api_sample_mask = defer_api_sample_mask,
       .api_sample_mask = api_sample_mask,
+      .d3d12_finite_float_clamp = dev->d3d12_finite_float_clamp,
    };
    if (hk_g17p_read_only_early_reject_in(dev, fs, in, samples,
                                          prolog_discards)) {
@@ -24795,8 +24796,10 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       list_addtail(&sub_ioto_span->link, &cmd->vdm_allocations);
    if (sub_vdm_span)
       list_addtail(&sub_vdm_span->link, &cmd->vdm_allocations);
-   if (sub_ioto_bo)
+   if (sub_ioto_bo) {
       util_dynarray_append(&cmd->large_bos, sub_ioto_bo);
+      util_dynarray_append(&cmd->written_large_bos, sub_ioto_bo);
+   }
    cmd->state.indirect_vdm_ioto_bytes += total_ioto_B;
 
    if (g17p && tail_emitted) {
@@ -25514,12 +25517,18 @@ hk_CmdDrawIndirectStateAURORA(VkCommandBuffer commandBuffer,
       list_addtail(&fs_ioto_span->link, &cmd->vdm_allocations);
    if (sub_vdm_span)
       list_addtail(&sub_vdm_span->link, &cmd->vdm_allocations);
-   if (root_bo)
+   if (root_bo) {
       util_dynarray_append(&cmd->large_bos, root_bo);
-   if (vs_ioto_bo)
+      util_dynarray_append(&cmd->written_large_bos, root_bo);
+   }
+   if (vs_ioto_bo) {
       util_dynarray_append(&cmd->large_bos, vs_ioto_bo);
-   if (fs_ioto_bo)
+      util_dynarray_append(&cmd->written_large_bos, vs_ioto_bo);
+   }
+   if (fs_ioto_bo) {
       util_dynarray_append(&cmd->large_bos, fs_ioto_bo);
+      util_dynarray_append(&cmd->written_large_bos, fs_ioto_bo);
+   }
 
    if (tail_emitted) {
       memcpy(cs->current, &draw_state_offset, sizeof(draw_state_offset));

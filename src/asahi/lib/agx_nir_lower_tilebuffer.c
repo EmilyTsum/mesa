@@ -720,3 +720,90 @@ agx_nir_lower_tilebuffer(nir_shader *shader, struct agx_tilebuffer_layout *tib,
       shader, tib, colormasks, bindless_base, write_samples, translucent,
       preserve_zero_mask, false, false, false, lower_g17p_formats, false);
 }
+
+static bool
+clamp_d3d12_float_output_intr(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output)
+      return false;
+
+   nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+   if (sem.location < FRAG_RESULT_DATA0)
+      return false;
+
+   const struct agx_tilebuffer_layout *tib = data;
+   unsigned rt = sem.location - FRAG_RESULT_DATA0;
+   if (rt >= ARRAY_SIZE(tib->logical_format))
+      return false;
+
+   enum pipe_format fmt = tib->logical_format[rt];
+   nir_def *val = intr->src[0].ssa;
+   const unsigned bit_size = val->bit_size;
+
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+      if (bit_size != 16 && bit_size != 32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      const uint32_t saved_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_no_fast_math;
+
+      nir_def *zero = nir_imm_floatN_t(b, 0.0, bit_size);
+      nir_def *inf = nir_imm_floatN_t(b, INFINITY, bit_size);
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < val->num_components; ++c) {
+         nir_def *ch = nir_channel(b, val, c);
+         if (c < 3) {
+            nir_def *max_v =
+               nir_imm_floatN_t(b, c < 2 ? 65024.0 : 64512.0, bit_size);
+            nir_def *clamped = nir_fmin(b, nir_fmax(b, ch, zero), max_v);
+            /* flt(x, +Inf) is false for +Inf and NaN (preserving both), and
+             * true for -Inf and all finite values (clamping negatives to 0 and
+             * finite overflow to max_v per D3D12 Spec §3.2.3.5). */
+            comps[c] = nir_bcsel(b, nir_flt(b, ch, inf), clamped, ch);
+         } else {
+            comps[c] = ch;
+         }
+      }
+
+      b->fp_math_ctrl = saved_ctrl;
+      nir_src_rewrite(&intr->src[0], nir_vec(b, comps, val->num_components));
+      return true;
+   }
+
+   if (fmt == PIPE_FORMAT_R16_FLOAT || fmt == PIPE_FORMAT_R16G16_FLOAT ||
+       fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      if (bit_size != 32)
+         return false;
+
+      b->cursor = nir_before_instr(&intr->instr);
+      const uint32_t saved_ctrl = b->fp_math_ctrl;
+      b->fp_math_ctrl = nir_fp_no_fast_math;
+
+      nir_def *neg_max = nir_imm_float(b, -65504.0f);
+      nir_def *pos_max = nir_imm_float(b, 65504.0f);
+      nir_def *inf = nir_imm_float(b, INFINITY);
+      nir_def *clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
+      /* flt(fabs(x), +Inf) is false for +/-Inf and NaN (preserving all three)
+       * and true for finite values (clamping finite overflow to +/-65504 per
+       * D3D12 Spec §3.2.3.4). */
+      nir_def *res =
+         nir_bcsel(b, nir_flt(b, nir_fabs(b, val), inf), clamped, val);
+
+      b->fp_math_ctrl = saved_ctrl;
+      nir_src_rewrite(&intr->src[0], res);
+      return true;
+   }
+
+   return false;
+}
+
+bool
+agx_nir_clamp_d3d12_float_outputs(nir_shader *shader,
+                                  const struct agx_tilebuffer_layout *tib)
+{
+   assert(shader->info.stage == MESA_SHADER_FRAGMENT);
+   return nir_shader_intrinsics_pass(shader, clamp_d3d12_float_output_intr,
+                                     nir_metadata_control_flow, (void *)tib);
+}

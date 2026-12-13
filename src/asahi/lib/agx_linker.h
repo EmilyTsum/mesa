@@ -498,6 +498,10 @@ struct agx_fs_epilog_key {
     * target whose write mask selects none of its channels is neither loaded
     * nor stored. Set by the driver; zero elsewhere. */
    uint8_t g18_native_mixed;
+
+   /* Clamp finite FP32/FP16 render-target outputs to format range on
+    * R11G11B10_FLOAT and R16*_FLOAT per D3D12 Spec §3.2.3.4 / §3.2.3.5. */
+   uint8_t d3d12_finite_float_clamp;
 };
 
 static inline enum agx_epilog_clear_fill

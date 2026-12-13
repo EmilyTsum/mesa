@@ -1457,7 +1457,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * they need it too (hk_CreateBuffer()). */
    if (dev->vk.enabled_features.sparseBinding ||
        dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT) {
-      dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+      const enum agx_bo_flags fill_flags =
+         dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
+      dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, fill_flags,
                                        "Sparse fill page");
       if (!dev->sparse_fill || !agx_bo_map(dev->sparse_fill)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1471,8 +1473,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      const enum agx_bo_flags lock_flags =
+         dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
       dev->shared_atomic64_locks =
-         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, lock_flags,
                        "Shared atomic64 overflow locks");
       if (!dev->shared_atomic64_locks ||
           !agx_bo_map(dev->shared_atomic64_locks)) {

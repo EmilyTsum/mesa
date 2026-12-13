@@ -312,13 +312,16 @@ find_root_binding(const struct aurora_d3d12_rootsig *rs,
                   uint32_t *out_table_offset,
                   bool *out_is_push_const,
                   uint32_t *out_push_offset,
-                  int32_t *out_static_sampler_idx)
+                  int32_t *out_static_sampler_idx,
+                  uint32_t *out_max_count)
 {
    *out_param_idx = UINT32_MAX;
    *out_table_offset = UINT32_MAX;
    *out_is_push_const = false;
    *out_push_offset = 0;
    *out_static_sampler_idx = -1;
+   if (out_max_count)
+      *out_max_count = 1u;
 
    if (!rs)
       return false;
@@ -331,6 +334,8 @@ find_root_binding(const struct aurora_d3d12_rootsig *rs,
          if (rs->static_samplers[i].RegisterSpace == space &&
              rs->static_samplers[i].ShaderRegister == reg) {
             *out_static_sampler_idx = (int32_t)i;
+            if (out_max_count)
+               *out_max_count = 1u;
             return true;
          }
       }
@@ -347,6 +352,8 @@ find_root_binding(const struct aurora_d3d12_rootsig *rs,
          *out_param_idx = p;
          *out_is_push_const = true;
          *out_push_offset = rp->push_offset_dwords;
+         if (out_max_count)
+            *out_max_count = 1u;
          return true;
       }
       if ((rp->type == D3D12DDI_ROOT_PARAMETER_TYPE_CBV &&
@@ -358,6 +365,8 @@ find_root_binding(const struct aurora_d3d12_rootsig *rs,
          if (rp->register_space == space && rp->shader_register == reg) {
             *out_param_idx = p;
             *out_table_offset = UINT32_MAX;
+            if (out_max_count)
+               *out_max_count = 1u;
             return true;
          }
       }
@@ -375,6 +384,11 @@ find_root_binding(const struct aurora_d3d12_rootsig *rs,
                  (uint64_t)reg < (uint64_t)rng->BaseShaderRegister + rng->NumDescriptors)) {
                *out_param_idx = p;
                *out_table_offset = off + (reg - rng->BaseShaderRegister);
+               if (out_max_count) {
+                  *out_max_count = (rng->NumDescriptors == UINT32_MAX)
+                     ? UINT32_MAX
+                     : (rng->NumDescriptors - (reg - rng->BaseShaderRegister));
+               }
                return true;
             }
             if (rng->NumDescriptors != UINT32_MAX)
@@ -394,20 +408,46 @@ add_or_find_pso_binding(struct remap_ctx *ctx,
                         uint32_t space, uint32_t reg, uint32_t range_size,
                         uint32_t param_idx, uint32_t table_offset,
                         int32_t static_sampler_idx,
-                        bool is_uav_counter)
+                        bool is_uav_counter,
+                        uint32_t root_max_count)
 {
    struct aurora_d3d12_pso *pso = ctx->pso;
    struct aurora_d3d12_device *dev = pso->dev;
 
+   /* Direct root descriptors (CBV/SRV/UAV: table_offset == UINT32_MAX), static
+    * samplers, and unmatched registers are always single descriptors, never
+    * bindless arrays. Finite descriptor-table ranges are bounded by the root
+    * signature's NumDescriptors. This also prevents dxil-spirv's
+    * require_arrayed_root_constants() probe (range_size == UINT32_MAX) from
+    * promoting single CBVs into 131072-entry Set-0 arrays. */
+   const bool is_direct_heap = (param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP);
+   if (static_sampler_idx >= 0 || param_idx == UINT32_MAX ||
+       (!is_direct_heap && table_offset == UINT32_MAX)) {
+      root_max_count = 1u;
+   }
+
    bool unbounded = (range_size == 0 || range_size == UINT32_MAX ||
                      range_size > AURORA_D3D12_MAX_BINDLESS_COUNT);
    uint32_t count = unbounded ? AURORA_D3D12_MAX_BINDLESS_COUNT : range_size;
+   if (root_max_count != UINT32_MAX) {
+      unbounded = false;
+      if (count > root_max_count || range_size == 0 || range_size == UINT32_MAX)
+         count = root_max_count;
+      if (count > AURORA_D3D12_MAX_BINDLESS_COUNT)
+         count = AURORA_D3D12_MAX_BINDLESS_COUNT;
+   }
    if (count == 0)
       count = 1u;
 
    /* Coalesce ONLY if two stages refer to the exact same root param / offset /
     * static sampler / descriptor type / counter role (prevents VS/PS visibility
-    * collisions when both stages declare t0/b0 from separate root params!). */
+    * collisions when both stages declare t0/b0 from separate root params!).
+    * Direct-heap bindings (SM 6.6 ResourceDescriptorHeap[]) with the same
+    * Vulkan descriptor type and counter role share one bindless set across SRV
+    * and UAV views. Never promote an ordinary Set-0 binding into an unbounded
+    * Set-0 array if it can occupy a cached bindless set instead. */
+   const bool wants_bindless =
+      unbounded || count > AURORA_D3D12_BINDLESS_THRESHOLD;
    for (uint32_t i = 0; i < pso->num_bindings; i++) {
       struct aurora_d3d12_pso_binding *b = &pso->bindings[i];
       if (b->root_param_idx == param_idx &&
@@ -415,9 +455,10 @@ add_or_find_pso_binding(struct remap_ctx *ctx,
           b->static_sampler_idx == static_sampler_idx &&
           b->vk_type == vk_type &&
           b->is_uav_counter == is_uav_counter &&
-          b->range_type == (uint32_t)range_type &&
+          (is_direct_heap || b->range_type == (uint32_t)range_type) &&
           b->reg_space == space &&
-          b->reg_index == reg) {
+          b->reg_index == reg &&
+          !(wants_bindless && b->vk_set == 0u && !b->is_unbounded)) {
          b->stages |= ctx->stage_flag;
          if (unbounded) {
             b->is_unbounded = true;
@@ -543,7 +584,7 @@ remap_cbv_cb(void *userdata,
          ctx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
-         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
+         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false, UINT32_MAX);
       vk->push_constant = DXIL_SPV_FALSE;
       vk->vulkan.uniform_binding.set = ctx->pso->bindings[idx].vk_set;
       vk->vulkan.uniform_binding.binding = ctx->pso->bindings[idx].vk_binding;
@@ -553,13 +594,13 @@ remap_cbv_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
-   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0;
+   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0, max_cnt = 1u;
    bool is_push = false;
    int32_t ss = -1;
    find_root_binding(ctx->rs, ctx->stage_flag,
                      D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,
                      d3d->register_space, d3d->register_index,
-                     &p, &toff, &is_push, &push_off, &ss);
+                     &p, &toff, &is_push, &push_off, &ss, &max_cnt);
 
    if (is_push) {
       vk->push_constant = DXIL_SPV_TRUE;
@@ -567,11 +608,19 @@ remap_cbv_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
+   /* Per dxil-spirv contract (emit_cbvs & require_arrayed_root_constants):
+    * reject range_size == UINT32_MAX for single-descriptor bindings (Root CBV
+    * or 1-slot table) without mutating pso->bindings so require_arrayed_root_constants
+    * does not poison Set 0 with 131072-entry UBO arrays and emit_cbvs retries
+    * with range_size == 1 (scalar UBO). */
+   if (d3d->range_size == UINT32_MAX && max_cnt == 1u)
+      return DXIL_SPV_FALSE;
+
    uint32_t idx = add_or_find_pso_binding(
       ctx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
       D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV,
       d3d->register_space, d3d->register_index, d3d->range_size,
-      p, toff, -1, false);
+      p, toff, -1, false, max_cnt);
 
    vk->push_constant = DXIL_SPV_FALSE;
    vk->vulkan.uniform_binding.set = ctx->pso->bindings[idx].vk_set;
@@ -607,7 +656,7 @@ remap_srv_cb(void *userdata,
       uint32_t idx = add_or_find_pso_binding(
          ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
-         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
+         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false, UINT32_MAX);
       vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
       vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
       vk->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
@@ -616,18 +665,21 @@ remap_srv_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
-   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0;
+   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0, max_cnt = 1u;
    bool is_push = false;
    int32_t ss = -1;
    find_root_binding(ctx->rs, ctx->stage_flag,
                      D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,
                      d3d->register_space, d3d->register_index,
-                     &p, &toff, &is_push, &push_off, &ss);
+                     &p, &toff, &is_push, &push_off, &ss, &max_cnt);
+
+   if (d3d->range_size == UINT32_MAX && max_cnt == 1u)
+      return DXIL_SPV_FALSE;
 
    uint32_t idx = add_or_find_pso_binding(
       ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_SRV,
       d3d->register_space, d3d->register_index, d3d->range_size,
-      p, toff, -1, false);
+      p, toff, -1, false, max_cnt);
    note_binding_image_dim(ctx, idx, d3d);
 
    vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
@@ -661,7 +713,7 @@ remap_uav_cb(void *userdata,
       uint32_t idx = add_or_find_pso_binding(
          ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
-         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
+         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false, UINT32_MAX);
       vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
       vk->buffer_binding.binding = ctx->pso->bindings[idx].vk_binding;
       vk->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
@@ -672,7 +724,7 @@ remap_uav_cb(void *userdata,
             ctx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
             UINT32_MAX, UINT32_MAX, UINT32_MAX,
-            AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, true);
+            AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, true, UINT32_MAX);
          vk->counter_binding.set = ctx->pso->bindings[cidx].vk_set;
          vk->counter_binding.binding = ctx->pso->bindings[cidx].vk_binding;
          vk->counter_binding.bindless.use_heap = DXIL_SPV_TRUE;
@@ -682,18 +734,21 @@ remap_uav_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
-   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0;
+   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0, max_cnt = 1u;
    bool is_push = false;
    int32_t ss = -1;
    find_root_binding(ctx->rs, ctx->stage_flag,
                      D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
                      d3d->register_space, d3d->register_index,
-                     &p, &toff, &is_push, &push_off, &ss);
+                     &p, &toff, &is_push, &push_off, &ss, &max_cnt);
+
+   if (d3d->range_size == UINT32_MAX && max_cnt == 1u)
+      return DXIL_SPV_FALSE;
 
    uint32_t idx = add_or_find_pso_binding(
       ctx, vkt, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
       d3d->register_space, d3d->register_index, d3d->range_size,
-      p, toff, -1, false);
+      p, toff, -1, false, max_cnt);
    note_binding_image_dim(ctx, idx, d3d);
 
    vk->buffer_binding.set = ctx->pso->bindings[idx].vk_set;
@@ -705,7 +760,7 @@ remap_uav_cb(void *userdata,
          ctx, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV,
          d3d->register_space, d3d->register_index, d3d->range_size,
-         p, toff, -1, true);
+         p, toff, -1, true, max_cnt);
       vk->counter_binding.set = ctx->pso->bindings[cidx].vk_set;
       vk->counter_binding.binding = ctx->pso->bindings[cidx].vk_binding;
       vk->counter_binding.descriptor_type = DXIL_SPV_VULKAN_DESCRIPTOR_TYPE_SSBO;
@@ -727,7 +782,7 @@ remap_sampler_cb(void *userdata,
          ctx, VK_DESCRIPTOR_TYPE_SAMPLER,
          D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,
          UINT32_MAX, UINT32_MAX, UINT32_MAX,
-         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false);
+         AURORA_ROOT_PARAM_DIRECT_HEAP, 0, -1, false, UINT32_MAX);
       vk->set = ctx->pso->bindings[idx].vk_set;
       vk->binding = ctx->pso->bindings[idx].vk_binding;
       vk->bindless.use_heap = DXIL_SPV_TRUE;
@@ -736,19 +791,22 @@ remap_sampler_cb(void *userdata,
       return DXIL_SPV_TRUE;
    }
 
-   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0;
+   uint32_t p = UINT32_MAX, toff = UINT32_MAX, push_off = 0, max_cnt = 1u;
    bool is_push = false;
    int32_t ss = -1;
    find_root_binding(ctx->rs, ctx->stage_flag,
                      D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,
                      d3d->register_space, d3d->register_index,
-                     &p, &toff, &is_push, &push_off, &ss);
+                     &p, &toff, &is_push, &push_off, &ss, &max_cnt);
+
+   if (d3d->range_size == UINT32_MAX && max_cnt == 1u)
+      return DXIL_SPV_FALSE;
 
    uint32_t idx = add_or_find_pso_binding(
       ctx, VK_DESCRIPTOR_TYPE_SAMPLER,
       D3D12DDI_DESCRIPTOR_RANGE_TYPE_SAMPLER,
       d3d->register_space, d3d->register_index, d3d->range_size,
-      p, toff, ss, false);
+      p, toff, ss, false, max_cnt);
 
    vk->set = ctx->pso->bindings[idx].vk_set;
    vk->binding = ctx->pso->bindings[idx].vk_binding;
