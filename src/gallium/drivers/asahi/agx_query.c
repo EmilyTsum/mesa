@@ -382,17 +382,32 @@ is_query_busy(struct agx_context *ctx, struct agx_query *query, bool submit)
    if (busy) {
       struct agx_screen *screen = agx_screen(ctx->base.screen);
       if (screen->dev.is_d3dkmt && ctx->queue_id != UINT32_MAX) {
-         uint32_t handles[AGX_MAX_BATCHES];
-         unsigned nhandles = 0;
-         for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
-            if (query->writer_generation[i] == ctx->batches.generation[i] &&
-                ctx->batches.slots[i].syncobj) {
-               handles[nhandles++] = ctx->batches.slots[i].syncobj;
+         if (screen->flush_syncobj) {
+            uint64_t max_seq = 0;
+            for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+               if (query->writer_generation[i] == ctx->batches.generation[i] &&
+                   ctx->batches.slots[i].submit_seq > max_seq) {
+                  max_seq = ctx->batches.slots[i].submit_seq;
+               }
             }
+            if (max_seq > 0) {
+               uint32_t handle = screen->flush_syncobj;
+               (void)agx_syncobj_timeline_wait(screen, &handle, &max_seq, 1, 0,
+                                               0, NULL);
+            }
+         } else {
+            uint32_t handles[AGX_MAX_BATCHES];
+            unsigned nhandles = 0;
+            for (unsigned i = 0; i < AGX_MAX_BATCHES; ++i) {
+               if (query->writer_generation[i] == ctx->batches.generation[i] &&
+                   ctx->batches.slots[i].syncobj) {
+                  handles[nhandles++] = ctx->batches.slots[i].syncobj;
+               }
+            }
+            if (nhandles > 0)
+               (void)agx_syncobj_wait(screen, handles, nhandles, 0,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
          }
-         if (nhandles > 0)
-            (void)agx_syncobj_wait(screen, handles, nhandles, 0,
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
       }
    }
 #endif
@@ -732,6 +747,7 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
    for (;;) {
       uint32_t wait_syncobj = 0;
       bool need_wait = false;
+      bool retry_outer = false;
       uint64_t extra_end_ts = 0;
       uint64_t extra_begin_ts = UINT64_MAX;
 
@@ -762,27 +778,63 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
             continue;
          }
 
-         uint32_t syncobj = ctx->batches.query_state[i].syncobj;
-         if (!syncobj) {
-            simple_mtx_unlock(&ctx->query_lock);
-            return false;
-         }
-         int ret =
-            agx_query_syncobj_wait_eintr(screen, &syncobj, 1, 0, 0, NULL);
-         if (ret < 0 && agx_query_drm_error(ret) != ETIME) {
-            simple_mtx_unlock(&ctx->query_lock);
-            return false;
-         }
-         if (ret) {
-            if (!wait) {
+         bool slot_busy = false;
+#ifdef _WIN32
+         if (dev->is_d3dkmt && screen->flush_syncobj &&
+             ctx->batches.query_state[i].submit_seq) {
+            uint32_t h = screen->flush_syncobj;
+            uint64_t done_seq = 0;
+            uint64_t want_seq = ctx->batches.query_state[i].submit_seq;
+            if (agx_syncobj_query(screen, &h, &done_seq, 1) != 0) {
                simple_mtx_unlock(&ctx->query_lock);
                return false;
             }
-            if (unlikely(dev->debug & AGX_DBG_PERF))
-               p_atomic_inc(&ctx->perf.query_waits);
-            wait_syncobj = syncobj;
-            need_wait = true;
+            if (done_seq < want_seq) {
+               if (!wait) {
+                  simple_mtx_unlock(&ctx->query_lock);
+                  return false;
+               }
+               if (unlikely(dev->debug & AGX_DBG_PERF))
+                  p_atomic_inc(&ctx->perf.query_waits);
+               simple_mtx_unlock(&ctx->query_lock);
+               int ret;
+               do {
+                  ret = agx_syncobj_timeline_wait(screen, &h, &want_seq, 1,
+                                                  INT64_MAX, 0, NULL);
+               } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+               if (ret)
+                  return false;
+               retry_outer = true;
+               slot_busy = true;
+            }
+         }
+#endif
+         if (slot_busy)
             break;
+         if (!dev->is_d3dkmt || !screen->flush_syncobj ||
+             !ctx->batches.query_state[i].submit_seq) {
+            uint32_t syncobj = ctx->batches.query_state[i].syncobj;
+            if (!syncobj) {
+               simple_mtx_unlock(&ctx->query_lock);
+               return false;
+            }
+            int ret =
+               agx_query_syncobj_wait_eintr(screen, &syncobj, 1, 0, 0, NULL);
+            if (ret < 0 && agx_query_drm_error(ret) != ETIME) {
+               simple_mtx_unlock(&ctx->query_lock);
+               return false;
+            }
+            if (ret) {
+               if (!wait) {
+                  simple_mtx_unlock(&ctx->query_lock);
+                  return false;
+               }
+               if (unlikely(dev->debug & AGX_DBG_PERF))
+                  p_atomic_inc(&ctx->perf.query_waits);
+               wait_syncobj = syncobj;
+               need_wait = true;
+               break;
+            }
          }
 
          /* Batch i finished on the GPU before the driver thread retired it.
@@ -823,6 +875,9 @@ agx_get_query_result_flushed(struct agx_context *ctx, struct agx_query *query,
             }
          }
       }
+
+      if (retry_outer)
+         continue;
 
       if (!need_wait) {
          uint64_t *ptr = query->ptr.cpu;
