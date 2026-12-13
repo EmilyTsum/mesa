@@ -11,9 +11,9 @@
  *   AURORA_D3D11_PERFSTATS / AuroraD3D11PerfStats              default 0
  *      1: append one line every ~2 s to
  *         C:\AuroraSilicon\d3d11-perfstats-<pid>.txt
- *   AURORA_D3D11_BO_CACHE_FLOOR_MB / AuroraD3D11BoCacheFloorMB default 64
+ *   AURORA_D3D11_BO_CACHE_FLOOR_MB / AuroraD3D11BoCacheFloorMB default 384
  *      cached BOs never age out while a device's BO cache holds at most
- *      this many MiB (0 restores the plain 15 s ageing).
+ *      this many MiB (0 restores the plain ageing).
  *   AURORA_D3D11_ASYNC_RESIDENCY / AuroraD3D11AsyncResidency   default 1
  *      0: CPU-wait every MakeResident paging fence and pending VA map, as
  *         before. AGX_D3DKMT_SYNC_RESIDENCY=1 forces the same in the winsys.
@@ -29,7 +29,7 @@
 #include <string.h>
 
 #define AURORA_PERF_PERIOD_NS (2000ll * 1000ll * 1000ll)
-#define AURORA_PERF_DEFAULT_FLOOR_MB 64u
+#define AURORA_PERF_DEFAULT_FLOOR_MB 384u
 
 uint64_t aurora_perf_presents;
 
@@ -380,7 +380,7 @@ perf_format(struct perf_line *l, const struct agx_perfstats *d,
    }
 
    put(l, " | k ca=%llu da=%llu mr=%llu vamap=%llu vaunmap=%llu submits=%llu"
-          " rs=%llu:%lluus rtalloc=%llu rtfree=%llu dsync=%llu\n",
+          " rs=%llu:%lluus rtalloc=%llu rtfree=%llu dsync=%llu",
        (unsigned long long)d->create_allocation,
        (unsigned long long)d->destroy_allocation,
        (unsigned long long)d->make_resident,
@@ -392,6 +392,23 @@ perf_format(struct perf_line *l, const struct agx_perfstats *d,
        (unsigned long long)d->runtime_alloc,
        (unsigned long long)d->runtime_dealloc,
        (unsigned long long)d->destroy_sync);
+
+   put(l, " | def fl=%llu cmds=%llu kick=%llu wr=%llu w=%llu c=%llu fg=%llu pw=%llu cr=%llu sg=%llu dir=%llu",
+       (unsigned long long)d->defer_flushes,
+       (unsigned long long)d->defer_cmds_total,
+       (unsigned long long)d->defer_kick,
+       (unsigned long long)d->defer_waiter,
+       (unsigned long long)d->defer_need_wait,
+       (unsigned long long)d->defer_need_cmds,
+       (unsigned long long)d->defer_need_flags,
+       (unsigned long long)d->defer_need_pw,
+       (unsigned long long)d->defer_need_creads,
+       (unsigned long long)d->defer_need_sigs,
+       (unsigned long long)d->defer_direct);
+   for (unsigned s = 0; s < AGX_PERF_SITE_COUNT; ++s)
+      if (d->defer_qflush[s])
+         put(l, " qf/%s=%llu", site_names[s], (unsigned long long)d->defer_qflush[s]);
+   put(l, "\n");
 }
 
 void

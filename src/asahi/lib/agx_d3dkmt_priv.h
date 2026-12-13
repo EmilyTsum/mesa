@@ -20,11 +20,15 @@
 #include "agx_primary_write.h"
 
 /* Wave C/D: per-context deferred multi-command coalescing bounds.
- * KICK_CMDS = 16 matches the hardware pipeline depth (G15_UNITS = 16),
- * letting a full multi-pass DWM Mica/Acrylic frame coalesce into a single
- * KMD submit without splitting across two back-to-back submits. */
+ * When the context is GPU-idle, kick the first burst early at IDLE_KICK_CMDS
+ * (2) so the GPU starts executing right away while staying busy longer than
+ * the CPU needs to encode the next KICK_CMDS (32, fitting in one 16 KiB
+ * staging ring slot) — eliminating VidSch 2-packet queue bubbles during
+ * multi-window DWM / Win+Tab frames while keeping KMD's 16-slot hardware ring
+ * continuously saturated. */
 #define AGX_D3DKMT_DEFER_MAX_CMDS 64u
-#define AGX_D3DKMT_DEFER_KICK_CMDS 8u
+#define AGX_D3DKMT_DEFER_IDLE_KICK_CMDS 2u
+#define AGX_D3DKMT_DEFER_KICK_CMDS 32u
 #define AGX_D3DKMT_DEFER_MAX_BYTES (65536u - 64u)
 /* Cap at 31 so +1 for ctx->fence stays <= D3DDDI_MAX_OBJECT_SIGNALED (32). */
 #define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 31u
