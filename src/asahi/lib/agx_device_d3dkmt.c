@@ -3097,6 +3097,11 @@ d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
 
    const unsigned staging_slot = ctx->staging_slot;
    const uint32_t cmdbuf_size = ctx->defer_cmdbuf_size;
+   const uint32_t flushed_hw_cmds = ctx->defer_hw_cmds;
+   if (unlikely(agx_perfstats_on)) {
+      p_atomic_inc(&agx_perfstats.defer_flushes);
+      p_atomic_add(&agx_perfstats.defer_cmds_total, flushed_hw_cmds);
+   }
    const uint32_t submit_flags = ctx->defer_flags;
    const struct agx_primary_write_set primary_writes = ctx->defer_primary_writes;
    const struct agx_primary_write_set primary_reads = ctx->defer_primary_reads;
@@ -3334,8 +3339,18 @@ agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id)
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (ws == NULL)
       return 0;
-   if (queue_id != 0)
+   if (queue_id != 0) {
+      if (unlikely(agx_perfstats_on)) {
+         bool non_empty = false;
+         simple_mtx_lock(&ws->lock);
+         struct agx_d3dkmt_ctx *c = ctx_get(ws, queue_id);
+         non_empty = c && c->defer_hw_cmds > 0;
+         simple_mtx_unlock(&ws->lock);
+         if (non_empty)
+            p_atomic_inc(&agx_perfstats.defer_qflush[agx_perf_site()]);
+      }
       return d3dkmt_flush_ctx(dev, queue_id);
+   }
 
    uint32_t ids[64];
    uint32_t count = 0;
@@ -3346,6 +3361,9 @@ agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id)
          ids[count++] = i + 1;
    }
    simple_mtx_unlock(&ws->lock);
+
+   if (unlikely(agx_perfstats_on) && count > 0)
+      p_atomic_add(&agx_perfstats.defer_qflush[agx_perf_site()], count);
 
    int ret = 0;
    for (uint32_t i = 0; i < count; ++i) {
@@ -3771,18 +3789,38 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                merged_reads.conservative_primaries = true;
                merged_reads.incomplete = false;
             }
-            if (dn_wait > 0 ||
-                dctx->defer_hw_cmds + hw_cmds > max_cmds ||
-                dctx->defer_cmdbuf_size + submit->cmdbuf_size > AGX_D3DKMT_DEFER_MAX_BYTES ||
-                dctx->defer_flags != submit->flags ||
-                (dev->primary_write_contract &&
-                 (merged_writes.incomplete ||
-                  d3dkmt_v6_pw_pages(merged_writes.ranges, merged_writes.count) >
-                     AGXW_MAX_PRIMARY_WRITE_PAGES ||
-                  !d3dkmt_cpu_reads_can_merge(dctx->defer_cpu_reads,
-                                              dctx->defer_cpu_read_count,
-                                              creads, cread_count))) ||
-                dctx->defer_sig_count + extra_sigs > AGX_D3DKMT_DEFER_MAX_OUT_SYNCS) {
+            const bool bad_wait = dn_wait > 0;
+            const bool bad_cmds =
+               dctx->defer_hw_cmds + hw_cmds > max_cmds ||
+               dctx->defer_cmdbuf_size + submit->cmdbuf_size > AGX_D3DKMT_DEFER_MAX_BYTES;
+            const bool bad_flags = dctx->defer_flags != submit->flags;
+            const bool bad_pw =
+               dev->primary_write_contract &&
+               (merged_writes.incomplete ||
+                d3dkmt_v6_pw_pages(merged_writes.ranges, merged_writes.count) >
+                   AGXW_MAX_PRIMARY_WRITE_PAGES);
+            const bool bad_creads =
+               dev->primary_write_contract &&
+               !d3dkmt_cpu_reads_can_merge(dctx->defer_cpu_reads,
+                                           dctx->defer_cpu_read_count,
+                                           creads, cread_count);
+            const bool bad_sigs =
+               dctx->defer_sig_count + extra_sigs > AGX_D3DKMT_DEFER_MAX_OUT_SYNCS;
+            if (bad_wait || bad_cmds || bad_flags || bad_pw || bad_creads || bad_sigs) {
+               if (unlikely(agx_perfstats_on)) {
+                  if (bad_wait)
+                     p_atomic_inc(&agx_perfstats.defer_need_wait);
+                  else if (bad_cmds)
+                     p_atomic_inc(&agx_perfstats.defer_need_cmds);
+                  else if (bad_flags)
+                     p_atomic_inc(&agx_perfstats.defer_need_flags);
+                  else if (bad_pw)
+                     p_atomic_inc(&agx_perfstats.defer_need_pw);
+                  else if (bad_creads)
+                     p_atomic_inc(&agx_perfstats.defer_need_creads);
+                  else
+                     p_atomic_inc(&agx_perfstats.defer_need_sigs);
+               }
                need_flush_first = true;
             }
          } else {
@@ -3934,13 +3972,25 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             }
          }
 
-         const uint32_t kick_cmds = MIN2(max_cmds, AGX_D3DKMT_DEFER_KICK_CMDS);
-         /* Keep primary-writing render passes buffered up to kick_cmds so
-          * multi-pass compositors (DWM Mica/Acrylic/shadow -> primary backbuffer
-          * repeated 10-15x per frame) coalesce into 1-2 multi-command submits
-          * instead of 14 tiny 2-command submits 20 us apart. Flush immediately
+         const bool gpu_idle =
+            dctx->fence_cpu != NULL && *dctx->fence_cpu >= dctx->fence_next;
+         const uint32_t kick_cmds =
+            MIN2(max_cmds, gpu_idle ? AGX_D3DKMT_DEFER_IDLE_KICK_CMDS
+                                    : AGX_D3DKMT_DEFER_KICK_CMDS);
+         /* Keep primary-writing render passes buffered up to kick_cmds (while
+          * staying within one zero-alloc AIL_PAGESIZE staging_ring slot) so
+          * multi-pass compositors coalesce into fewer multi-command submits
+          * without VidSch 2-packet starvation bubbles. Flush immediately
           * whenever any thread is already waiting on one of our out_syncs. */
-         const bool flush_now = has_waiter || (dctx->defer_hw_cmds >= kick_cmds);
+         const bool flush_now =
+            has_waiter || (dctx->defer_hw_cmds >= kick_cmds) ||
+            (dctx->defer_cmdbuf_size >= (AIL_PAGESIZE - 1024u));
+         if (unlikely(agx_perfstats_on) && flush_now) {
+            if (has_waiter)
+               p_atomic_inc(&agx_perfstats.defer_waiter);
+            else
+               p_atomic_inc(&agx_perfstats.defer_kick);
+         }
          simple_mtx_unlock(&ws->lock);
 
          if (flush_now)
@@ -3948,6 +3998,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          return 0;
       }
    }
+
+   AGX_PERF_INC(defer_direct);
 
    /* Direct submit path: flush any prior deferred commands on this context first
     * to preserve strict FIFO ordering, and flush any foreign deferred contexts
