@@ -876,14 +876,26 @@ hk_cmd_buffer_alloc_bo(struct hk_cmd_buffer *cmd,
                        enum hk_cmd_bo_type type, struct hk_cmd_bo **bo_out)
 {
    struct hk_cmd_pool *pool = hk_cmd_buffer_pool(cmd);
+   struct agx_device *dev = &hk_cmd_buffer_device(cmd)->dev;
    const uint32_t span = uploader == &cmd->uploader.streams
                             ? HK_CMD_STREAM_SPAN_SIZE
                             : HK_CMD_SPAN_SIZE;
-   VkResult result =
-      !uploader->map && size <= span && list_is_empty(&pool->free_bos[type]) &&
-            hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)
-         ? hk_cmd_pool_alloc_bo_span(pool, type, span, bo_out)
-         : hk_cmd_pool_alloc_bo(pool, type, bo_out);
+   VkResult result;
+   if (dev->primary_write_contract && size <= HK_CMD_BO_SIZE &&
+       list_is_empty(&pool->free_bos[type])) {
+      /* Pack command-memory chunks into shared 4 MiB device slabs on Windows
+       * D3DKMT so multi-pass submits stay compact inside the v6 256-range
+       * read_ranges budget and avoid per-128 KiB BO fragmentation. */
+      const uint32_t alloc_sz =
+         (!uploader->map && size <= span) ? span : HK_CMD_BO_SIZE;
+      result = hk_cmd_pool_alloc_bo_span(pool, type, alloc_sz, bo_out);
+   } else {
+      result =
+         !uploader->map && size <= span && list_is_empty(&pool->free_bos[type]) &&
+               hk_g17p_cached_cmd_memory(dev)
+            ? hk_cmd_pool_alloc_bo_span(pool, type, span, bo_out)
+            : hk_cmd_pool_alloc_bo(pool, type, bo_out);
+   }
    if (result != VK_SUCCESS)
       return result;
 

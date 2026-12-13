@@ -207,6 +207,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       [HK_CMD_SLAB_VDM] = "VDM command slab",
       [HK_CMD_SLAB_MAIN] = "Main command slab",
       [HK_CMD_SLAB_USC] = "USC command slab",
+      [HK_CMD_SLAB_RO] = "RO command slab",
       [HK_CMD_SLAB_IOTO] = "G17P Ioto program slab",
       [HK_CMD_SLAB_VDM_GPU] = "GPU indirect VDM slab",
       [HK_CMD_SLAB_IOTO_GPU] = "GPU indirect Ioto slab",
@@ -216,8 +217,8 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    const enum agx_bo_flags explicit_sync =
 #ifdef _WIN32
       (dev->dev.primary_write_contract &&
-       (class == HK_CMD_SLAB_USC || class == HK_CMD_SLAB_VDM ||
-        class == HK_CMD_SLAB_IOTO))
+       (class == HK_CMD_SLAB_USC || class == HK_CMD_SLAB_RO ||
+        class == HK_CMD_SLAB_VDM || class == HK_CMD_SLAB_IOTO))
          ? AGX_BO_EXPLICIT_CPU_SYNC
          : 0;
 #else
@@ -225,6 +226,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
 #endif
    const enum agx_bo_flags flags =
       (class == HK_CMD_SLAB_USC ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
+       : class == HK_CMD_SLAB_RO ? AGX_BO_READONLY
        : class == HK_CMD_SLAB_VDM ? AGX_BO_READONLY
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
@@ -436,9 +438,12 @@ hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    struct agx_ptr ptr;
+   const enum hk_cmd_slab_class slab_class =
+      type == HK_CMD_BO_USC ? HK_CMD_SLAB_USC
+      : (type == HK_CMD_BO_ROOT || type == HK_CMD_BO_STREAM) ? HK_CMD_SLAB_RO
+      : HK_CMD_SLAB_MAIN;
    VkResult result = hk_cmd_pool_alloc_span(
-      pool, type == HK_CMD_BO_USC ? HK_CMD_SLAB_USC : HK_CMD_SLAB_MAIN, size,
-      HK_CMD_SPAN_SIZE, &ptr, &bo->span);
+      pool, slab_class, size, HK_CMD_SPAN_SIZE, &ptr, &bo->span);
    if (result != VK_SUCCESS) {
       vk_free(alloc, bo);
       return result;

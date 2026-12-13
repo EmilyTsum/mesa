@@ -40,14 +40,18 @@ enum hk_cmd_bo_type {
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,
    HK_CMD_SPAN_BUCKET_STREAM,
+   HK_CMD_SPAN_BUCKET_FULL,
    HK_CMD_SPAN_BUCKET_COUNT,
 };
 
 static inline enum hk_cmd_span_bucket
 hk_cmd_span_bucket_for_size(uint32_t size)
 {
-   return size == HK_CMD_STREAM_SPAN_SIZE ? HK_CMD_SPAN_BUCKET_STREAM
-                                          : HK_CMD_SPAN_BUCKET_SMALL;
+   if (size == HK_CMD_STREAM_SPAN_SIZE)
+      return HK_CMD_SPAN_BUCKET_STREAM;
+   if (size == HK_CMD_BO_SIZE)
+      return HK_CMD_SPAN_BUCKET_FULL;
+   return HK_CMD_SPAN_BUCKET_SMALL;
 }
 
 /*
@@ -87,9 +91,13 @@ static inline unsigned
 hk_cmd_pool_span_cache_max(const struct agx_device *dev,
                            UNUSED enum hk_cmd_bo_type type)
 {
+#ifdef _WIN32
+   return 32;
+#else
    return !dev->is_virtio
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
+#endif
 }
 
 static inline unsigned
