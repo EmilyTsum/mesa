@@ -1276,13 +1276,14 @@ agx_create_fixed_bo(struct agx_device *dev, size_t size,
       return NULL;
 
 #ifdef _WIN32
-   if (agx_bridge_vma_registered(dev) && address == AGX_ZERO_PAGE_ADDRESS) {
+   if (address == AGX_ZERO_PAGE_ADDRESS) {
       void *zero = agx_bo_map(bo);
       if (zero == NULL) {
          agx_bo_free(dev, bo);
          return NULL;
       }
-      memset(zero, 0, size);
+      memset(zero, 0, bo->size);
+      agx_bo_sync_for_device(bo, 0, bo->size);
    }
    int bind_ret = agx_bridge_vma_bootstrap_bind(dev, bo, address, size, 0,
                                                 bind_flags, label);
@@ -1968,6 +1969,29 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    {
+#ifdef _WIN32
+      struct agx_bo *bo = agx_bo_create(dev, AIL_PAGESIZE, 0, 0, "Scratch page");
+      if (bo == NULL) {
+         fprintf(stderr, "Failed to bind scratch page");
+         goto fail;
+      }
+
+      dev->scratch_bo = bo;
+
+      /* Populate before publishing to the process-shared TTBR0 so a cross-DLL
+       * bootstrap holder copies initialized bytes. */
+      void *map = agx_bo_map(dev->scratch_bo);
+      if (!map)
+         goto fail;
+      memset(map, 0xCA, AIL_PAGESIZE);
+      agx_bo_sync_for_device(bo, 0, bo->size);
+      if (agx_bridge_vma_bootstrap_bind(
+             dev, bo, AGX_SCRATCH_PAGE_ADDRESS, AIL_PAGESIZE, 0,
+             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "Scratch page")) {
+         fprintf(stderr, "Failed to bind scratch page");
+         goto fail;
+      }
+#else
       struct agx_bo *bo = agx_create_fixed_bo(
          dev, AIL_PAGESIZE, 0, AGX_SCRATCH_PAGE_ADDRESS,
          DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE, "Scratch page");
@@ -1986,6 +2010,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
       if (!map)
          goto fail;
       memset(map, 0xCA, AIL_PAGESIZE);
+#endif
    }
 
 #ifdef _WIN32
@@ -1998,12 +2023,18 @@ agx_open_device(void *memctx, struct agx_device *dev)
 #endif
 
    if (agx_chip_has_native_render_context(dev->chip)) {
+#ifdef _WIN32
+      struct agx_bo *context = agx_bo_create(
+         dev, AGX_G17P_RENDER_CONTEXT_SIZE, 0,
+         fixed_wb_flag | AGX_BO_SHAREABLE, "G17P native render context");
+#else
       struct agx_bo *context = agx_create_fixed_bo(
          dev, AGX_G17P_RENDER_CONTEXT_SIZE,
          fixed_wb_flag | AGX_BO_SHAREABLE,
          AGX_G17P_RENDER_CONTEXT_BASE,
          DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
          "G17P native render context");
+#endif
       if (context == NULL) {
          fprintf(stderr, "Failed to bind G17P native render context");
          goto fail;
@@ -2023,6 +2054,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
       agx_bo_assert_range(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
 #ifdef _WIN32
       agx_bo_sync_for_device(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
+      if (agx_bridge_vma_bootstrap_bind(
+             dev, context, AGX_G17P_RENDER_CONTEXT_BASE,
+             AGX_G17P_RENDER_CONTEXT_SIZE, 0,
+             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+             "G17P native render context")) {
+         fprintf(stderr, "Failed to bind G17P native render context");
+         goto fail;
+      }
 #endif
 
       if (!agx_g17p_bind_render_context_low_slots(dev, context))
@@ -2036,11 +2075,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * dVDM_SSD takes unmapped reads at 0x10_0000_0100/0x10_0000_0340 under
        * heavy 3D mesh/render workloads. */
       const size_t g15_ctx_size = 0x10000u;
-      struct agx_bo *context = agx_create_fixed_bo(
-         dev, g15_ctx_size, fixed_wb_flag,
-         AGX_G17P_RENDER_CONTEXT_BASE,
-         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-         "G15C client context store");
+      struct agx_bo *context = agx_bo_create(
+         dev, g15_ctx_size, 0, fixed_wb_flag, "G15C client context store");
       if (context == NULL) {
          fprintf(stderr, "Failed to bind G15C client context store\n");
          goto fail;
@@ -2054,6 +2090,13 @@ agx_open_device(void *memctx, struct agx_device *dev)
       memset(context_map, 0, g15_ctx_size);
       agx_bo_assert_range(context, 0, g15_ctx_size);
       agx_bo_sync_for_device(context, 0, g15_ctx_size);
+      if (agx_bridge_vma_bootstrap_bind(
+             dev, context, AGX_G17P_RENDER_CONTEXT_BASE, g15_ctx_size, 0,
+             DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+             "G15C client context store")) {
+         fprintf(stderr, "Failed to bind G15C client context store\n");
+         goto fail;
+      }
    }
 #endif
 
