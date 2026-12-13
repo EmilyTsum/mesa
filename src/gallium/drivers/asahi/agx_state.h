@@ -695,6 +695,24 @@ struct agx_batch {
       uint64_t va;
    } g17p_resource_pair[MESA_SHADER_STAGES];
 
+   /* Native G17G (HAL300) cached per-batch graphics state so draws that only
+    * change viewport/scissor or one shader stage avoid re-linking varyings,
+    * re-building unchanged Ioto programs, and re-packing PPP records. */
+   struct {
+      bool valid;
+      bool color_varying;
+      bool general_varyings;
+      bool psiz;
+      bool no_bias;
+      bool writes_memory;
+      uint32_t clip_dist_words;
+      uint32_t counts_32;
+      uint32_t frag_varying_components;
+      uint32_t interpolation;
+      uint64_t vertex_program;
+      uint64_t fragment_program;
+   } g17g_state;
+
    /* Native AGX3: the last direct draw, for agx_draw_vbo_repeat(). It may
     * replay that draw when at most the vertex constant buffers changed. */
    struct {
@@ -1081,10 +1099,12 @@ enum agx_dirty {
 };
 
 /* Maximum number of in-progress + under-construction GPU batches.
- * Must be large enough for silly workloads that do things like
- * glGenerateMipmap on every frame, otherwise we end up losing performance.
+ * Must be large enough for heavy multi-window compositor frames (Win+Tab
+ * with ~85+ passes/frame pipelined across two frames) without hitting
+ * synchronous "Too many batches" CPU stalls, while staying < 0xFF so
+ * uint8_t batch index encoding never overflows.
  */
-#define AGX_MAX_BATCHES (128)
+#define AGX_MAX_BATCHES (224)
 
 static_assert(PIPE_TEX_FILTER_NEAREST < 2, "known order");
 static_assert(PIPE_TEX_FILTER_LINEAR < 2, "known order");
@@ -1234,6 +1254,7 @@ struct agx_context {
       struct {
          uint64_t generation;
          uint64_t fallback_end_ts;
+         uint64_t submit_seq;
          uint32_t syncobj;
          bool submitted;
          bool quarantined;
@@ -1832,12 +1853,19 @@ agx_syncobj_timeline_wait(struct agx_screen *screen, uint32_t *handles,
 }
 
 static inline int
-agx_syncobj_query(struct agx_screen *screen, uint32_t *handles,
-                  uint64_t *points, uint32_t count)
+agx_syncobj_query_flags(struct agx_screen *screen, uint32_t *handles,
+                        uint64_t *points, uint32_t count, uint32_t flags)
 {
    errno = 0;
    return agx_sync_norm_err(
-      screen->sync->query(screen->sync, handles, points, count, 0));
+      screen->sync->query(screen->sync, handles, points, count, flags));
+}
+
+static inline int
+agx_syncobj_query(struct agx_screen *screen, uint32_t *handles,
+                  uint64_t *points, uint32_t count)
+{
+   return agx_syncobj_query_flags(screen, handles, points, count, 0);
 }
 
 static inline int

@@ -905,6 +905,25 @@ emit_pending_clear_standalone_locked(struct aurora_device *dev,
                                           pc->stencil);
 }
 
+static inline bool
+aurora_res_externally_visible(const struct aurora_resource *res)
+{
+   return res && (res->is_shared || res->is_primary || res->is_direct_scanout);
+}
+
+static bool
+aurora_has_shared_pending_clears_locked(const struct aurora_device *dev)
+{
+   if (!dev || dev->pending_clear_count == 0u)
+      return false;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      if (dev->pending_clears[i].active &&
+          aurora_res_externally_visible(dev->pending_clears[i].res))
+         return true;
+   }
+   return false;
+}
+
 void
 aurora_flush_all_pending_clears_locked(struct aurora_device *dev)
 {
@@ -914,6 +933,30 @@ aurora_flush_all_pending_clears_locked(struct aurora_device *dev)
    UINT count = 0u;
    for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
       if (dev->pending_clears[i].active) {
+         local[count++] = dev->pending_clears[i];
+         remove_pending_clear_slot_locked(dev, i);
+      }
+   }
+   for (UINT i = 0; i < count; ++i)
+      emit_pending_clear_standalone_locked(dev, &local[i]);
+}
+
+/* On Flush / Present / ResolveSharedResource, only externally visible
+ * resources (shared, primary, direct-scanout) can be observed outside this
+ * device. Private resources keep their deferred clears queued across frame
+ * boundaries so freshly allocated / cleared pool textures fold into their
+ * first render pass (clr without reload) instead of emitting standalone
+ * clear-only passes at Present. */
+void
+aurora_flush_shared_pending_clears_locked(struct aurora_device *dev)
+{
+   if (!dev || dev->pending_clear_count == 0u)
+      return;
+   struct aurora_pending_clear local[AURORA_MAX_PENDING_CLEARS];
+   UINT count = 0u;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      if (dev->pending_clears[i].active &&
+          aurora_res_externally_visible(dev->pending_clears[i].res)) {
          local[count++] = dev->pending_clears[i];
          remove_pending_clear_slot_locked(dev, i);
       }
@@ -949,6 +992,26 @@ aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
    for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
       if (dev->pending_clears[i].active && dev->pending_clears[i].res == res)
          remove_pending_clear_slot_locked(dev, i);
+   }
+}
+
+void
+aurora_cancel_pending_clear_subres_locked(struct aurora_device *dev,
+                                          struct aurora_resource *res,
+                                          bool is_uv_plane,
+                                          UINT level, UINT layer)
+{
+   if (!dev || !res || dev->pending_clear_count == 0u)
+      return;
+   for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
+      struct aurora_pending_clear *pc = &dev->pending_clears[i];
+      if (pc->active && pc->res == res && !pc->is_dsv &&
+          pc->is_uv_plane == is_uv_plane &&
+          pc->surf.level == level &&
+          pc->surf.first_layer == layer &&
+          pc->surf.last_layer == layer) {
+         remove_pending_clear_slot_locked(dev, i);
+      }
    }
 }
 
@@ -1133,7 +1196,8 @@ clear_rtv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
             ps.texture = aurora_res_plane_prsrc(res, is_uv);
             if (surfaces_match(&ps, surf)) {
                pc->color = *color;
-               dev->has_unflushed_work = true;
+               if (aurora_res_externally_visible(res))
+                  dev->has_unflushed_work = true;
                return;
             }
          }
@@ -1156,7 +1220,8 @@ clear_rtv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
             pc->surf = *surf;
             pc->color = *color;
             dev->pending_clear_count++;
-            dev->has_unflushed_work = true;
+            if (aurora_res_externally_visible(res))
+               dev->has_unflushed_work = true;
             return;
          }
       }
@@ -1255,7 +1320,8 @@ clear_dsv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
                if (clear_flags & PIPE_CLEAR_STENCIL)
                   pc->stencil = stencil;
                pc->clear_flags |= clear_flags;
-               dev->has_unflushed_work = true;
+               if (aurora_res_externally_visible(res))
+                  dev->has_unflushed_work = true;
                return;
             }
          }
@@ -1278,7 +1344,8 @@ clear_dsv_full_locked(struct aurora_device *dev, struct aurora_resource *res,
             pc->depth = depth;
             pc->stencil = stencil;
             dev->pending_clear_count++;
-            dev->has_unflushed_work = true;
+            if (aurora_res_externally_visible(res))
+               dev->has_unflushed_work = true;
             return;
          }
       }
@@ -2507,8 +2574,13 @@ create_shader_common(struct aurora_device *dev, mesa_shader_stage stage,
       memset(&cso, 0, sizeof(cso));
       cso.type = PIPE_SHADER_IR_NIR;
       cso.ir.nir = nir;
-      if (stage == MESA_SHADER_VERTEX)
+      if (stage == MESA_SHADER_VERTEX) {
+         /* Default precompile hint to HW VS -> FS (skips unused compute-VS
+          * precompile variant; GS/TES/SO still compiles on demand if bound). */
+         if (nir->info.next_stage == MESA_SHADER_NONE)
+            nir->info.next_stage = MESA_SHADER_FRAGMENT;
          sh->cso = dev->pctx->create_vs_state(dev->pctx, &cso);
+      }
       else if (stage == MESA_SHADER_FRAGMENT) {
          sh->ps_nir = nir_shader_clone(NULL, nir);
          sh->cso = dev->pctx->create_fs_state(dev->pctx, &cso);
@@ -3521,7 +3593,7 @@ aurora_flush_locked(struct aurora_device *dev,
    if (!dev)
       return;
    aurora_perfstats_tick();
-   aurora_flush_all_pending_clears_locked(dev);
+   aurora_flush_shared_pending_clears_locked(dev);
    if (!dev->pctx || !dev->screen) {
       aurora_seal_pending_event_queries_locked(dev, NULL);
       dev->has_unflushed_work = false;
@@ -3953,7 +4025,8 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
    aurora_lock(dev);
    /* D3D11_1DDI_FLUSH_UNLESS_NO_COMMANDS (0x1): skip flush when idle. */
    if ((FlushFlags & 0x1u) && !dev->has_unflushed_work &&
-       dev->pending_clear_count == 0u && dev->pending_event_head == NULL) {
+       !aurora_has_shared_pending_clears_locked(dev) &&
+       dev->pending_event_head == NULL) {
       aurora_unlock(dev);
       return FALSE;
    }

@@ -13,6 +13,9 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
+#ifdef _WIN32
+#include "agx_device_d3dkmt.h"
+#endif
 #include "agx_perfstats.h"
 #include "decode.h"
 #include "layout.h"
@@ -275,6 +278,79 @@ agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
 static void
 agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
 {
+#ifdef _WIN32
+   /* On D3DKMT, each agx_bo_free() issues a synchronous UNMAP
+    * UpdateGpuVirtualAddress + monitored-fence wait before DestroyAllocation2
+    * (Rule A). When evicting multiple cached BOs at once, batch their UNBIND
+    * ops into one multi-op UpdateGpuVirtualAddress + one fence wait, then
+    * release VAs and destroy the allocations. */
+   if (agx_device_d3dkmt_ops.simple_ioctl != NULL &&
+       dev->ops.simple_ioctl == agx_device_d3dkmt_ops.simple_ioctl &&
+       !list_is_empty(evicted) &&
+       evicted->next->next != evicted) {
+      struct drm_asahi_gem_bind_op ops[64];
+      struct agx_bo *batch[64];
+      struct agx_bo *entry =
+         list_first_entry(evicted, struct agx_bo, bucket_link);
+      while (&entry->bucket_link != evicted) {
+         uint32_t nops = 0;
+         uint32_t nbos = 0;
+         while (&entry->bucket_link != evicted && nbos < ARRAY_SIZE(batch)) {
+            uint32_t need = 0;
+            if (!(entry->flags & AGX_BO_HOST_PTR)) {
+               if (entry->g17p_vdm_alias)
+                  need++;
+               if (entry->va)
+                  need += entry->ro_shadow_bound ? 2u : 1u;
+            }
+            if (need > 0 && nops + need > ARRAY_SIZE(ops))
+               break;
+            if (need > 0) {
+               if (entry->_map)
+                  dev->ops.bo_munmap(dev, entry);
+               if (entry->g17p_vdm_alias) {
+                  ops[nops++] = (struct drm_asahi_gem_bind_op){
+                     .flags = DRM_ASAHI_BIND_UNBIND,
+                     .range = entry->size,
+                     .addr = entry->g17p_vdm_alias,
+                  };
+               }
+               if (entry->va) {
+                  ops[nops++] = (struct drm_asahi_gem_bind_op){
+                     .flags = DRM_ASAHI_BIND_UNBIND,
+                     .range = entry->size,
+                     .addr = entry->va->addr,
+                  };
+                  if (entry->ro_shadow_bound) {
+                     ops[nops++] = (struct drm_asahi_gem_bind_op){
+                        .flags = DRM_ASAHI_BIND_UNBIND,
+                        .range = entry->size,
+                        .addr = agx_rw_addr_to_ro(dev, entry->va->addr),
+                     };
+                  }
+               }
+               batch[nbos++] = entry;
+            }
+            entry = list_entry(entry->bucket_link.next, struct agx_bo,
+                               bucket_link);
+         }
+         if (nops > 0 && dev->ops.bo_bind(dev, ops, nops) == 0) {
+            for (uint32_t i = 0; i < nbos; ++i) {
+               struct agx_bo *bo = batch[i];
+               if (bo->g17p_vdm_alias) {
+                  agx_vdm_alias_free(dev, bo->g17p_vdm_alias, bo->size);
+                  bo->g17p_vdm_alias = 0;
+               }
+               if (bo->va) {
+                  agx_va_free(dev, bo->va, false);
+                  bo->va = NULL;
+                  bo->ro_shadow_bound = false;
+               }
+            }
+         }
+      }
+   }
+#endif
    list_for_each_entry_safe(struct agx_bo, entry, evicted, bucket_link) {
       list_del(&entry->bucket_link);
       agx_bo_free(dev, entry);
@@ -445,10 +521,12 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
 #ifdef _WIN32
       if (floor && dev->bo_cache.size <= floor)
          break;
-      /* Retain cached BOs across normal desktop pauses (up to 15 s, still
-       * capped by AGX_BO_CACHE_MAX_SIZE) so idle frames do not churn D3DKMT
-       * allocation + VidMm paging tables. */
-      if (now_sec - entry->last_used <= 15)
+      /* Retain cached BOs across normal desktop pauses (up to 60 s, still
+       * capped by AGX_BO_CACHE_MAX_SIZE = 512 MiB) so active compositor
+       * transitions do not trigger synchronous UpdateGpuVirtualAddress(UNMAP)
+       * full-GPU drains on DWM's render thread.
+       */
+      if (now_sec - entry->last_used <= 60)
          break;
 #else
       /* We want all entries that have been used more than 1 sec ago to be

@@ -1202,12 +1202,27 @@ agx_sync_foreign_writer(struct agx_context *ctx, struct agx_resource *rsrc)
 
       const uint64_t writer = p_atomic_read(&bo->writer);
       if (writer && agx_bo_writer_queue(writer) != ctx->queue_id) {
-         uint32_t syncobj = agx_bo_writer_syncobj(writer);
-         int ret;
-         do {
-            ret = agx_syncobj_wait(screen, &syncobj, 1, INT64_MAX,
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-         } while (ret == -EINTR);
+#ifdef _WIN32
+         if (screen->dev.is_d3dkmt && screen->flush_syncobj) {
+            uint64_t pt = p_atomic_read(&screen->flush_cur_seqid);
+            if (pt > 0) {
+               uint32_t handle = screen->flush_syncobj;
+               int ret;
+               do {
+                  ret = agx_syncobj_timeline_wait(screen, &handle, &pt, 1,
+                                                  INT64_MAX, 0, NULL);
+               } while (ret == -EINTR || (ret == -1 && errno == EINTR));
+            }
+         } else
+#endif
+         {
+            uint32_t syncobj = agx_bo_writer_syncobj(writer);
+            int ret;
+            do {
+               ret = agx_syncobj_wait(screen, &syncobj, 1, INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            } while (ret == -EINTR);
+         }
       }
 
 #ifndef _WIN32
@@ -1391,10 +1406,17 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
 #ifdef _WIN32
          struct agx_screen *screen = agx_screen(ctx->base.screen);
          if (screen->dev.is_d3dkmt && ctx->queue_id != UINT32_MAX &&
-             agx_batch_is_submitted(writer) && writer->syncobj) {
-            uint32_t handle = writer->syncobj;
-            (void)agx_syncobj_wait(screen, &handle, 1, 0,
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+             agx_batch_is_submitted(writer)) {
+            if (screen->flush_syncobj && writer->submit_seq) {
+               uint32_t handle = screen->flush_syncobj;
+               uint64_t pt = writer->submit_seq;
+               (void)agx_syncobj_timeline_wait(screen, &handle, &pt, 1, 0, 0,
+                                               NULL);
+            } else if (writer->syncobj) {
+               uint32_t handle = writer->syncobj;
+               (void)agx_syncobj_wait(screen, &handle, 1, 0,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+            }
          }
 #endif
          return false;

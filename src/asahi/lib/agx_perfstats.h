@@ -125,6 +125,20 @@ struct agx_perfstats {
    uint64_t runtime_alloc;       /* frontend pfnAllocateCb */
    uint64_t runtime_dealloc;     /* frontend pfnDeallocateCb */
    uint64_t destroy_sync;        /* DestroyResource waited for batches */
+
+   /* Wave C deferred-submit coalescing / flush-reason counters. */
+   uint64_t defer_flushes;       /* d3dkmt_flush_ctx non-empty submits */
+   uint64_t defer_cmds_total;    /* sum of hw_cmds across defer_flushes */
+   uint64_t defer_kick;          /* flushed at defer_hw_cmds >= kick_cmds */
+   uint64_t defer_waiter;        /* flushed because out_sync had waiter */
+   uint64_t defer_need_wait;     /* flushed prior batch due to dn_wait > 0 */
+   uint64_t defer_need_cmds;     /* flushed prior batch due to cmds/bytes cap */
+   uint64_t defer_need_flags;    /* flushed prior batch due to submit->flags */
+   uint64_t defer_need_pw;       /* flushed prior batch due to primary writes */
+   uint64_t defer_need_creads;   /* flushed prior batch due to cpu_read_ranges */
+   uint64_t defer_need_sigs;     /* flushed prior batch due to out_sync cap */
+   uint64_t defer_qflush[AGX_PERF_SITE_COUNT]; /* agx_d3dkmt_flush_queue by site */
+   uint64_t defer_direct;        /* bypassed defer path entirely */
 };
 
 extern bool agx_perfstats_on;

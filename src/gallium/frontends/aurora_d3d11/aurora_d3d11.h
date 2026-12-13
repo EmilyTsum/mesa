@@ -438,7 +438,7 @@ struct aurora_query {
    bool ended;
 };
 
-#define AURORA_MAX_PENDING_CLEARS 8u
+#define AURORA_MAX_PENDING_CLEARS 64u
 struct aurora_pending_clear {
    bool active;
    bool is_dsv;
@@ -857,10 +857,15 @@ void aurora_seal_pending_event_queries_locked(struct aurora_device *dev,
 void aurora_flush_locked(struct aurora_device *dev,
                          struct pipe_fence_handle **out_fence);
 void aurora_flush_all_pending_clears_locked(struct aurora_device *dev);
+void aurora_flush_shared_pending_clears_locked(struct aurora_device *dev);
 void aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
                                                 struct aurora_resource *res);
 void aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
                                                  struct aurora_resource *res);
+void aurora_cancel_pending_clear_subres_locked(struct aurora_device *dev,
+                                               struct aurora_resource *res,
+                                               bool is_uv_plane,
+                                               UINT level, UINT layer);
 void aurora_zero_init_render_target_locked(struct aurora_device *dev,
                                            struct aurora_resource *res);
 void aurora_flush_mismatched_pending_clears_for_fb_locked(

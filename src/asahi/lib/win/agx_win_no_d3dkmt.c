@@ -149,35 +149,36 @@ agx_d3dkmt_device_vm_key(const struct agx_device *dev)
    return 0;
 }
 
-bool
-agx_d3dkmt_device_bo_alive(struct agx_device *dev, struct agx_bo *bo)
+enum agx_d3dkmt_proc_bootstrap_state
+agx_d3dkmt_proc_bootstrap_acquire(struct agx_device *dev, struct agx_bo *bo,
+                                  uint64_t vm_key, uint64_t addr,
+                                  uint64_t size, uint64_t bo_offset,
+                                  uint32_t bind_flags)
 {
-   (void)dev, (void)bo;
-   return false;
-}
-
-int
-agx_d3dkmt_proc_bootstrap_register(uint64_t vm_key, uint64_t addr,
-                                   uint64_t size, uint32_t bind_flags,
-                                   uint64_t token,
-                                   agx_proc_boot_rebind_fn rebind_fn,
-                                   agx_proc_boot_alive_fn alive_fn,
-                                   void *ctx)
-{
-   (void)vm_key, (void)addr, (void)size, (void)bind_flags, (void)token,
-      (void)alive_fn;
-   return rebind_fn ? rebind_fn(ctx) : -1;
+   (void)dev, (void)bo, (void)vm_key, (void)addr, (void)size, (void)bo_offset,
+      (void)bind_flags;
+   return AGX_D3DKMT_PROC_BOOT_BIND_CALLER;
 }
 
 void
-agx_d3dkmt_proc_bootstrap_unregister(uint64_t vm_key, uint64_t addr,
-                                     uint64_t size, uint64_t token,
-                                     agx_proc_boot_rebind_fn unbind_fn,
-                                     void *ctx)
+agx_d3dkmt_proc_bootstrap_commit(uint64_t vm_key, uint64_t addr, uint64_t size)
 {
-   (void)vm_key, (void)addr, (void)size, (void)token;
-   if (unbind_fn)
-      (void)unbind_fn(ctx);
+   (void)vm_key, (void)addr, (void)size;
+}
+
+bool
+agx_d3dkmt_proc_bootstrap_is_holder_owned(uint64_t vm_key, uint64_t addr,
+                                          uint64_t size)
+{
+   (void)vm_key, (void)addr, (void)size;
+   return false;
+}
+
+enum agx_d3dkmt_proc_bootstrap_release_state
+agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr, uint64_t size)
+{
+   (void)vm_key, (void)addr, (void)size;
+   return AGX_D3DKMT_PROC_BOOT_RELEASE_CALLER_UNBIND;
 }
 
 void

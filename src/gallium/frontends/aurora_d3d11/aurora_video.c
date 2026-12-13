@@ -11,12 +11,17 @@
  *   - HEVC Main 8-bit VLD (DXGI_FORMAT_NV12) and HEVC Main 10-bit VLD
  *     (DXGI_FORMAT_P010 native hardware output, I/P/B slices, tiles, WPP,
  *     15-ref DPB, temporal MVP, weighted prediction, custom scaling lists)
+ *   - VP9 Profile 0 8-bit VLD (DXGI_FORMAT_NV12) and VP9 Profile 2 10-bit VLD
+ *     (DXGI_FORMAT_P010 native hardware output, compressed header entropy
+ *     updates, backward probability adaptation, multi-tile, segmentation,
+ *     dynamic resolution reference scaling, temporal MV)
  *
  * When \\.\AppleAvd is unavailable or not ready, truthfully reports zero
  * hardware video profiles so callers cleanly fall back to software decode.
  */
 #include "aurora_d3d11.h"
 #include "aurora_dxva_structs.h"
+#include "aurora_video_vp9.h"
 #include "asahi/lib/agx_d3dkmt_core.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
@@ -57,6 +62,7 @@
 
 #define AVD_HDR_FEAT_H264       10u
 #define AVD_HDR_FEAT_PIPE_EN    (3u << 4)
+#define AVD_HDR_FEAT_VP9        (1u << 17)
 #define AVD_HDR_FEAT_H26X       (1u << 20)
 #define AVD_HDR_FEAT_COMMON     (1u << 21)
 
@@ -78,7 +84,11 @@ enum aurora_avd_profile_id {
    AURORA_PROF_H264,
    AURORA_PROF_HEVC_MAIN,
    AURORA_PROF_HEVC_MAIN10,
+   AURORA_PROF_VP9_PROFILE0,
+   AURORA_PROF_VP9_PROFILE2,
 };
+
+#define AURORA_MAX_VIDEO_PROFILES 8u
 
 #define AURORA_VP_MAX_STREAMS 4u
 
@@ -180,6 +190,9 @@ struct aurora_video_decoder {
    struct aurora_avd_dma_buf bs_dma;
    struct aurora_avd_dma_buf scratch_dma;
    struct aurora_avd_dma_buf tile_scratch_dma;
+
+   /* Persistent VP9 entropy/context/temporal-MV state (allocated on demand). */
+   struct aurora_vp9_state *vp9;
 
    /* Active frame state between BeginFrame / SubmitBuffers / EndFrame. */
    struct aurora_video_decoder_output_view *cur_view;
@@ -580,6 +593,10 @@ guid_to_profile(const GUID *g)
       return AURORA_PROF_HEVC_MAIN;
    if (memcmp(g, &AURORA_DXVA_HEVC_VLD_MAIN10, sizeof(GUID)) == 0)
       return AURORA_PROF_HEVC_MAIN10;
+   if (memcmp(g, &AURORA_DXVA_VP9_VLD_PROFILE0, sizeof(GUID)) == 0)
+      return AURORA_PROF_VP9_PROFILE0;
+   if (memcmp(g, &AURORA_DXVA_VP9_VLD_10BIT_PROFILE2, sizeof(GUID)) == 0)
+      return AURORA_PROF_VP9_PROFILE2;
    return AURORA_PROF_UNKNOWN;
 }
 
@@ -592,6 +609,9 @@ profile_supported_by_caps(enum aurora_avd_profile_id p, const AURORA_AVD_CAPS_OU
    case AURORA_PROF_HEVC_MAIN:
    case AURORA_PROF_HEVC_MAIN10:
       return (caps->Capabilities & AURORA_AVD_CAP_HEVC) != 0u;
+   case AURORA_PROF_VP9_PROFILE0:
+   case AURORA_PROF_VP9_PROFILE2:
+      return (caps->Capabilities & AURORA_AVD_CAP_VP9) != 0u;
    default:
       return false;
    }
@@ -602,10 +622,11 @@ profile_format_ok(enum aurora_avd_profile_id p, DXGI_FORMAT fmt)
 {
    switch (p) {
    case AURORA_PROF_H264:
-      return fmt == DXGI_FORMAT_NV12;
    case AURORA_PROF_HEVC_MAIN:
+   case AURORA_PROF_VP9_PROFILE0:
       return fmt == DXGI_FORMAT_NV12;
    case AURORA_PROF_HEVC_MAIN10:
+   case AURORA_PROF_VP9_PROFILE2:
       return fmt == DXGI_FORMAT_P010 || fmt == DXGI_FORMAT_NV12;
    default:
       return false;
@@ -2706,6 +2727,435 @@ avd_decode_hevc_frame(struct aurora_device *dev, struct aurora_video_decoder *de
    return S_OK;
 }
 
+/* =========================================================================
+ * VP9 Hardware Decoder Packer (DXVA_PicParams_VP9 + Slice_VPx_Short)
+ * ========================================================================= */
+static bool
+avd_ensure_vp9_scratch(struct aurora_video_decoder *dec,
+                       uint32_t coded_w, uint32_t coded_h, uint32_t bit_depth)
+{
+   struct aurora_vp9_state *st = dec->vp9;
+   uint32_t aw = avd_align_up(coded_w, 64u);
+   uint32_t ah = avd_align_up(coded_h, 16u);
+
+   if (st->scratch_w == aw && st->scratch_h == ah && st->scratch_bd == bit_depth &&
+       dec->scratch_dma.handle != 0u && dec->scratch_dma.size >= st->scratch_total)
+      return true;
+
+   uint32_t off = 0u;
+   st->pipe_state_off = off;
+   off = avd_align_up(off + 0x200u, AVD_ALIGN_BYTES);
+
+   st->probs_off = off;
+   off = avd_align_up(off + (uint32_t)sizeof(struct aurora_vp9_avd_probs), AVD_ALIGN_BYTES);
+
+   st->counts_off = off;
+   off = avd_align_up(off + (uint32_t)sizeof(struct aurora_vp9_avd_counts), AVD_ALIGN_BYTES);
+
+   uint32_t color_sz = avd_div_up(aw, 16u) * avd_div_up(ah, 64u) * 144u;
+   st->color_off[0] = off;
+   off = avd_align_up(off + color_sz, AVD_ALIGN_BYTES);
+   st->color_off[1] = off;
+   off = avd_align_up(off + color_sz, AVD_ALIGN_BYTES);
+
+   uint32_t seg_sz = MAX2(avd_div_up(aw, 8u) * 24u,
+                          avd_div_up(aw, 8u) * avd_div_up(ah, 8u));
+   st->seg_off = off;
+   st->seg_size = seg_sz;
+   off = avd_align_up(off + seg_sz, AVD_ALIGN_BYTES);
+
+   uint32_t ip_above_sz = avd_div_up(aw, 16u) * 4u * bit_depth + 15u * 128u;
+   st->ip_above_off = off;
+   off = avd_align_up(off + ip_above_sz, AVD_ALIGN_BYTES);
+
+   uint32_t lf_above_sz = avd_div_up(aw, 8u) * 16u * bit_depth;
+   st->lf_above_off = off;
+   off = avd_align_up(off + lf_above_sz, AVD_ALIGN_BYTES);
+
+   uint32_t lf_left_sz = avd_div_up(ah, 8u) * 16u * bit_depth;
+   st->lf_left_off = off;
+   off = avd_align_up(off + lf_left_sz, AVD_ALIGN_BYTES);
+
+   uint32_t lf_left_info_sz = avd_div_up(ah, 64u) * 16u;
+   st->lf_left_info_off = off;
+   off = avd_align_up(off + lf_left_info_sz, AVD_ALIGN_BYTES);
+
+   uint32_t az_left_sz = bit_depth * 36u * avd_div_up(ah, 8u) +
+                         bit_depth * 18u * avd_div_up(ah, 16u);
+   st->az_left_off = off;
+   off = avd_align_up(off + az_left_sz, AVD_ALIGN_BYTES);
+
+   uint32_t above_info_sz = avd_div_up(aw, 64u) * 288u + 15u * 128u;
+   st->above_info_off = off;
+   off = avd_align_up(off + above_info_sz, AVD_ALIGN_BYTES);
+
+   uint32_t total = avd_align_up(off + 256u, 4096u);
+   if (!avd_ensure_dma_size(dec->avd_handle, &dec->scratch_dma, total))
+      return false;
+   memset(dec->scratch_dma.cpu, 0, total);
+   st->scratch_w = aw;
+   st->scratch_h = ah;
+   st->scratch_bd = bit_depth;
+   st->scratch_total = total;
+   st->last_valid = false;
+   return true;
+}
+
+static HRESULT
+avd_decode_vp9_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
+{
+   if (dec->pic_size < sizeof(AURORA_DXVA_PicParams_VP9) || dec->bs_size == 0u || !dec->vp9)
+      return E_INVALIDARG;
+
+   const AURORA_DXVA_PicParams_VP9 *pic = (const AURORA_DXVA_PicParams_VP9 *)dec->pic_buf;
+   struct aurora_vp9_state *st = dec->vp9;
+
+   /* Apple AVD VP9 supports only 4:2:0 Profile 0 (8-bit) and Profile 2 (10-bit). */
+   if (pic->profile != 0u && pic->profile != 2u)
+      return E_INVALIDARG;
+   if (pic->subsampling_x != 1u || pic->subsampling_y != 1u)
+      return E_INVALIDARG;
+   uint32_t bit_depth = (uint32_t)pic->BitDepthMinus8Luma + 8u;
+   if (bit_depth != ((pic->profile == 2u) ? 10u : 8u))
+      return E_INVALIDARG;
+
+   uint32_t coded_w = pic->width;
+   uint32_t coded_h = pic->height;
+   if (coded_w < 64u || coded_h < 64u || coded_w > 8192u || coded_h > 8192u)
+      return E_INVALIDARG;
+
+   uint32_t frame_off = 0u;
+   uint32_t frame_size = dec->bs_size;
+   if (dec->slc_size >= sizeof(AURORA_DXVA_Slice_VPx_Short)) {
+      const AURORA_DXVA_Slice_VPx_Short *slc =
+         (const AURORA_DXVA_Slice_VPx_Short *)dec->slc_buf;
+      if (slc->BSNALunitDataLocation < dec->bs_size) {
+         frame_off = slc->BSNALunitDataLocation;
+         uint32_t avail = dec->bs_size - frame_off;
+         if (slc->SliceBytesInBuffer > 0u && slc->SliceBytesInBuffer <= avail)
+            frame_size = slc->SliceBytesInBuffer;
+         else
+            frame_size = avail;
+      }
+   }
+
+   uint32_t uncomp_sz = pic->uncompressed_header_size_byte_aligned;
+   uint32_t comp_sz = pic->first_partition_size;
+   if ((uint64_t)uncomp_sz + (uint64_t)comp_sz > (uint64_t)frame_size)
+      return E_INVALIDARG;
+
+   if (!avd_ensure_vp9_scratch(dec, coded_w, coded_h, bit_depth))
+      return E_OUTOFMEMORY;
+
+   struct aurora_avd_surface_slot *dst =
+      avd_get_or_alloc_surface(dec, pic->CurrPic.Index7Bits, coded_w, coded_h, bit_depth, true);
+   if (!dst)
+      return E_OUTOFMEMORY;
+
+   struct aurora_vp9_avd_probs *probs_cpu =
+      (struct aurora_vp9_avd_probs *)(dec->scratch_dma.cpu + st->probs_off);
+   struct aurora_vp9_avd_counts *counts_cpu =
+      (struct aurora_vp9_avd_counts *)(dec->scratch_dma.cpu + st->counts_off);
+   memset(counts_cpu, 0, sizeof(*counts_cpu));
+
+   const uint8_t *comp_ptr = dec->bs_dma.cpu + frame_off + uncomp_sz;
+   uint8_t tx_mode = AURORA_VP9_TX_ONLY_4X4;
+   uint8_t ref_mode = AURORA_VP9_REF_SINGLE;
+   uint8_t active_ctx = 0u;
+   if (!aurora_vp9_prepare_frame(st, pic, comp_ptr, comp_sz, probs_cpu,
+                                 &tx_mode, &ref_mode, &active_ctx)) {
+      aurora_log_err("AVD VP9 compressed header parse failed (%ux%u comp=%u)",
+                     coded_w, coded_h, comp_sz);
+      return E_FAIL;
+   }
+
+   bool key_frame = (pic->frame_type == 0u);
+   bool intra_only = (pic->intra_only != 0u);
+   bool is_intra = key_frame || intra_only;
+
+   struct aurora_avd_surface_slot *refs[3];
+   for (int i = 0; i < 3; ++i) {
+      uint8_t ridx = pic->frame_refs[i].Index7Bits;
+      if (!pic->frame_refs[i].AssociatedFlag && ridx < AVD_MAX_SURFACES &&
+          dec->surfaces[ridx].valid) {
+         refs[i] = &dec->surfaces[ridx];
+      } else {
+         refs[i] = dst;
+      }
+   }
+
+   bool use_prev_mv = (pic->use_prev_in_find_mv_refs != 0u) &&
+                      !pic->error_resilient_mode && !is_intra &&
+                      st->last_valid && st->last_show_frame &&
+                      !st->last_key_frame && !st->last_intra_only &&
+                      st->last_w == coded_w && st->last_h == coded_h;
+
+   bool seg_en = (pic->stVP9Segments.enabled != 0u);
+   bool seg_reset = seg_en &&
+                    (key_frame || !st->last_valid ||
+                     st->last_w != coded_w || st->last_h != coded_h ||
+                     (!st->last_seg_enabled && (st->last_key_frame || st->last_intra_only)));
+   if (seg_reset)
+      memset(dec->scratch_dma.cpu + st->seg_off, 0, st->seg_size);
+
+   uint32_t slot1 = (refs[1] == refs[0]) ? 1u : 2u;
+   uint32_t slot2 = (refs[2] == refs[0]) ? 1u : ((refs[2] == refs[1]) ? 2u : 3u);
+   uint32_t flags1 = 0u;
+   flags1 |= 1u; /* LAST slot = 1 */
+   if (pic->ref_frame_sign_bias[1] != 0)
+      flags1 |= (1u << 3);
+   flags1 |= slot1 << 4;
+   if (pic->ref_frame_sign_bias[2] != 0)
+      flags1 |= (1u << 7);
+   flags1 |= slot2 << 8;
+   if (pic->ref_frame_sign_bias[3] != 0)
+      flags1 |= (1u << 11);
+   flags1 |= ((uint32_t)ref_mode & 3u) << 12;
+   if (pic->frame_parallel_decoding_mode)
+      flags1 |= (1u << 14);
+   if (pic->refresh_frame_context)
+      flags1 |= (1u << 15);
+   flags1 |= ((uint32_t)pic->interp_filter & 7u) << 16;
+   if (pic->allow_high_precision_mv)
+      flags1 |= (1u << 19);
+   if (pic->error_resilient_mode)
+      flags1 |= (1u << 20);
+   if (use_prev_mv)
+      flags1 |= (1u << 21);
+   if (pic->stVP9Segments.abs_delta)
+      flags1 |= (1u << 22);
+   if (seg_en && pic->stVP9Segments.update_map && pic->stVP9Segments.temporal_update)
+      flags1 |= (1u << 23);
+   if (pic->stVP9Segments.update_map)
+      flags1 |= (1u << 24);
+   if (seg_en)
+      flags1 |= (1u << 25);
+   if (seg_reset)
+      flags1 |= (1u << 26);
+
+   struct avd_prog pb = {
+      .words = dec->submit_in->Words,
+      .cap = dec->submit_in_max_words,
+      .n = 0u,
+      .overflow = false,
+   };
+
+   uint64_t sc_iova = dec->scratch_dma.iova;
+   uint32_t dim = (((coded_h - 1u) & 0xffffu) << 16) | ((coded_w - 1u) & 0xffffu);
+
+   pb_push(&pb, AVD_OP_EXEC | AVD_OP_EXEC_START_REV4);
+   pb_push(&pb, AVD_OP_HDR | AVD_OP_HDR_DECOMP |
+                (is_intra ? AVD_OP_HDR_INTRA : 0u) |
+                AVD_OP_HDR_CONST | AVD_OP_HDR_PIPE_STATE);
+   pb_push(&pb, AURORA_AVD_CODEC_VP9 << 24);
+   pb_push(&pb, dim);
+   pb_push(&pb, 0u);
+   pb_push(&pb, dim);
+   pb_push(&pb, (1u << 24) |
+                (((uint32_t)pic->profile & 0x1fu) << 19) |
+                (((bit_depth - 8u) & 0xfu) << 15) |
+                (3u << 11) |
+                ((MIN2((uint32_t)tx_mode, 3u) & 3u) << 7) |
+                ((tx_mode == AURORA_VP9_TX_MODE_SELECT) ? 1u : 0u));
+   pb_push(&pb, flags1);
+
+   for (int s = 0; s < 8; ++s) {
+      uint8_t mask = pic->stVP9Segments.feature_mask[s];
+      uint32_t fval = 0u;
+      if (mask & (1u << 0))
+         fval |= (1u << 21);
+      fval |= ((uint32_t)(int32_t)pic->stVP9Segments.feature_data[s][0] & 0x1ffu) << 12;
+      if (mask & (1u << 1))
+         fval |= (1u << 11);
+      fval |= ((uint32_t)(int32_t)pic->stVP9Segments.feature_data[s][1] & 0x7fu) << 4;
+      if (mask & (1u << 2))
+         fval |= (1u << 3);
+      fval |= ((uint32_t)(int32_t)pic->stVP9Segments.feature_data[s][2] & 0x3u) << 1;
+      if (mask & (1u << 3))
+         fval |= 1u;
+      pb_push(&pb, fval);
+   }
+
+   pb_push(&pb, AVD_HDR_FEAT_VP9);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+
+   pb_pusha(&pb, sc_iova + st->counts_off);
+   pb_pusha(&pb, sc_iova + st->probs_off);
+   pb_pusha(&pb, sc_iova + st->above_info_off);
+   pb_pusha(&pb, sc_iova + st->seg_off);
+   pb_pusha(&pb, sc_iova + st->seg_off);
+
+   uint64_t color_cur = sc_iova + st->color_off[st->color_idx & 1u];
+   uint64_t color_prev = sc_iova + st->color_off[st->last_color_idx & 1u];
+   pb_pusha(&pb, color_cur);
+   pb_pusha(&pb, use_prev_mv ? color_prev : color_cur);
+
+   pb_push(&pb, (((uint32_t)pic->base_qindex & 0xffu) << 15) |
+                (((uint32_t)(int32_t)pic->y_dc_delta_q & 0x1fu) << 10) |
+                (((uint32_t)(int32_t)pic->uv_dc_delta_q & 0x1fu) << 5) |
+                ((uint32_t)(int32_t)pic->uv_ac_delta_q & 0x1fu));
+
+   uint32_t lf1 = ((uint32_t)pic->sharpness_level & 0xfu) << 28;
+   uint32_t lf2 = ((uint32_t)pic->filter_level & 0x3fu) << 14;
+   if (pic->mode_ref_delta_enabled) {
+      lf1 |= (((uint32_t)(int32_t)pic->ref_deltas[0] & 0x7fu) << 21) |
+             (((uint32_t)(int32_t)pic->ref_deltas[1] & 0x7fu) << 14) |
+             (((uint32_t)(int32_t)pic->ref_deltas[2] & 0x7fu) << 7) |
+             ((uint32_t)(int32_t)pic->ref_deltas[3] & 0x7fu);
+      lf2 |= (((uint32_t)(int32_t)pic->mode_deltas[0] & 0x7fu) << 7) |
+             ((uint32_t)(int32_t)pic->mode_deltas[1] & 0x7fu);
+   }
+   pb_push(&pb, lf1);
+   pb_push(&pb, lf2);
+   pb_push(&pb, 0u);
+   pb_push(&pb, 0u);
+
+   pb_pusha(&pb, sc_iova + st->pipe_state_off);
+   pb_pusha(&pb, sc_iova + st->ip_above_off);
+   pb_pusha(&pb, sc_iova + st->lf_above_off);
+   pb_pusha(&pb, 0ULL);
+   pb_pusha(&pb, sc_iova + st->lf_left_off);
+   pb_pusha(&pb, sc_iova + st->lf_left_info_off);
+   pb_pusha(&pb, sc_iova + st->az_left_off);
+   pb_push(&pb, 0u);
+
+   pb_push_comp(&pb, dst->dma.iova + dst->comp_off, dst->comp.offsets);
+   pb_pusha(&pb, 0ULL);
+
+   pb_pusha(&pb, dst->dma.iova + dst->y_off);
+   pb_push(&pb, dst->bpl);
+   pb_pusha(&pb, dst->dma.iova + dst->uv_off);
+   pb_push(&pb, dst->bpl);
+   pb_push(&pb, 0u);
+   pb_push(&pb, dim);
+
+   if (!is_intra) {
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      pb_push(&pb, 0u);
+      for (int i = 0; i < 3; ++i) {
+         uint32_t rw = refs[i]->coded_w;
+         uint32_t rh = refs[i]->coded_h;
+         uint32_t xscale = (rw << 14) / coded_w;
+         uint32_t yscale = (rh << 14) / coded_h;
+         pb_push(&pb, AVD_REF_FLAG_CONST);
+         pb_push(&pb, (((rh - 1u) & 0xffffu) << 16) | ((rw - 1u) & 0xffffu));
+         pb_push(&pb, ((xscale & 0xffffu) << 16) | (yscale & 0xffffu));
+         pb_push_comp(&pb, refs[i]->dma.iova + refs[i]->comp_off, refs[i]->comp.offsets);
+      }
+   }
+
+   /* Emit VP9 tile segments (4-byte BE size prefix before every tile except last). */
+   uint32_t log2_rows = MIN2((uint32_t)pic->log2_tile_rows, 2u);
+   uint32_t log2_cols = MIN2((uint32_t)pic->log2_tile_cols, 4u);
+   uint32_t num_tile_rows = 1u << log2_rows;
+   uint32_t num_tile_cols = 1u << log2_cols;
+   uint32_t sb_64_cols = avd_div_up(coded_w, 64u);
+   uint32_t sb_64_rows = avd_div_up(coded_h, 64u);
+
+   uint32_t tile_off = frame_off + uncomp_sz + comp_sz;
+   uint32_t tile_rem = frame_size - (uncomp_sz + comp_sz);
+   uint32_t tiles_emitted = 0u;
+
+   for (uint32_t row = 0u; row < num_tile_rows; ++row) {
+      uint32_t y0 = (row * sb_64_rows) >> log2_rows;
+      uint32_t y1 = ((row + 1u) * sb_64_rows) >> log2_rows;
+      if (y1 <= y0)
+         continue;
+      for (uint32_t col = 0u; col < num_tile_cols; ++col) {
+         uint32_t x0 = (col * sb_64_cols) >> log2_cols;
+         uint32_t x1 = ((col + 1u) * sb_64_cols) >> log2_cols;
+         if (x1 <= x0)
+            continue;
+         bool is_last = (row == num_tile_rows - 1u) && (col == num_tile_cols - 1u);
+         uint32_t tile_size;
+         if (is_last) {
+            tile_size = tile_rem;
+         } else {
+            if (tile_rem < 4u)
+               return E_INVALIDARG;
+            const uint8_t *p4 = dec->bs_dma.cpu + tile_off;
+            tile_size = ((uint32_t)p4[0] << 24) | ((uint32_t)p4[1] << 16) |
+                        ((uint32_t)p4[2] << 8) | (uint32_t)p4[3];
+            tile_off += 4u;
+            tile_rem -= 4u;
+            if (tile_size > tile_rem)
+               return E_INVALIDARG;
+         }
+
+         uint64_t taddr = dec->bs_dma.iova + tile_off;
+         pb_push(&pb, AVD_OP_CODED_DATA | ((uint32_t)(taddr >> 32) & 0x1fffu));
+         pb_push(&pb, (uint32_t)(taddr & 0xffffffffu));
+         pb_push(&pb, tile_size);
+         pb_push(&pb, AVD_OP_SL_DIM_START |
+                      ((y0 & 0xfffu) << 12) |
+                      (x0 & 0xfffu));
+         pb_push(&pb, ((col & 0xfu) << 24) |
+                      (((y1 - 1u) & 0xfffu) << 12) |
+                      ((x1 - 1u) & 0xfffu));
+         pb_push(&pb, AVD_OP_EXEC | (is_last ? AVD_OP_EXEC_END : 0u));
+
+         tile_off += tile_size;
+         tile_rem -= tile_size;
+         tiles_emitted++;
+      }
+   }
+
+   if (tiles_emitted == 0u || pb.overflow)
+      return pb.overflow ? E_OUTOFMEMORY : E_INVALIDARG;
+
+   dec->submit_in->Codec = AURORA_AVD_CODEC_VP9;
+   dec->submit_in->ProgWords = pb.n;
+   dec->submit_in->PpKicks = tiles_emitted;
+   dec->submit_in->TimeoutMs = 2000u;
+   dec->submit_in->Flags = 0u;
+   dec->submit_in->Reserved = 0u;
+
+   AURORA_AVD_SUBMIT_OUT out;
+   memset(&out, 0, sizeof(out));
+   DWORD br = 0;
+   size_t in_bytes = offsetof(AURORA_AVD_SUBMIT_IN, Words) + (size_t)pb.n * sizeof(uint32_t);
+   uint64_t wddm_tag = 0u;
+   bool wddm_armed = avd_wddm_begin_decode(dev, dec, &wddm_tag);
+   BOOL io_ok = DeviceIoControl(dec->avd_handle, IOCTL_AVD_SUBMIT, dec->submit_in, (DWORD)in_bytes,
+                                &out, sizeof(out), &br, NULL);
+   if (wddm_armed)
+      avd_wddm_end_decode(dev, dec, wddm_tag);
+   if (!io_ok) {
+      aurora_log_err("AVD VP9 IOCTL_AVD_SUBMIT failed gle=%lu", (unsigned long)GetLastError());
+      return E_FAIL;
+   }
+   if (out.Status != 0u || out.DartError != 0u) {
+      aurora_log_err("AVD VP9 decode error st=%u vp=%u desc=%u dart=0x%x@0x%llx vpst=%08x/%08x",
+                     out.Status, out.VpUsed, out.DescStatus, out.DartError,
+                     (unsigned long long)out.DartFaultAddr, out.VpStatus[0], out.VpStatus[1]);
+      return E_FAIL;
+   }
+
+   /* Backward probability adaptation using hardware symbol counts. */
+   aurora_vp9_adapt_frame(st, pic, counts_cpu, tx_mode, ref_mode, active_ctx);
+
+   st->last_valid = true;
+   st->last_key_frame = key_frame;
+   st->last_intra_only = intra_only;
+   st->last_show_frame = (pic->show_frame != 0u);
+   st->last_seg_enabled = seg_en;
+   st->last_w = coded_w;
+   st->last_h = coded_h;
+   st->last_color_idx = st->color_idx;
+   st->color_idx ^= 1u;
+
+   dec->has_decoded = true;
+   dec->last_feedback_num = pic->StatusReportFeedbackNumber;
+   dec->last_pic_entry = (uint8_t)(pic->CurrPic.bPicEntry & 0x7fu);
+   dec->last_field_pic_flag = 0u;
+   dec->last_status = 0u;
+   dec->frames_submitted++;
+   avd_copy_surface_to_output_view(dev, dst, dec->cur_view);
+   return S_OK;
+}
+
 static HRESULT
 avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder *dec)
 {
@@ -2718,6 +3168,9 @@ avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder
    case AURORA_PROF_HEVC_MAIN:
    case AURORA_PROF_HEVC_MAIN10:
       return avd_decode_hevc_frame(dev, dec);
+   case AURORA_PROF_VP9_PROFILE0:
+   case AURORA_PROF_VP9_PROFILE2:
+      return avd_decode_vp9_frame(dev, dec);
    default:
       return E_NOTIMPL;
    }
@@ -2727,7 +3180,7 @@ avd_execute_pending_frame(struct aurora_device *dev, struct aurora_video_decoder
  * D3D11.1 / WDDM 2.0 Video Decoder DDI Entrypoints
  * ========================================================================= */
 static UINT
-avd_collect_profiles(GUID out_guids[4])
+avd_collect_profiles(GUID out_guids[AURORA_MAX_VIDEO_PROFILES])
 {
    AURORA_AVD_CAPS_OUT caps;
    if (!avd_probe_caps(&caps))
@@ -2739,6 +3192,10 @@ avd_collect_profiles(GUID out_guids[4])
       out_guids[n++] = AURORA_DXVA_HEVC_VLD_MAIN;
       out_guids[n++] = AURORA_DXVA_HEVC_VLD_MAIN10;
    }
+   if (caps.Capabilities & AURORA_AVD_CAP_VP9) {
+      out_guids[n++] = AURORA_DXVA_VP9_VLD_PROFILE0;
+      out_guids[n++] = AURORA_DXVA_VP9_VLD_10BIT_PROFILE2;
+   }
    return n;
 }
 
@@ -2748,7 +3205,7 @@ video_GetDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *count)
    (void)hDevice;
    if (!count)
       return;
-   GUID guids[4];
+   GUID guids[AURORA_MAX_VIDEO_PROFILES];
    *count = avd_collect_profiles(guids);
    aurora_log("GetDecoderProfileCount -> %u", *count);
 }
@@ -2759,7 +3216,7 @@ video_GetDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT index, GUID *profile)
    (void)hDevice;
    if (!profile)
       return;
-   GUID guids[4];
+   GUID guids[AURORA_MAX_VIDEO_PROFILES];
    UINT n = avd_collect_profiles(guids);
    if (index < n)
       *profile = guids[index];
@@ -3005,6 +3462,20 @@ video_CreateDecoder(D3D10DDI_HDEVICE hDevice,
       return E_OUTOFMEMORY;
    }
 
+   if (p == AURORA_PROF_VP9_PROFILE0 || p == AURORA_PROF_VP9_PROFILE2) {
+      dec->vp9 = (struct aurora_vp9_state *)calloc(1, sizeof(*dec->vp9));
+      if (!dec->vp9) {
+         avd_dma_free(dec->avd_handle, &dec->bs_dma);
+         free(dec->submit_in);
+         dec->submit_in = NULL;
+         if (dec->owns_avd_handle)
+            CloseHandle(dec->avd_handle);
+         dec->avd_handle = INVALID_HANDLE_VALUE;
+         return E_OUTOFMEMORY;
+      }
+      aurora_vp9_init_state(dec->vp9);
+   }
+
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
    avd_ensure_wddm_node1_ctx(dev, dec);
 
@@ -3030,6 +3501,7 @@ video_DestroyDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder)
    avd_dma_free(dec->avd_handle, &dec->tile_scratch_dma);
    free(dec->slc_buf);
    free(dec->submit_in);
+   free(dec->vp9);
    if (dec->owns_avd_handle && dec->avd_handle != INVALID_HANDLE_VALUE)
       CloseHandle(dec->avd_handle);
    memset(dec, 0, sizeof(*dec));
@@ -3077,6 +3549,23 @@ video_DecoderExtension(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecoder,
       AURORA_DXVA_Status_HEVC st;
       memset(&st, 0, sizeof(st));
       st.StatusReportFeedbackNumber = (USHORT)(dec->last_feedback_num & 0xffffu);
+      st.CurrPic.bPicEntry = (UCHAR)(dec->last_pic_entry & 0x7fu);
+      st.CurrPic.AssociatedFlag = 0u;
+      st.bBufType = 0xffu;
+      st.bStatus = dec->last_status;
+      st.bReserved8Bits = 0u;
+      st.wNumMbsAffected = 0xffffu;
+      memcpy(args->pPrivateOutputData, &st, sizeof(st));
+      return S_OK;
+   }
+
+   if (dec->profile == AURORA_PROF_VP9_PROFILE0 ||
+       dec->profile == AURORA_PROF_VP9_PROFILE2) {
+      if (args->PrivateOutputDataSize < sizeof(AURORA_DXVA_Status_VPx))
+         return E_FAIL;
+      AURORA_DXVA_Status_VPx st;
+      memset(&st, 0, sizeof(st));
+      st.StatusReportFeedbackNumber = dec->last_feedback_num;
       st.CurrPic.bPicEntry = (UCHAR)(dec->last_pic_entry & 0x7fu);
       st.CurrPic.AssociatedFlag = 0u;
       st.bBufType = 0xffu;

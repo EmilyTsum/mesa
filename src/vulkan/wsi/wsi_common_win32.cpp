@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "util/cnd_monotonic.h"
+#include "util/u_debug.h"
 #include "util/timespec.h"
 #include "util/u_thread.h"
 #include "vk_format.h"
@@ -762,10 +763,6 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
 
    const uint32_t width = info->create.extent.width;
    const uint32_t height = info->create.extent.height;
-   const uint32_t bpp = vk_format_get_blocksize(info->create.format);
-   const uint32_t raw_pitch = width * bpp;
-   const uint32_t row_pitch =
-      (bpp == 4u && (raw_pitch & 15u) != 0u) ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
 
    D3D11_TEXTURE2D_DESC td = {};
    td.Width = width;
@@ -803,6 +800,32 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    if (FAILED(hr) || !win32_image->d3d11.shared_tex || !kmt_handle)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
+   /* Match the layout of the D3D11 driver that backed the shared texture:
+    * - Triton/DXVK allocates MISC_SHARED textures with GPU-tiled OPTIMAL layout
+    *   (uncompressed, matching this Vulkan driver's OPTIMAL image).
+    * - Mesa's native Gallium AuroraD3D11 UMD allocates MISC_SHARED 2D textures
+    *   LINEAR (16/128-byte aligned pitch, 64 KiB aligned size).
+    * Auto-detect native AuroraD3D11 from the active UMD already loaded in this
+    * process after CreateTexture2D(), while keeping MESA_VK_WSI_D3D11_LINEAR_SHARED
+    * as an explicit 0/1 override for either path. */
+   const bool native_aurora_d3d11 =
+      GetModuleHandleA("AuroraD3D11Triton.dll") == NULL &&
+      GetModuleHandleA("dxvk_d3d11.dll") == NULL &&
+      (GetModuleHandleA("AuroraD3D11.dll") != NULL ||
+       GetModuleHandleA("AuroraD3D11_arm64.dll") != NULL ||
+       GetModuleHandleA("AuroraD3D11_ec.dll") != NULL ||
+       GetModuleHandleA("AuroraD3D11_x86.dll") != NULL);
+   const bool linear_shared =
+      debug_get_bool_option("MESA_VK_WSI_D3D11_LINEAR_SHARED",
+                            native_aurora_d3d11);
+   uint32_t row_pitch = 0;
+   if (linear_shared) {
+      const uint32_t bpp = vk_format_get_blocksize(info->create.format);
+      const uint32_t raw_pitch = width * bpp;
+      row_pitch = (bpp == 4u && (raw_pitch & 15u) != 0u)
+                     ? ((raw_pitch + 127u) & ~127u) : raw_pitch;
+   }
+
    VkExternalMemoryImageCreateInfo ext_mem = {
       VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
       nullptr,
@@ -819,7 +842,8 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
    blit_create.pNext = &blit_wsi;
    blit_create.flags &= ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                           VK_IMAGE_CREATE_EXTENDED_USAGE_BIT);
-   blit_create.tiling = VK_IMAGE_TILING_LINEAR;
+   blit_create.tiling =
+      linear_shared ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
    blit_create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    blit_create.initialLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 

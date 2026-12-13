@@ -190,36 +190,40 @@ int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
 void agx_d3dkmt_set_async_residency(struct agx_device *dev, bool enable);
 
 /* Cross-DLL process-shared coordination for D3DKMT GPU VA root (shared TTBR0
- * when vulkan_asahi.dll, AuroraD3D11.dll, and AuroraD3D12.dll coexist in one
- * process). */
+ * when AuroraD3D11.dll, AuroraD3D12_*.dll, and vulkan_asahi.dll coexist in
+ * one process). */
+enum agx_d3dkmt_proc_bootstrap_state {
+   /* Sole process-wide claimant: caller binds its own BO and calls commit(). */
+   AGX_D3DKMT_PROC_BOOT_BIND_CALLER = 0,
+   /* Process-shared holder (or surviving peer on fallback) owns the live
+    * TTBR0 PTE: caller must not overwrite it with its own BO. */
+   AGX_D3DKMT_PROC_BOOT_HELD = 1,
+};
+
+enum agx_d3dkmt_proc_bootstrap_release_state {
+   /* Another DLL/claimant in this process still references the alias. */
+   AGX_D3DKMT_PROC_BOOT_RELEASE_STILL_HELD = 0,
+   /* Last claimant released and the process-shared holder already unbound and
+    * destroyed its backing. */
+   AGX_D3DKMT_PROC_BOOT_RELEASE_UNBOUND_BY_HOLDER = 1,
+   /* Last claimant released a single-DLL caller-owned mapping: caller must
+    * unbind the fixed VA before destroying its BO. */
+   AGX_D3DKMT_PROC_BOOT_RELEASE_CALLER_UNBIND = 2,
+};
+
 uint64_t agx_d3dkmt_device_vm_key(const struct agx_device *dev);
-bool agx_d3dkmt_device_bo_alive(struct agx_device *dev, struct agx_bo *bo);
-
-typedef int (*agx_proc_boot_rebind_fn)(void *ctx);
-typedef bool (*agx_proc_boot_alive_fn)(void *ctx);
-
-/* Register a live claimant for a fixed process-shared bootstrap VA (zero page,
- * scratch page, G15 context store, USC stage helper base). Under the process
- * mutex, binds synchronously only if no healthy active owner currently backs
- * the VA; otherwise leaves the healthy owner's PTE untouched and records this
- * claimant as a standby handover target.
- *
- * Lock rule: rebind_fn and alive_fn run under the process mutex and MUST NOT
- * acquire the process mutex, g_lock, or any arena lock. */
-int agx_d3dkmt_proc_bootstrap_register(uint64_t vm_key, uint64_t addr,
-                                       uint64_t size, uint32_t bind_flags,
-                                       uint64_t token,
-                                       agx_proc_boot_rebind_fn rebind_fn,
-                                       agx_proc_boot_alive_fn alive_fn,
-                                       void *ctx);
-
-/* Unregister a claimant before its BO is destroyed. If this claimant is the
- * active TTBR0 owner, synchronously promotes a surviving claimant (via its
- * rebind_fn) BEFORE returning, or calls unbind_fn if none remain. */
-void agx_d3dkmt_proc_bootstrap_unregister(uint64_t vm_key, uint64_t addr,
-                                          uint64_t size, uint64_t token,
-                                          agx_proc_boot_rebind_fn unbind_fn,
-                                          void *ctx);
+enum agx_d3dkmt_proc_bootstrap_state
+agx_d3dkmt_proc_bootstrap_acquire(struct agx_device *dev, struct agx_bo *bo,
+                                  uint64_t vm_key, uint64_t addr,
+                                  uint64_t size, uint64_t bo_offset,
+                                  uint32_t bind_flags);
+void agx_d3dkmt_proc_bootstrap_commit(uint64_t vm_key, uint64_t addr,
+                                      uint64_t size);
+bool agx_d3dkmt_proc_bootstrap_is_holder_owned(uint64_t vm_key, uint64_t addr,
+                                               uint64_t size);
+enum agx_d3dkmt_proc_bootstrap_release_state
+agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
+                                  uint64_t size);
 
 /* Cooperative CPU-producer writeback BO dirty tracking (0x7ff8415a):
  * lets callers opt private WB staging BOs into flush-generation tracking so

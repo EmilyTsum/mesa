@@ -20,11 +20,14 @@
 #include "agx_primary_write.h"
 
 /* Wave C/D: per-context deferred multi-command coalescing bounds.
- * KICK_CMDS = 16 matches the hardware pipeline depth (G15_UNITS = 16),
- * letting a full multi-pass DWM Mica/Acrylic frame coalesce into a single
- * KMD submit without splitting across two back-to-back submits. */
+ * When the context is GPU-idle, kick the first burst early at IDLE_KICK_CMDS
+ * (4) so the GPU starts executing quickly without 2-command micro-submits,
+ * then coalesce subsequent passes at KICK_CMDS (32) so the GPU stays
+ * continuously fed ahead of DWM CPU encoding (fitting easily in one 32 KiB
+ * staging ring slot) without hoarding passes until AGX_MAX_BATCHES stalls. */
 #define AGX_D3DKMT_DEFER_MAX_CMDS 64u
-#define AGX_D3DKMT_DEFER_KICK_CMDS 8u
+#define AGX_D3DKMT_DEFER_IDLE_KICK_CMDS 4u
+#define AGX_D3DKMT_DEFER_KICK_CMDS 32u
 #define AGX_D3DKMT_DEFER_MAX_BYTES (65536u - 64u)
 /* Cap at 31 so +1 for ctx->fence stays <= D3DDDI_MAX_OBJECT_SIGNALED (32). */
 #define AGX_D3DKMT_DEFER_MAX_OUT_SYNCS 31u
@@ -42,13 +45,14 @@ struct agx_d3dkmt_deferred_sig {
  * hk_queue.c builds the flat drm_asahi_cmd_header + payload stream in a
  * util_dynarray of plain host memory and hands the winsys a userspace pointer
  * (hk_queue.c:864-872). D3DKMTSubmitCommand instead takes a GPU virtual
- * address, so the winsys copies the stream into a GPU-mapped BO. 64 slots
- * (64 x 16 KiB = 1 MiB per context) keeps the CPU well ahead of the GPU
- * during heavy DWM drag/Mica frames without unbounded memory; a ring slot is
- * not reused until the context fence proves the previous submission that used
- * it has retired.
+ * address, so the winsys copies the stream into a GPU-mapped BO. 64 slots x
+ * 32 KiB (2 MiB per context) fits full 56-64 command coalesced compositor
+ * batches in a single zero-alloc slot while keeping the CPU well ahead of the
+ * GPU; a ring slot is not reused until the context fence proves the previous
+ * submission that used it has retired.
  */
-#define AGX_D3DKMT_STAGING_RING 128
+#define AGX_D3DKMT_STAGING_SLOT_SIZE (2u * AIL_PAGESIZE)
+#define AGX_D3DKMT_STAGING_RING 64
 
 /* The process VA lease: the M5 plan's windows plus, on G17, the
  * driver-window guard reserved ahead of them. */
