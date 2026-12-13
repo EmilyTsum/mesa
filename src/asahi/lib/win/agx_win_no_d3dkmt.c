@@ -149,20 +149,36 @@ agx_d3dkmt_device_vm_key(const struct agx_device *dev)
    return 0;
 }
 
-bool
-agx_d3dkmt_proc_bootstrap_acquire(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size, uint32_t bind_flags)
+enum agx_d3dkmt_proc_bootstrap_state
+agx_d3dkmt_proc_bootstrap_acquire(struct agx_device *dev, struct agx_bo *bo,
+                                  uint64_t vm_key, uint64_t addr,
+                                  uint64_t size, uint64_t bo_offset,
+                                  uint32_t bind_flags)
 {
-   (void)vm_key, (void)addr, (void)size, (void)bind_flags;
-   return true;
+   (void)dev, (void)bo, (void)vm_key, (void)addr, (void)size, (void)bo_offset,
+      (void)bind_flags;
+   return AGX_D3DKMT_PROC_BOOT_BIND_CALLER;
+}
+
+void
+agx_d3dkmt_proc_bootstrap_commit(uint64_t vm_key, uint64_t addr, uint64_t size)
+{
+   (void)vm_key, (void)addr, (void)size;
 }
 
 bool
-agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr,
-                                  uint64_t size)
+agx_d3dkmt_proc_bootstrap_is_holder_owned(uint64_t vm_key, uint64_t addr,
+                                          uint64_t size)
 {
    (void)vm_key, (void)addr, (void)size;
-   return true;
+   return false;
+}
+
+enum agx_d3dkmt_proc_bootstrap_release_state
+agx_d3dkmt_proc_bootstrap_release(uint64_t vm_key, uint64_t addr, uint64_t size)
+{
+   (void)vm_key, (void)addr, (void)size;
+   return AGX_D3DKMT_PROC_BOOT_RELEASE_CALLER_UNBIND;
 }
 
 void

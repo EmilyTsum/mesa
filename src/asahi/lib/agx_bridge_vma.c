@@ -749,23 +749,16 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
    if (a == NULL) {
       uint64_t vm_key = agx_d3dkmt_device_vm_key(dev);
       if (vm_key != 0) {
-         bool need_bind = agx_d3dkmt_proc_bootstrap_acquire(
-            vm_key, addr, size_B, bind_flags);
-         /* Always bind our own live BO into the shared process TTBR0 even if
-          * another DLL/device previously acquired the same fixed VA: if that
-          * earlier device closes and destroys its BO, VidMm would otherwise
-          * unmap this VA out from under us (leaving 0x100_0000_0000 / USC base
-          * or 0x10_0000_0000 unmapped). Try a direct replacing bind; cycle
-          * through unbind+bind if needed. */
-         int ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
-         if (ret != 0 && !need_bind) {
-            (void)agx_bo_bind(dev, NULL, addr, size_B, 0,
-                              DRM_ASAHI_BIND_UNBIND);
-            ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
-         }
-         if (ret != 0) {
-            agx_d3dkmt_proc_bootstrap_release(vm_key, addr, size_B);
-            return ret;
+         enum agx_d3dkmt_proc_bootstrap_state st =
+            agx_d3dkmt_proc_bootstrap_acquire(dev, bo, vm_key, addr, size_B,
+                                              bo_offset, bind_flags);
+         if (st == AGX_D3DKMT_PROC_BOOT_BIND_CALLER) {
+            int ret = agx_bo_bind(dev, bo, addr, size_B, bo_offset, bind_flags);
+            if (ret != 0) {
+               (void)agx_d3dkmt_proc_bootstrap_release(vm_key, addr, size_B);
+               return ret;
+            }
+            agx_d3dkmt_proc_bootstrap_commit(vm_key, addr, size_B);
          }
          AcquireSRWLockExclusive(&g_standalone_boot_lock);
          for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
@@ -855,6 +848,23 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return 0;
    }
    if (claim == AGX_BRIDGE_BOOTSTRAP_CLAIM_DEFERRED) {
+      a->bootstrap_callback = dev;
+      ReleaseSRWLockExclusive(&a->lock);
+      const bool externally_held =
+         agx_d3dkmt_proc_bootstrap_is_holder_owned(a->vm_key, addr, size_B);
+      AcquireSRWLockExclusive(&a->lock);
+      a->bootstrap_callback = NULL;
+      if (externally_held) {
+         agx_bridge_valog(
+            "BOOTSTRAP DEFER-HELD vm=0x%016llx kind=%s addr=0x%llx size=0x%llx "
+            "flags=0x%x dev=%p rt=%p claimants=%u",
+            (unsigned long long)a->vm_key, label != NULL ? label : "unknown",
+            (unsigned long long)addr, (unsigned long long)size_B, bind_flags,
+            (void *)dev, rt,
+            agx_bridge_bootstrap_claimant_count(&a->bootstrap, addr, size_B));
+         bootstrap_end(a);
+         return 0;
+      }
       /* Refresh the shared process TTBR0 mapping with this newly created live
        * device's resident backing even while an earlier sibling (e.g. a
        * TDR-removed DWM device waiting for teardown) still holds a claim.
@@ -886,18 +896,33 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
       return 0;
    }
 
-   bool need_proc_bind = agx_d3dkmt_proc_bootstrap_acquire(
-      a->vm_key, addr, size_B, bind_flags);
+   a->bootstrap_callback = dev;
+   ReleaseSRWLockExclusive(&a->lock);
+   enum agx_d3dkmt_proc_bootstrap_state proc_state =
+      agx_d3dkmt_proc_bootstrap_acquire(dev, bo, a->vm_key, addr, size_B,
+                                        bo_offset, bind_flags);
+   AcquireSRWLockExclusive(&a->lock);
+   a->bootstrap_callback = NULL;
+
+   if (proc_state == AGX_D3DKMT_PROC_BOOT_HELD) {
+      agx_bridge_valog(
+         "BOOTSTRAP SHARED-HOLD vm=0x%016llx kind=%s addr=0x%llx size=0x%llx "
+         "flags=0x%x dev=%p rt=%p",
+         (unsigned long long)a->vm_key, label != NULL ? label : "unknown",
+         (unsigned long long)addr, (unsigned long long)size_B, bind_flags,
+         (void *)dev, rt);
+      bootstrap_end(a);
+      return 0;
+   }
+
    int ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
                                      bind_flags);
-   if (ret != 0 && !need_proc_bind) {
-      (void)bootstrap_bind_unlocked(a, dev, NULL, addr, size_B, 0,
-                                    DRM_ASAHI_BIND_UNBIND);
-      ret = bootstrap_bind_unlocked(a, dev, bo, addr, size_B, bo_offset,
-                                    bind_flags);
-   }
    if (ret != 0) {
-      agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size_B);
+      a->bootstrap_callback = dev;
+      ReleaseSRWLockExclusive(&a->lock);
+      (void)agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size_B);
+      AcquireSRWLockExclusive(&a->lock);
+      a->bootstrap_callback = NULL;
       struct agx_bridge_bootstrap_claimant unused;
       (void)agx_bridge_bootstrap_release(&a->bootstrap, dev, addr, size_B,
                                          &unused);
@@ -908,6 +933,11 @@ agx_bridge_vma_bootstrap_bind(struct agx_device *dev, struct agx_bo *bo,
          (unsigned long long)addr, (unsigned long long)size_B, (void *)dev, rt,
          (unsigned long long)bo->uapi_handle, ret, errno);
    } else {
+      a->bootstrap_callback = dev;
+      ReleaseSRWLockExclusive(&a->lock);
+      agx_d3dkmt_proc_bootstrap_commit(a->vm_key, addr, size_B);
+      AcquireSRWLockExclusive(&a->lock);
+      a->bootstrap_callback = NULL;
       agx_bridge_valog(
          "BOOTSTRAP BIND vm=0x%016llx kind=%s addr=0x%llx size=0x%llx "
          "flags=0x%x dev=%p rt=%p alloc=0x%llx",
@@ -926,7 +956,6 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
    if (a == NULL) {
       for (;;) {
          struct agx_standalone_boot_rec rec = {0};
-         struct agx_standalone_boot_rec succ = {0};
          AcquireSRWLockExclusive(&g_standalone_boot_lock);
          for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
             if (g_standalone_boot[i].in_use && g_standalone_boot[i].dev == dev) {
@@ -935,35 +964,12 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
                break;
             }
          }
-         if (rec.in_use) {
-            for (unsigned i = 0; i < AGX_STANDALONE_BOOT_MAX; ++i) {
-               if (g_standalone_boot[i].in_use &&
-                   g_standalone_boot[i].vm_key == rec.vm_key &&
-                   g_standalone_boot[i].addr == rec.addr &&
-                   g_standalone_boot[i].size == rec.size) {
-                  succ = g_standalone_boot[i];
-                  break;
-               }
-            }
-         }
          ReleaseSRWLockExclusive(&g_standalone_boot_lock);
          if (!rec.in_use)
             break;
-         bool last = agx_d3dkmt_proc_bootstrap_release(rec.vm_key, rec.addr,
-                                                       rec.size);
-         if (succ.in_use && succ.dev != NULL && succ.bo != NULL) {
-            /* Hand over the shared TTBR0 PTE to a surviving sibling device
-             * BEFORE our allocation is destroyed (which would otherwise let
-             * VidMm unmap the VA out from under the live sibling). */
-            int hret = agx_bo_bind(succ.dev, succ.bo, succ.addr, succ.size,
-                                   succ.bo_offset, succ.bind_flags);
-            if (hret != 0) {
-               (void)agx_bo_bind(succ.dev, NULL, succ.addr, succ.size, 0,
-                                 DRM_ASAHI_BIND_UNBIND);
-               (void)agx_bo_bind(succ.dev, succ.bo, succ.addr, succ.size,
-                                 succ.bo_offset, succ.bind_flags);
-            }
-         } else if (last) {
+         enum agx_d3dkmt_proc_bootstrap_release_state rel_state =
+            agx_d3dkmt_proc_bootstrap_release(rec.vm_key, rec.addr, rec.size);
+         if (rel_state == AGX_D3DKMT_PROC_BOOT_RELEASE_CALLER_UNBIND) {
             (void)agx_bo_bind(dev, NULL, rec.addr, rec.size, 0,
                               DRM_ASAHI_BIND_UNBIND);
          }
@@ -992,14 +998,20 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_NOT_FOUND:
          break; /* dev has no stake in this alias */
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_DEFERRED: {
-         /* If this retiring deferred claimant refreshed the shared TTBR0 PTE
-          * with its own BO, hand the PTE back to the surviving owner before
-          * destroying our BO. Ignore errors if the owner is already TDR-lost. */
+         /* Snapshot surviving owner before temporarily releasing a->lock. */
          struct agx_device *odev =
             (struct agx_device *)(uintptr_t)(const char *)m->owner;
          struct agx_bo *obo =
             (struct agx_bo *)(uintptr_t)(const char *)m->owner_backing;
-         if (odev != NULL && odev != dev && obo != NULL) {
+         a->bootstrap_callback = dev;
+         ReleaseSRWLockExclusive(&a->lock);
+         const bool externally_held =
+            agx_d3dkmt_proc_bootstrap_is_holder_owned(a->vm_key, addr, size);
+         AcquireSRWLockExclusive(&a->lock);
+         a->bootstrap_callback = NULL;
+         /* Only hand back to our intra-DLL owner when the process-shared
+          * holder does not own the live PTE. */
+         if (!externally_held && odev != NULL && odev != dev && obo != NULL) {
             int hret = bootstrap_bind_unlocked(a, odev, obo, addr, size, 0, flags);
             if (hret != 0) {
                (void)bootstrap_bind_unlocked(a, odev, NULL, addr, size, 0,
@@ -1009,14 +1021,21 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
          }
          agx_bridge_valog(
             "BOOTSTRAP LEAVE vm=0x%016llx addr=0x%llx size=0x%llx dev=%p "
-            "(deferred claimant)",
+            "(deferred claimant%s)",
             (unsigned long long)a->vm_key, (unsigned long long)addr,
-            (unsigned long long)size, (void *)dev);
+            (unsigned long long)size, (void *)dev,
+            externally_held ? ", holder-owned" : "");
          break;
       }
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_LAST: {
          int ret = 0;
-         if (agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size)) {
+         a->bootstrap_callback = dev;
+         ReleaseSRWLockExclusive(&a->lock);
+         enum agx_d3dkmt_proc_bootstrap_release_state rel_state =
+            agx_d3dkmt_proc_bootstrap_release(a->vm_key, addr, size);
+         AcquireSRWLockExclusive(&a->lock);
+         a->bootstrap_callback = NULL;
+         if (rel_state == AGX_D3DKMT_PROC_BOOT_RELEASE_CALLER_UNBIND) {
             /* Do not poison the process arena if unbinding fails during
              * post-TDR teardown of a device-removed handle; any subsequent
              * live device will freshly map its own resident bootstrap BO. */
@@ -1025,13 +1044,28 @@ agx_bridge_vma_bootstrap_unbind_all(struct agx_device *dev)
          }
          agx_bridge_valog(
             "BOOTSTRAP UNBIND vm=0x%016llx addr=0x%llx size=0x%llx dev=%p "
-            "ret=%d errno=%d",
+            "state=%d ret=%d errno=%d",
             (unsigned long long)a->vm_key, (unsigned long long)addr,
-            (unsigned long long)size, (void *)dev, ret,
+            (unsigned long long)size, (void *)dev, (int)rel_state, ret,
             ret != 0 ? errno : 0);
          break;
       }
       case AGX_BRIDGE_BOOTSTRAP_RELEASE_HANDOVER: {
+         a->bootstrap_callback = dev;
+         ReleaseSRWLockExclusive(&a->lock);
+         const bool externally_held =
+            agx_d3dkmt_proc_bootstrap_is_holder_owned(a->vm_key, addr, size);
+         AcquireSRWLockExclusive(&a->lock);
+         a->bootstrap_callback = NULL;
+         if (externally_held) {
+            agx_bridge_valog(
+               "BOOTSTRAP HANDOVER-HELD vm=0x%016llx addr=0x%llx size=0x%llx "
+               "from=%p to=%p (holder-owned)",
+               (unsigned long long)a->vm_key, (unsigned long long)addr,
+               (unsigned long long)size, (void *)dev,
+               (const void *)successor.owner);
+            break;
+         }
          /* The departing owner's backing is about to be destroyed, which
           * unmaps its pages from the shared root. Replace the alias with a
           * live sibling's identical-shape backing FIRST. Try a direct
