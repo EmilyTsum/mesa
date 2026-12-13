@@ -111,6 +111,8 @@ bool hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep);
  * host accesses, non-NULL pNext, non-zero dependencyFlags, image barriers, and
  * queue-family ownership transfers. */
 bool hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep);
+bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
+                                             bool allow_all_commands);
 
 /* Whether a sync2 dependency only publishes transfer writes to non-transfer,
  * non-host GPU consumers (optionally batched with empty-source layout-init

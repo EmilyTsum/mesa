@@ -414,7 +414,8 @@ hk_dependency_is_pure_compute_ssbo(const VkDependencyInfo *dep)
 }
 
 bool
-hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
+                                        bool allow_all_commands)
 {
    if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0 ||
        dep->imageMemoryBarrierCount != 0)
@@ -427,8 +428,10 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
        (dep->bufferMemoryBarrierCount && !dep->pBufferMemoryBarriers))
       return false;
 
+   /* ALL_COMMANDS includes COMPUTE_SHADER and excludes HOST (Vulkan spec). */
    const VkPipelineStageFlags2 compute_stage =
-      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    /* Admitted alongside COMPUTE_SHADER_BIT when no graphics stream, transfer,
     * or AS build is open (!gfx_open && !as_build && !cdm_stream_has_images &&
     * !xfer_pending && !copy_pending && !imm_writes). Non-compute stages
@@ -462,7 +465,8 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
       VK_PIPELINE_STAGE_2_RESOLVE_BIT |
       VK_PIPELINE_STAGE_2_CLEAR_BIT |
       VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR |
-      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+      VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+      (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
    /* On chips with AGX_CAP_CDM_PURE_SSBO_WEAK (G17P, G16G
     * including AGX_QUIRK_NATIVE_PREAMBLE, 2-cluster G15S, G17G, G17S,
     * and G17C): same-VA compute
@@ -493,7 +497,10 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
       VK_ACCESS_2_TRANSFER_READ_BIT |
       VK_ACCESS_2_TRANSFER_WRITE_BIT |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
-      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      (allow_all_commands
+          ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT)
+          : 0);
 
    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &dep->pMemoryBarriers[i];
@@ -523,6 +530,12 @@ hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
    }
 
    return true;
+}
+
+bool
+hk_dependency_is_compute_stream_ssbo(const VkDependencyInfo *dep)
+{
+   return hk_dependency_is_compute_stream_ssbo_ex(dep, false);
 }
 
 static bool

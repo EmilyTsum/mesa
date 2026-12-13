@@ -1139,6 +1139,24 @@ test_agx3_war_and_layout_barrier_flushes(void)
       agx3_reset_cs_with_weak_barrier(&f);
       f.cmd.state.cs.cdm_stream_has_images = false;
       hk_CmdPipelineBarrier2(cb, &cs_mem_dep);
+      if (weak_ssbo_chip && !agx_chip_cdm_wide_visibility(f.dev.dev.chip)) {
+         assert(f.cs.strong_flush_end == NULL);
+         assert(f.cs.pending_ssbo_image_flush);
+      } else {
+         assert(f.cs.strong_flush_end == f.cs.current);
+      }
+
+      /* Explicit DESCRIPTOR_BUFFER_READ_BIT_EXT always flushes on every chip. */
+      VkMemoryBarrier2 cs_db_raw = cs_raw;
+      cs_db_raw.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+      const VkDependencyInfo cs_db_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &cs_db_raw,
+      };
+      agx3_reset_cs_with_weak_barrier(&f);
+      f.cmd.state.cs.cdm_stream_has_images = false;
+      hk_CmdPipelineBarrier2(cb, &cs_db_dep);
       assert(f.cs.strong_flush_end == f.cs.current);
 
       /* FULLCDMBARRIER override forces a strong flush. */
@@ -2151,6 +2169,90 @@ test_g17p_indirect_ssbo_weak_barrier(void)
    fixture_fini(&f);
 }
 
+static void
+test_agx3_all_commands_ssbo_narrowing(void)
+{
+   struct fixture f;
+   fixture_init(&f, AGX_CHIP_G17P, 16, 0);
+   f.dev.dev.params.num_clusters_total = 2;
+   f.dev.host_alias.dynamic = true;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   list_inithead(&f.cmd.control_streams);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   const VkMemoryBarrier2 ac_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   const VkDependencyInfo ac_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ac_mb,
+   };
+
+   /* 1. Non-host ALL_COMMANDS + MEMORY_RW stays weak on non-wide-vis G17P and
+    *    arms pending_ssbo_image_flush for image/texture/stream-end consumers. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_CmdPipelineBarrier2(cb, &ac_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.strong_flush_end == NULL);
+   assert(f.cs.pending_ssbo_image_flush);
+   assert(f.cs.app_dispatch_end == NULL);
+
+   /* Subsequent image/texture consumer materializes the strong flush. */
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.pending_ssbo_image_flush);
+
+   /* 2. Active VA aliasing (alias_live > 0) forces a memory-scoped flush. */
+   p_atomic_set(&f.dev.alias_live, 1);
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_CmdPipelineBarrier2(cb, &ac_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   p_atomic_set(&f.dev.alias_live, 0);
+
+   /* 3. HOST_READ forces an immediate strong flush (never narrowed). */
+   VkMemoryBarrier2 host_mb = ac_mb;
+   host_mb.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
+   host_mb.dstAccessMask |= VK_ACCESS_2_HOST_READ_BIT;
+   const VkDependencyInfo host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &host_mb,
+   };
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_CmdPipelineBarrier2(cb, &host_dep);
+   assert(f.cs.stats.flushes >= 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+
+   /* 4. Wide-visibility CDM firmware (G15G) stays conservative. */
+   fixture_init(&f, AGX_CHIP_G15G, 15, 0);
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   list_inithead(&f.cmd.control_streams);
+   cb = hk_cmd_buffer_to_handle(&f.cmd);
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_CmdPipelineBarrier2(cb, &ac_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -2173,6 +2275,7 @@ main(void)
    test_agx3_war_and_layout_barrier_flushes();
    test_agx3_defer_xfer_visibility_flush();
    test_g17p_indirect_ssbo_weak_barrier();
+   test_agx3_all_commands_ssbo_narrowing();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

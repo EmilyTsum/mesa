@@ -1727,6 +1727,18 @@ hk_g17p_defer_xfer_barrier_disabled(void)
 }
 
 static bool
+hk_g17p_all_commands_ssbo_weak_disabled(void)
+{
+   static int disabled = -1;
+   int v = p_atomic_read_relaxed(&disabled);
+   if (unlikely(v < 0)) {
+      v = debug_get_bool_option("HK_NO_ALL_COMMANDS_SSBO_WEAK", false) ? 1 : 0;
+      p_atomic_set(&disabled, v);
+   }
+   return v != 0;
+}
+
+static bool
 hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                 const VkDependencyInfo *info)
 {
@@ -2256,7 +2268,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       !cmd->copy_pending.batch.count &&
       (!cs || !cs->imm_writes.size) &&
       !hk_sync_xfer_pending(&cmd->sync) &&
-      hk_dependency_is_compute_stream_ssbo(pDependencyInfo);
+      hk_dependency_is_compute_stream_ssbo_ex(
+         pDependencyInfo,
+         !agx_chip_cdm_wide_visibility(dev->dev.chip) &&
+            !hk_g17p_all_commands_ssbo_weak_disabled());
    const bool weak_only =
       HK_PERF(dev, WEAKBARRIER) || no_cache_flush || pure_ssbo_weak;
    const bool xfer_forgets_to_gfx =

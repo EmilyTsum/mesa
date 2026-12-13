@@ -1179,6 +1179,46 @@ test_compute_stream_ssbo(void)
    dep.pImageMemoryBarriers = &ib;
    check("compute_stream_ssbo: image barrier present rejected",
          hk_dependency_is_compute_stream_ssbo(&dep), 0);
+
+   /* allow_all_commands admits ALL_COMMANDS + MEMORY_READ/MEMORY_WRITE while
+    * still rejecting HOST, DESCRIPTOR_BUFFER_READ_BIT_EXT, and image barriers. */
+   VkMemoryBarrier2 ac = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   VkDependencyInfo ac_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &ac,
+   };
+   check("compute_stream_ssbo_ex: ALL_COMMANDS+MEMORY_RW rejected by default",
+         hk_dependency_is_compute_stream_ssbo(&ac_dep), 0);
+   check("compute_stream_ssbo_ex: ALL_COMMANDS+MEMORY_RW admitted when enabled",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 1);
+
+   ac.dstStageMask =
+      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+   check("compute_stream_ssbo_ex: HOST stage still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   ac.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("compute_stream_ssbo_ex: HOST_READ still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
+   check("compute_stream_ssbo_ex: DESCRIPTOR_BUFFER_READ still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
+
+   ac.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   ac_dep.imageMemoryBarrierCount = 1;
+   ac_dep.pImageMemoryBarriers = &ib;
+   check("compute_stream_ssbo_ex: image barrier still rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&ac_dep, true), 0);
 }
 
 static void
