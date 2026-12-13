@@ -2522,7 +2522,7 @@ agx_primary_write_covers(const struct agx_primary_write_set *s,
 }
 
 static void
-agx_cpu_read_range_add(struct agx_primary_write_range *ranges,
+agx_cpu_read_range_add(struct agx_cpu_read_range *ranges,
                        uint32_t *count, uint32_t cap,
                        uint64_t start, uint64_t size)
 {
@@ -2555,7 +2555,13 @@ agx_cpu_read_range_add(struct agx_primary_write_range *ranges,
       return;
    memmove(&ranges[first + 1], &ranges[last],
            (size_t)(*count - last) * sizeof(ranges[0]));
-   ranges[first] = (struct agx_primary_write_range){start, end - start};
+   ranges[first] = (struct agx_cpu_read_range){
+      .address = start,
+      .size = end - start,
+      .bo_va = start,
+      .bo_end = end,
+      .explicit_sync = false,
+   };
    *count = *count - (last - first) + 1u;
 }
 
@@ -2591,7 +2597,7 @@ agx_try_add_nonprimary_write(struct agx_primary_write_set *writes,
 }
 
 static void
-agx_try_add_cpu_read_bo(struct agx_primary_write_range *ranges,
+agx_try_add_cpu_read_bo(struct agx_cpu_read_range *ranges,
                         uint32_t *count, uint32_t cap,
                         const struct agx_primary_write_set *writes,
                         struct agx_bo *bo)
@@ -2724,7 +2730,7 @@ static void
 agx_win_collect_shadow_io(struct agx_context *ctx, struct agx_batch *batch,
                           bool has_compute, bool has_render,
                           struct agx_primary_write_set *primary_writes,
-                          struct agx_primary_write_range *cpu_reads,
+                          struct agx_cpu_read_range *cpu_reads,
                           uint32_t *cpu_read_count, uint32_t cpu_read_cap)
 {
    struct agx_screen *screen = agx_screen(ctx->base.screen);
@@ -2886,7 +2892,7 @@ agx_batch_submit(struct agx_context *ctx, struct agx_batch *batch,
       !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
-   struct agx_primary_write_range cpu_reads[128];
+   struct agx_cpu_read_range cpu_reads[128];
    uint32_t cpu_read_count = 0;
    if (dev->primary_write_contract) {
       primary_writes.observed = true;
@@ -4076,7 +4082,7 @@ agx_submit_pending(struct agx_context *ctx)
       !(dev->debug & (AGX_DBG_TRACE | AGX_DBG_SYNC | AGX_DBG_SCRATCH));
    struct agx_primary_write_set primary_writes = {0};
    struct agx_primary_write_set primary_reads = {0};
-   struct agx_primary_write_range cpu_reads[128];
+   struct agx_cpu_read_range cpu_reads[128];
    uint32_t cpu_read_count = 0;
    if (dev->primary_write_contract) {
       primary_writes.observed = true;
