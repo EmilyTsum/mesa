@@ -123,6 +123,10 @@ static const GUID AURORA_DXVA_HEVC_VLD_MAIN10 = {
 static const GUID AURORA_DXVA_VP9_VLD_PROFILE0 = {
    0x463707f8, 0xa1d0, 0x4585, { 0x87, 0x6d, 0x83, 0xaa, 0x6d, 0x60, 0xb8, 0x9e }
 };
+/* {a4c749ef-6ecf-48aa-8448-50a7a1165ff7} D3D11_DECODER_PROFILE_VP9_VLD_10BIT_PROFILE2 */
+static const GUID AURORA_DXVA_VP9_VLD_10BIT_PROFILE2 = {
+   0xa4c749ef, 0x6ecf, 0x48aa, { 0x84, 0x48, 0x50, 0xa7, 0xa1, 0x16, 0x5f, 0xf7 }
+};
 /* {b8be4ccb-cf53-46ba-8d59-d6b8a6da5d2a} D3D11_DECODER_PROFILE_AV1_VLD_PROFILE0 */
 static const GUID AURORA_DXVA_AV1_VLD_PROFILE0 = {
    0xb8be4ccb, 0xcf53, 0x46ba, { 0x8d, 0x59, 0xd6, 0xb8, 0xa6, 0xda, 0x5d, 0x2a }
@@ -698,6 +702,15 @@ typedef struct _AURORA_DXVA_Status_HEVC {
    USHORT wNumMbsAffected;
 } AURORA_DXVA_Status_HEVC;
 
+typedef struct _AURORA_DXVA_Status_VPx {
+   UINT StatusReportFeedbackNumber;
+   AURORA_DXVA_PicEntry_VPx CurrPic;
+   UCHAR bBufType;
+   UCHAR bStatus;
+   UCHAR bReserved8Bits;
+   USHORT wNumMbsAffected;
+} AURORA_DXVA_Status_VPx;
+
 typedef struct _AURORA_DXVA_Tile_AV1 {
    UINT DataOffset;
    UINT DataSize;
@@ -712,3 +725,4 @@ typedef struct _AURORA_DXVA_Tile_AV1 {
 
 _Static_assert(sizeof(AURORA_DXVA_Status_H264) == 12, "DXVA_Status_H264 size");
 _Static_assert(sizeof(AURORA_DXVA_Status_HEVC) == 8, "DXVA_Status_HEVC size");
+_Static_assert(sizeof(AURORA_DXVA_Status_VPx) == 10, "DXVA_Status_VPx size");
