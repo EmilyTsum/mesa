@@ -2321,6 +2321,14 @@ struct hk_cs {
     * before the first non-upload dispatch or at stream close. */
    bool pending_xfer_visibility_flush;
 
+   /* AGX3 CDM: set alongside pending_xfer_visibility_flush when a transfer
+    * barrier carried TRANSFER/ALL_COMMANDS/MEMORY_RW accesses (keeping the
+    * weak 0x60000160 ordering barrier without overlap). Only coherent
+    * global-store transfers (xfer_global_store_recording) may proceed before
+    * materializing the strong flush; PBE transfers, texture consumers, app
+    * compute dispatches, and stream close flush immediately. */
+   bool pending_xfer_requires_global_store;
+
    /* AGX3 CDM: the value of current just after a strong flush that also has
     * memory scope (AGX3_CDM_BARRIER_FLUSH_MEMORY): on G17P and M5 the
     * flushes hk_cdm_visibility_flush() asks for, and on M5 also the driver's
@@ -3198,6 +3206,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
+      a->pending_xfer_requires_global_store = false;
    } else {
       void *link_end =
          hk_cmd_buffer_emit_cs_jump(a->cmd, a->current, b->addr, false);
@@ -3216,6 +3225,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_ssbo_image_flush = false;
       a->has_unflushed_xfer_write = false;
       a->pending_xfer_visibility_flush = false;
+      a->pending_xfer_requires_global_store = false;
    }
 
    a->alias_sites += b->alias_sites;
@@ -3737,6 +3747,7 @@ struct hk_cmd_buffer {
       /* Scoped around pure Buffer->Image transfer uploads so consecutive
        * independent uploads can skip a deferred TRANSFER -> non-TRANSFER flush. */
       bool xfer_upload_recording;
+      bool xfer_global_store_recording;
 
       /* Render stream holding unstamped inline occlusion availability records
        * (cs->oq_pending). Cleared by hk_flush_oq_pending() or

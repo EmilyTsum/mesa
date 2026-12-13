@@ -4917,11 +4917,15 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
    if (!count)
       return;
 
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+
    /* A lone region needs no table. */
    if (count == 1) {
       const struct hk_copy_region *r = &cmd->copy_regions[0];
       vk_meta_copy_buffer_addresses(&cmd->vk, &dev->meta, r->src, r->dst,
                                     r->size);
+      cmd->state.xfer_global_store_recording = was_global_store;
       return;
    }
 
@@ -4934,6 +4938,7 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
       .count = count,
    };
    if (unlikely(!push.regions)) {
+      cmd->state.xfer_global_store_recording = was_global_store;
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
    }
@@ -4942,6 +4947,7 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
    VkPipeline pipeline;
    VkResult result = get_copy_batch_pipeline(dev, &key, &layout, &pipeline);
    if (unlikely(result != VK_SUCCESS)) {
+      cmd->state.xfer_global_store_recording = was_global_store;
       vk_command_buffer_set_error(&cmd->vk, result);
       return;
    }
@@ -4953,6 +4959,7 @@ hk_copy_batch_flush(struct hk_cmd_buffer *cmd, struct hk_copy_batch *batch)
    disp->CmdPushConstants(command_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT,
                           0, sizeof(push), &push);
    disp->CmdDispatch(command_buffer, groups, 1, 1);
+   cmd->state.xfer_global_store_recording = was_global_store;
 }
 
 static inline bool
@@ -5328,6 +5335,9 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
    if (agx_chip_agx3_path(dev->dev.chip)) {
       VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
       VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      if (!src_buffer->sparse_map)
+         cmd->state.xfer_upload_recording = true;
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       struct hk_copy_batch batch = {0};
@@ -5369,6 +5379,7 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       }
       hk_copy_batch_flush(cmd, &batch);
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
       return;
    }
 
@@ -6195,8 +6206,11 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                           sizeof(*push), push);
    const bool was_meta_overlap = cmd->state.meta_overlap;
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
    cmd->state.meta_overlap = true;
+   cmd->state.xfer_global_store_recording = true;
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
+   cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
 }
 
@@ -6252,9 +6266,13 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
    /* Transfer regions, mips, and layers without an intervening pipeline
     * barrier are disjoint under Vulkan synchronization rules, so consecutive
     * raw image copies can overlap on AGX3 CDM. */
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   if (cmd->state.xfer_upload_recording)
+      cmd->state.xfer_global_store_recording = true;
    libagx_copy_image_struct(
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
+   cmd->state.xfer_global_store_recording = was_global_store;
 }
 
 static void
@@ -9762,17 +9780,24 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
          vk_buffer_range(&buffer->vk, dstOffset, dstRange) & ~(VkDeviceSize)3;
       uint64_t address =
          vk_meta_buffer_address(&dev->vk, dstBuffer, dstOffset, dstRange);
+      const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+      cmd->state.xfer_upload_recording = true;
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       if (size)
          hk_meta_reserve_compute_attachment(cmd, address, size);
       struct hk_native_pbe_descriptor pbe;
       if (hk_g17p_buffer_pbe_supported(dev, buffer, address, dstOffset,
-                                       size, HK_G17P_FILL_PBE_MIN_SIZE, &pbe))
+                                       size, HK_G17P_FILL_PBE_MIN_SIZE, &pbe)) {
          hk_g17p_fill_buffer_pbe(cmd, dstBuffer, dstOffset, size, data, &pbe);
-      else
+      } else {
+         const bool was_global_store = cmd->state.xfer_global_store_recording;
+         cmd->state.xfer_global_store_recording = true;
          vk_meta_fill_buffer_addr(&cmd->vk, &dev->meta, address, size, data);
+         cmd->state.xfer_global_store_recording = was_global_store;
+      }
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      cmd->state.xfer_upload_recording = was_xfer_upload;
       if (size && cmd->current_cs.cs) {
          hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
                                    address, size);
@@ -10114,10 +10139,13 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
    /* As hk_CmdCopyBuffer2() would for one call writing every destination. */
    hk_sync_xfer_begin_dst(cmd, pending.batch.dst_lo, pending.batch.dst_hi,
                           pending.device_address);
+   const bool was_xfer_upload = cmd->state.xfer_upload_recording;
+   cmd->state.xfer_upload_recording = true;
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    hk_copy_batch_flush(cmd, &pending.batch);
    hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+   cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
    if (pending.crossed_barrier) {
