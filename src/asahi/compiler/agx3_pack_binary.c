@@ -19741,8 +19741,25 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
 
          /* AGX3C (including G18G via agx3_transcode) encodes 16-bit and 32-bit
           * float compare-selects with 8-bit integer select immediates (and
-          * optional minifloat compare immediates) via
+          * optional minifloat compare immediates or, for 16-bit results with
+          * 32-bit comparands, a 32-bit aligned uniform comparand) via
           * agx3_alu_fcmp_select{16,32}_gpu1(). */
+         const bool fsel16_u0 =
+            enc == AGX_ISA_ENCODING_AGX3C && !ctx->is_preamble &&
+            I->op == AGX_OPCODE_FCMPSEL &&
+            I->nr_dests == 1 && I->nr_srcs == 4 &&
+            agx3_half_reg(I->dest[0]) && agx3_vary_reg32(I->src[1]) &&
+            I->src[0].type == AGX_INDEX_UNIFORM &&
+            I->src[0].size == AGX_SIZE_32 &&
+            !(I->src[0].value & 1) && I->src[0].value < 512;
+         const bool fsel16_u1 =
+            enc == AGX_ISA_ENCODING_AGX3C && !ctx->is_preamble &&
+            I->op == AGX_OPCODE_FCMPSEL &&
+            I->nr_dests == 1 && I->nr_srcs == 4 &&
+            agx3_half_reg(I->dest[0]) && agx3_vary_reg32(I->src[0]) &&
+            I->src[1].type == AGX_INDEX_UNIFORM &&
+            I->src[1].size == AGX_SIZE_32 &&
+            !(I->src[1].value & 1) && I->src[1].value < 512;
          if (enc == AGX_ISA_ENCODING_AGX3C &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->nr_dests == 1 && I->nr_srcs == 4 && !I->saturate &&
@@ -19751,14 +19768,17 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
              agx_channels(I->dest[0]) == 1 &&
              (((agx3_vary_reg32(I->src[0]) || agx3_half_reg(I->src[0])) &&
                (agx3_vary_reg32(I->src[1]) || agx3_half_reg(I->src[1]) ||
+                fsel16_u1 ||
                 (I->src[1].type == AGX_INDEX_IMMEDIATE && I->src[1].value <= 255))) ||
-              (I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value <= 255 &&
+              ((fsel16_u0 ||
+                (I->src[0].type == AGX_INDEX_IMMEDIATE && I->src[0].value <= 255)) &&
                (agx3_vary_reg32(I->src[1]) || agx3_half_reg(I->src[1])))) &&
              ((I->src[2].type == AGX_INDEX_IMMEDIATE && I->src[2].value <= UINT8_MAX) ||
               (agx3_half_reg(I->dest[0]) && agx3_half_reg(I->src[2]))) &&
              ((I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value <= UINT8_MAX) ||
               (agx3_half_reg(I->dest[0]) && agx3_half_reg(I->src[3])))) {
-            const bool reverse = I->src[0].type == AGX_INDEX_IMMEDIATE;
+            const bool reverse = I->src[0].type == AGX_INDEX_IMMEDIATE ||
+                                 I->src[0].type == AGX_INDEX_UNIFORM;
             const agx_index cmp[2] = {I->src[reverse ? 1 : 0],
                                       I->src[reverse ? 0 : 1]};
             unsigned condition = I->fcond;
@@ -19785,10 +19805,14 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                .cmp0 = cmp[0].value, .cmp1 = cmp[1].value,
                .cmp0_16 = cmp[0].size == AGX_SIZE_16,
                .cmp1_16 = cmp[1].type != AGX_INDEX_IMMEDIATE &&
+                          cmp[1].type != AGX_INDEX_UNIFORM &&
                           cmp[1].size == AGX_SIZE_16,
                .cmp1_immediate = cmp[1].type == AGX_INDEX_IMMEDIATE,
+               .cmp1_uniform = cmp[1].type == AGX_INDEX_UNIFORM,
                .cmp0_hint = agx3_post_ra_hint(cmp[0]),
-               .cmp1_hint = agx3_post_ra_hint(cmp[1]),
+               .cmp1_hint = cmp[1].type == AGX_INDEX_UNIFORM
+                               ? AGX3_ALU_HINT_NONE
+                               : agx3_post_ra_hint(cmp[1]),
                .sel_immediate = {
                   I->src[swap ? 3 : 2].type == AGX_INDEX_IMMEDIATE,
                   I->src[swap ? 2 : 3].type == AGX_INDEX_IMMEDIATE,

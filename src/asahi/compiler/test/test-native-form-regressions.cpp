@@ -8604,8 +8604,15 @@ TEST(NativeForms, Agx3MaterializeFcmpComparandReadsNoSelectSlots)
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      /* On AGX3C, plain minifloat comparands stay inline for fseli16, while a
+       * negated minifloat comparand still materializes on the shared FCMP path
+       * and must not inspect select slots. */
+      const bool neg_imm = target.encoding == AGX_ISA_ENCODING_AGX3C;
+      agx_index imm = agx_immediate_f(0.5f);
+      if (neg_imm)
+         imm = agx_neg(imm);
       agx_instr *cmp = agx_fcmp_to(b, agx_temp(b->shader, AGX_SIZE_16), x,
-                                   agx_immediate_f(0.5f), AGX_FCOND_LT, false);
+                                   imm, AGX_FCOND_LT, false);
       agx_unit_test(b, cmp->dest[0]);
 
       agx_materialize_agx3_alu_constants(b->shader);
@@ -8622,7 +8629,7 @@ TEST(NativeForms, Agx3MaterializeFcmpComparandReadsNoSelectSlots)
             def = I;
       }
       ASSERT_NE(def, nullptr);
-      EXPECT_EQ(def->imm, 0x3f000000u);
+      EXPECT_EQ(def->imm, neg_imm ? 0xbf000000u : 0x3f000000u);
       ralloc_free(mem);
    }
 }

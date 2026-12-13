@@ -7385,8 +7385,22 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
        * native zero/register encodings on both M5 and G18G. */
       if (I->op == AGX_OPCODE_FCMP && I->nr_srcs == 2) {
          agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         const bool can_keep_imm =
+            !g18g && I->dest[0].size == AGX_SIZE_16 &&
+            !(ctx->stage == MESA_SHADER_FRAGMENT &&
+              ctx->nir->info.fs.uses_discard) &&
+            !(I->src[0].type == AGX_INDEX_IMMEDIATE &&
+              I->src[1].type == AGX_INDEX_IMMEDIATE) &&
+            I->src[0].type != AGX_INDEX_UNIFORM &&
+            I->src[1].type != AGX_INDEX_UNIFORM &&
+            (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+             I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_GE ||
+             I->fcond == AGX_FCOND_LE || I->fcond == AGX_FCOND_LTN ||
+             I->fcond == AGX_FCOND_GTN);
          for (unsigned s = 0; s < 2; ++s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE && I->src[s].value != 0) {
+            if (I->src[s].type == AGX_INDEX_IMMEDIATE && I->src[s].value != 0 &&
+                !(can_keep_imm && !I->src[s].abs && !I->src[s].neg &&
+                  I->src[s].value <= UINT8_MAX)) {
                I->src[s] =
                   agx3c_materialize_minifloat(&b, I->src[s], AGX_SIZE_32);
                progress = true;
@@ -8310,6 +8324,14 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
 
    const bool c0_imm = I->src[0].type == AGX_INDEX_IMMEDIATE;
    const bool c1_imm = I->src[1].type == AGX_INDEX_IMMEDIATE;
+   const bool c0_uni = !ctx->is_preamble &&
+                       I->src[0].type == AGX_INDEX_UNIFORM &&
+                       I->src[0].size == AGX_SIZE_32 &&
+                       !(I->src[0].value & 1) && I->src[0].value < 512;
+   const bool c1_uni = !ctx->is_preamble &&
+                       I->src[1].type == AGX_INDEX_UNIFORM &&
+                       I->src[1].size == AGX_SIZE_32 &&
+                       !(I->src[1].value & 1) && I->src[1].value < 512;
    const bool c0_reg = (I->src[0].type == AGX_INDEX_NORMAL ||
                         I->src[0].type == AGX_INDEX_REGISTER) &&
                        (I->src[0].size == AGX_SIZE_32 ||
@@ -8318,8 +8340,11 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
                         I->src[1].type == AGX_INDEX_REGISTER) &&
                        (I->src[1].size == AGX_SIZE_32 ||
                         I->src[1].size == AGX_SIZE_16);
+   const bool c0_reg32 = c0_reg && I->src[0].size == AGX_SIZE_32;
+   const bool c1_reg32 = c1_reg && I->src[1].size == AGX_SIZE_32;
    if (!((c0_reg && (c1_reg || (c1_imm && I->src[1].value <= UINT8_MAX))) ||
-         (c0_imm && I->src[0].value <= UINT8_MAX && c1_reg)))
+         (c0_imm && I->src[0].value <= UINT8_MAX && c1_reg) ||
+         (c0_reg32 && c1_uni) || (c0_uni && c1_reg32)))
       return false;
 
    for (unsigned s = 2; s < 4; ++s) {
@@ -8341,7 +8366,7 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
       }
    }
 
-   const bool reverse = c0_imm;
+   const bool reverse = c0_imm || c0_uni;
    const agx_index cmp0 = I->src[reverse ? 1 : 0];
    const agx_index cmp1 = I->src[reverse ? 0 : 1];
    unsigned cond = I->fcond;
@@ -8366,18 +8391,23 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
    const agx_index sel0 = I->src[swap ? 3 : 2];
    const agx_index sel1 = I->src[swap ? 2 : 3];
    const struct agx3_fsel32_gpu1_desc d = {
-      .dest = 0,
+      .dest = 1,
       .cmp0 = 0,
       .cmp0_16 = cmp0.size == AGX_SIZE_16,
-      .cmp1 = cmp1.type == AGX_INDEX_IMMEDIATE ? cmp1.value : 0,
-      .cmp1_16 = cmp1.type != AGX_INDEX_IMMEDIATE && cmp1.size == AGX_SIZE_16,
+      .cmp1 = (cmp1.type == AGX_INDEX_IMMEDIATE ||
+               cmp1.type == AGX_INDEX_UNIFORM) ? cmp1.value : 0,
+      .cmp1_16 = cmp1.type != AGX_INDEX_IMMEDIATE &&
+                 cmp1.type != AGX_INDEX_UNIFORM &&
+                 cmp1.size == AGX_SIZE_16,
       .cmp1_immediate = cmp1.type == AGX_INDEX_IMMEDIATE,
+      .cmp1_uniform = cmp1.type == AGX_INDEX_UNIFORM,
       .sel_immediate = {sel0.type == AGX_INDEX_IMMEDIATE,
                         sel1.type == AGX_INDEX_IMMEDIATE},
       .sel_integer = true,
-      .sel = {sel0.type == AGX_INDEX_IMMEDIATE ? sel0.value : 0,
-              sel1.type == AGX_INDEX_IMMEDIATE ? sel1.value : 0},
+      .sel = {sel0.type == AGX_INDEX_IMMEDIATE ? sel0.value : 1,
+              sel1.type == AGX_INDEX_IMMEDIATE ? sel1.value : 1},
       .condition = cond,
+      .wait_mask = 0xff,
    };
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
    return agx3_alu_fcmp_select16_gpu1(&d, bytes, &len);
@@ -9118,8 +9148,24 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                I->src[s ^ 1].type == AGX_INDEX_UNIFORM &&
                agx_is_equiv(I->src[0], I->src[2]) &&
                agx_is_equiv(I->src[1], I->src[3]);
+            const bool agx3c_fcmp_imm_ok =
+               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+               !ctx->key->dev.emit_agx3d &&
+               I->op == AGX_OPCODE_FCMP && I->nr_srcs == 2 &&
+               I->dest[0].size == AGX_SIZE_16 &&
+               !(ctx->stage == MESA_SHADER_FRAGMENT &&
+                 ctx->nir->info.fs.uses_discard) &&
+               I->src[s ^ 1].type != AGX_INDEX_IMMEDIATE &&
+               I->src[s ^ 1].type != AGX_INDEX_UNIFORM &&
+               !src.abs && !src.neg && src.value <= UINT8_MAX &&
+               (I->fcond == AGX_FCOND_EQ || I->fcond == AGX_FCOND_LT ||
+                I->fcond == AGX_FCOND_GT || I->fcond == AGX_FCOND_GE ||
+                I->fcond == AGX_FCOND_LE || I->fcond == AGX_FCOND_LTN ||
+                I->fcond == AGX_FCOND_GTN);
             if (src.type != AGX_INDEX_IMMEDIATE ||
-                (src.value == 0 && !tied_uniform_minmax))
+                (src.value == 0 && !tied_uniform_minmax) ||
+                agx3c_fsel16_imm_encodable(ctx, I) ||
+                agx3c_fcmp_imm_ok)
                continue;
 
             float value = agx_minifloat_decode(src.value);
@@ -9654,10 +9700,12 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       }
 
       /* Motion-blur loop bounds compare a highp value against a minifloat and
-       * select a half-register boolean or a raw 16-bit immediate. Neither
-       * mixed axis is grounded together, so materialize both constants and
-       * use the general four-register half FSEL. */
+       * select a half-register boolean or a raw 16-bit immediate. On AGX3B
+       * neither mixed axis is grounded together, so materialize both constants
+       * and use the general four-register half FSEL; AGX3C fseli16 encodes
+       * them natively when agx3c_fsel16_imm_encodable() accepts the shape. */
       if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          !agx3c_fsel16_imm_encodable(ctx, I) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_16 && !I->saturate) {
          const bool compare_immediate_first =
@@ -10421,6 +10469,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
       else {
          agx_instr *mul = agx_fmul_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                                      agx_g17p_coerce_f32_src(b, s1));
+         mul->no_signed_zero = !nir_alu_instr_is_signed_zero_preserve(instr);
          mul->no_contraction = nir_alu_instr_no_contract(instr) ||
                                nir_alu_instr_is_exact(instr);
          return mul;
@@ -10436,6 +10485,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
          agx_instr *fma = agx_ffma_to(b, dst, agx_g17p_coerce_f32_src(b, s0),
                                      agx_g17p_coerce_f32_src(b, s1),
                                      agx_g17p_coerce_f32_src(b, s2));
+         fma->no_signed_zero = !nir_alu_instr_is_signed_zero_preserve(instr);
          fma->no_contraction = nir_alu_instr_no_contract(instr) ||
                                nir_alu_instr_is_exact(instr);
          return fma;

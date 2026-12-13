@@ -6882,11 +6882,15 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (!d || !out || !len || d->dest >= 256 || (d->wait_mask & ~0xffu) ||
-       d->cmp0_uniform || d->cmp1_uniform || d->sel_uniform[0] ||
-       d->sel_uniform[1] ||
+       d->cmp0_uniform || d->sel_uniform[0] || d->sel_uniform[1] ||
        (d->condition != 0 && d->condition != 1 && d->condition != 2 &&
         d->condition != 5 && d->condition != 6 &&
         !agx3_gpu1_tied_minmax(d, true)))
+      return false;
+
+   if (d->cmp1_uniform &&
+       (d->cmp0_16 || d->cmp1_16 || d->cmp1_immediate || d->cmp1 >= 512 ||
+        (d->cmp1 & 1) || d->cmp1_hint != AGX3_ALU_HINT_NONE))
       return false;
 
    const uint16_t src[4] = {d->cmp0, d->cmp1, d->sel[0], d->sel[1]};
@@ -6916,7 +6920,8 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
       return false;
    const bool half[4] = {d->cmp0_16, d->cmp1_16, true, true};
    for (unsigned i = 0; i < 4; ++i) {
-
+      if (i == 1 && d->cmp1_uniform)
+         continue;
       if (src[i] >= 256 || (!imm[i] && !half[i] && (src[i] & 1)) ||
           (unsigned)hints[i] > AGX3_ALU_HINT_CACHE ||
           (imm[i] && hints[i] != AGX3_ALU_HINT_NONE))
@@ -6925,14 +6930,14 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
 
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 1}, {23, 2}, {24, d->cmp0_16 ? 1 : 2},
-      {40, imm[1] ? 1 : 2}, {41, d->cmp1_16 ? 1 : 2},
+      {40, d->cmp1_uniform ? 3 : imm[1] ? 1 : 2}, {41, d->cmp1_16 ? 1 : 2},
       {57, imm[2] ? 1 : 2}, {58, 1},
       {71, imm[3] ? 1 : 2}, {72, 1},
       {76, 3}, {77, 75},
    };
    struct agx3_field_kv fields[23] = {
       {2, d->dest}, {11, d->dest_cache}, {16, src[0]},
-      {imm[1] ? 32 : 33, src[1]},
+      {d->cmp1_uniform ? 34 : imm[1] ? 32 : 33, src[1]},
       {imm[2] ? 49 : 50, src[2]},
       {imm[3] ? 63 : 64, src[3]},
       {86, d->condition},
