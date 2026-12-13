@@ -754,8 +754,14 @@ compile_vertex_list(struct gl_context *ctx)
                            PV_LAST, PV_LAST,
                            &pmode, &index_size, &new_count,
                            &trans_func);
-         if (new_count > 0)
-            trans_func(original_prims[i].start, new_count, tmp_indices);
+         if (!new_count)
+            continue;
+         if (idx + new_count > max_index_count) {
+            max_index_count = idx + new_count;
+            indices = (uint32_t*) realloc(indices, max_index_count * sizeof(uint32_t));
+            tmp_indices = realloc(tmp_indices, max_index_count * sizeof(uint32_t));
+         }
+         trans_func(original_prims[i].start, new_count, tmp_indices);
          vertex_count = new_count;
          mode = (GLubyte)pmode;
          converted_prim = true;

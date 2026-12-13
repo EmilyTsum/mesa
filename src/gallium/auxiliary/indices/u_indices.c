@@ -24,6 +24,7 @@
 
 #include "u_indices.h"
 #include "u_indices_priv.h"
+#include "util/u_prim.h"
 
 static void translate_byte_to_ushort( const void *in,
                                       unsigned start,
@@ -157,6 +158,9 @@ u_index_count_converted_indices(unsigned hw_mask, bool pv_matches, enum mesa_pri
 {
    if ((hw_mask & (1<<prim)) && pv_matches)
       return nr;
+
+   if (!u_trim_pipe_prim(prim, &nr))
+      return 0;
 
    switch (prim) {
    case MESA_PRIM_POINTS:
