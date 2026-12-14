@@ -343,6 +343,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
    if (!dev || !dev->hk_ready || !dev->vkt || !d ||
        d->ResourceType == D3D12DDI_RT_BUFFER)
       return false;
+   (void)is_shareable;
 
    VkImageCreateInfo ici;
    VkImageFormatListCreateInfo flist;
@@ -350,22 +351,24 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
    build_vk_image_ci(dev, d, is_primary, is_placed, num_castable, castable,
                      &ici, &flist, fmts, 32);
 
-   /* Match aurora_d3d12_bind_resource_vk: shareable optimal images carry the
-    * Aurora runtime resource marker so Borealis uses the same layout when
-    * computing requirements as when creating the bound VkImage. */
+   /* Match aurora_d3d12_bind_resource_vk: tag all non-linear D3D12 images with
+    * HK_AURORA_RUNTIME_RESOURCE_STYPE (0x7ff84159) so Borealis keeps them plain
+    * tiled. D3D12 legacy resources have no UNDEFINED initial layout and may be
+    * populated incrementally via partial subresource/box copies or scissored
+    * draws on ALLOWNOTZEROED WDDM memory, where Gen9 2D compression metadata
+    * would either stay uninitialized or be wiped on concurrent barrier paths. */
    VkBaseInStructure runtime_tag = {
       .sType = (VkStructureType)0x7ff84159u,
       .pNext = (const VkBaseInStructure *)ici.pNext,
    };
-   if (ici.tiling == VK_IMAGE_TILING_OPTIMAL && is_shareable)
+   if (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
       ici.pNext = &runtime_tag;
 
    VkImage tmp = VK_NULL_HANDLE;
    VkResult vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &tmp);
    if (vr != VK_SUCCESS && ici.tiling == VK_IMAGE_TILING_LINEAR) {
       ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-      if (is_shareable)
-         ici.pNext = &runtime_tag;
+      ici.pNext = &runtime_tag;
       vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &tmp);
    }
    if (vr != VK_SUCCESS || !tmp)
@@ -1288,15 +1291,15 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
          }
       }
 
-      /* Tag shareable non-linear D3D12 textures with the Aurora runtime
-       * resource marker (HK_AURORA_RUNTIME_RESOURCE_STYPE = 0x7ff84159) so
-       * Borealis keeps them plain tiled across creator/opener processes. */
+      /* Tag non-linear D3D12 textures with the Aurora runtime resource marker
+       * (HK_AURORA_RUNTIME_RESOURCE_STYPE = 0x7ff84159) so Borealis keeps them
+       * plain tiled (matching query_hk_image_mem_req and avoiding Gen9
+       * compression metadata hazards on incremental D3D12 uploads). */
       VkBaseInStructure runtime_tag = {
          .sType = (VkStructureType)0x7ff84159u,
          .pNext = (const VkBaseInStructure *)ici.pNext,
       };
-      if (ici.tiling == VK_IMAGE_TILING_OPTIMAL &&
-          (heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE))
+      if (ici.tiling == VK_IMAGE_TILING_OPTIMAL)
          ici.pNext = &runtime_tag;
 
       VkResult vr = VK_SUCCESS;
@@ -1304,8 +1307,7 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
          vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &res->vk_image);
       if (vr != VK_SUCCESS && ici.tiling == VK_IMAGE_TILING_LINEAR) {
          ici.tiling = VK_IMAGE_TILING_OPTIMAL;
-         if (heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE)
-            ici.pNext = &runtime_tag;
+         ici.pNext = &runtime_tag;
          vr = dev->vkt->CreateImage(dev->vk_device, &ici, NULL, &res->vk_image);
       }
       if (vr != VK_SUCCESS) {

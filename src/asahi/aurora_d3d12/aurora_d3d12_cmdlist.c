@@ -1433,9 +1433,13 @@ transition_image(struct aurora_d3d12_cmdlist *cmd,
    if (res_has_stencil_vk(res))
       aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
+   VkImageLayout old_layout = res->current_layout;
+   if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+      old_layout = VK_IMAGE_LAYOUT_GENERAL;
+
    VkPipelineStageFlags2 src_stage, dst_stage;
    VkAccessFlags2 src_access, dst_access;
-   vk_layout_to_stage_access(res->current_layout, true, &src_stage, &src_access);
+   vk_layout_to_stage_access(old_layout, true, &src_stage, &src_access);
    vk_layout_to_stage_access(new_layout, false, &dst_stage, &dst_access);
 
    VkImageMemoryBarrier2 imb = {
@@ -1444,7 +1448,7 @@ transition_image(struct aurora_d3d12_cmdlist *cmd,
       .srcAccessMask = src_access,
       .dstStageMask = dst_stage,
       .dstAccessMask = dst_access,
-      .oldLayout = res->current_layout,
+      .oldLayout = old_layout,
       .newLayout = new_layout,
       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -1486,8 +1490,66 @@ emit_full_memory_barrier(struct aurora_d3d12_cmdlist *cmd)
    cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
    cmd->uav_bar_src_for_compute = 0;
    cmd->uav_bar_src_for_gfx = 0;
-   cmd->pending_gfx_uav_write = false;
+   cmd->pending_gfx_uav_for_compute = false;
+   cmd->pending_gfx_uav_for_gfx = false;
    cmd->pending_compute_uav_write = false;
+}
+
+static void
+retire_pending_uav_writers(struct aurora_d3d12_cmdlist *cmd,
+                           VkPipelineStageFlags2 src_stage,
+                           VkAccessFlags2 src_access,
+                           VkPipelineStageFlags2 dst_stage,
+                           VkAccessFlags2 dst_access)
+{
+   bool covers_uav_write =
+      (src_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                     VK_ACCESS_2_SHADER_WRITE_BIT |
+                     VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0;
+   if (!covers_uav_write)
+      return;
+
+   bool dst_mem_rw =
+      (dst_access & VK_ACCESS_2_MEMORY_READ_BIT) &&
+      (dst_access & VK_ACCESS_2_MEMORY_WRITE_BIT);
+   bool dst_compute_rw =
+      dst_mem_rw ||
+      ((dst_access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                      VK_ACCESS_2_SHADER_WRITE_BIT)));
+   bool dst_gfx_rw =
+      dst_mem_rw ||
+      ((dst_access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                      VK_ACCESS_2_SHADER_WRITE_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_UNIFORM_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) &&
+       (dst_access & VK_ACCESS_2_INDEX_READ_BIT) &&
+       (dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT));
+
+   if (src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)) {
+      if (dst_compute_rw &&
+          (dst_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)))
+         cmd->pending_gfx_uav_for_compute = false;
+      if (dst_gfx_rw &&
+          ((dst_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) ||
+           ((dst_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &&
+            (dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT))))
+         cmd->pending_gfx_uav_for_gfx = false;
+   }
+   if (src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)) {
+      if (dst_compute_rw && dst_gfx_rw &&
+          (dst_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+         cmd->pending_compute_uav_write = false;
+   }
 }
 
 static void
@@ -1509,6 +1571,8 @@ flush_pending_uav_barrier_for_compute(struct aurora_d3d12_cmdlist *cmd)
       .pMemoryBarriers = &mb,
    };
    cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
    cmd->uav_bar_src_for_compute = 0;
 }
 
@@ -1521,8 +1585,12 @@ flush_pending_uav_barrier_for_gfx(struct aurora_d3d12_cmdlist *cmd)
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = cmd->uav_bar_src_for_gfx,
       .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
-      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_INDEX_READ_BIT |
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
                        VK_ACCESS_2_UNIFORM_READ_BIT,
@@ -1533,6 +1601,8 @@ flush_pending_uav_barrier_for_gfx(struct aurora_d3d12_cmdlist *cmd)
       .pMemoryBarriers = &mb,
    };
    cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
    cmd->uav_bar_src_for_gfx = 0;
 }
 
@@ -1558,6 +1628,8 @@ flush_pending_uav_barrier_all(struct aurora_d3d12_cmdlist *cmd)
       .pMemoryBarriers = &mb,
    };
    cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
    cmd->uav_bar_src_for_compute = 0;
    cmd->uav_bar_src_for_gfx = 0;
 }
@@ -3020,7 +3092,8 @@ flush_graphics_state_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       return;
 
    begin_render_pass_if_needed_vi(cmd, single_vi);
-   cmd->pending_gfx_uav_write = true;
+   cmd->pending_gfx_uav_for_compute = true;
+   cmd->pending_gfx_uav_for_gfx = true;
 
    uint32_t dirty = cmd->gfx_dirty;
 
@@ -3589,9 +3662,11 @@ reset_cmdlist_state(struct aurora_d3d12_cmdlist *cmd)
    cmd->rp_resolve_count = 0;
    cmd->copy_alias_count = 0;
    cmd->num_pending_clears = 0;
+   bool may_have_prior_gfx = (cmd->qclass != AURORA_QCLASS_COMPUTE);
    cmd->uav_bar_src_for_compute = 0;
    cmd->uav_bar_src_for_gfx = 0;
-   cmd->pending_gfx_uav_write = false;
+   cmd->pending_gfx_uav_for_compute = may_have_prior_gfx;
+   cmd->pending_gfx_uav_for_gfx = may_have_prior_gfx;
    cmd->pending_compute_uav_write = false;
    cmd->is_present_cmd = false;
    cmd->used_bindless_count = 0;
@@ -5605,12 +5680,17 @@ aurora_d3d12_ResourceBarrier(
          if (res && res->vk_image) {
             if (cmd->num_pending_clears > 0)
                flush_pending_clears_for_res(cmd, res);
+            bool is_ds = res_is_ds_vk(res);
+            VkImageLayout ol = d3d12_state_to_vk_layout(
+               b->Transition.StateBefore, is_ds);
+            if (ol == VK_IMAGE_LAYOUT_UNDEFINED)
+               ol = VK_IMAGE_LAYOUT_GENERAL;
             VkImageLayout nl = d3d12_state_to_vk_layout(
-               b->Transition.StateAfter, res_is_ds_vk(res));
+               b->Transition.StateAfter, is_ds);
             if (nl == VK_IMAGE_LAYOUT_UNDEFINED)
                nl = VK_IMAGE_LAYOUT_GENERAL;
             bool pure_rar =
-               (res->current_layout == nl) &&
+               (ol == nl) &&
                (nl != VK_IMAGE_LAYOUT_GENERAL) &&
                d3d12_state_is_read_only(b->Transition.StateBefore) &&
                d3d12_state_is_read_only(b->Transition.StateAfter);
@@ -5623,7 +5703,7 @@ aurora_d3d12_ResourceBarrier(
                                            &ss, &sa);
             d3d12_state_to_vk_stage_access(cmd, b->Transition.StateAfter, false,
                                            &ds, &da);
-            VkImageAspectFlags aspect = res_is_ds_vk(res)
+            VkImageAspectFlags aspect = is_ds
                                            ? VK_IMAGE_ASPECT_DEPTH_BIT
                                            : VK_IMAGE_ASPECT_COLOR_BIT;
             if (res_has_stencil_vk(res))
@@ -5646,7 +5726,7 @@ aurora_d3d12_ResourceBarrier(
                .srcAccessMask = sa,
                .dstStageMask = ds,
                .dstAccessMask = da,
-               .oldLayout = res->current_layout,
+               .oldLayout = ol,
                .newLayout = nl,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -5700,16 +5780,19 @@ aurora_d3d12_ResourceBarrier(
    if (has_uav_barrier && !need_mem_barrier && imb_cnt == 0) {
       if (cmd->in_render_pass) {
          end_render_pass_if_active(cmd);
-         cmd->pending_gfx_uav_write = true;
+         cmd->pending_gfx_uav_for_compute = true;
+         cmd->pending_gfx_uav_for_gfx = true;
       }
-      VkPipelineStageFlags2 uav_src =
-         (cmd->qclass == AURORA_QCLASS_COMPUTE)
-            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
-            : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-               VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
-      cmd->uav_bar_src_for_compute |= uav_src;
-      if (cmd->qclass != AURORA_QCLASS_COMPUTE)
-         cmd->uav_bar_src_for_gfx |= uav_src;
+      VkPipelineStageFlags2 uav_src_compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      if (cmd->qclass != AURORA_QCLASS_COMPUTE && cmd->pending_gfx_uav_for_compute)
+         uav_src_compute |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      cmd->uav_bar_src_for_compute |= uav_src_compute;
+      if (cmd->qclass != AURORA_QCLASS_COMPUTE) {
+         VkPipelineStageFlags2 uav_src_gfx = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+         if (cmd->pending_gfx_uav_for_gfx)
+            uav_src_gfx |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+         cmd->uav_bar_src_for_gfx |= uav_src_gfx;
+      }
       if (imbs != stack_imbs)
          free(imbs);
       cmd->has_commands = true;
@@ -5757,12 +5840,8 @@ aurora_d3d12_ResourceBarrier(
       };
       cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
       if (need_mem_barrier) {
-         if (mem_src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                              VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
-            cmd->pending_gfx_uav_write = false;
-         if (mem_src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
-            cmd->pending_compute_uav_write = false;
+         retire_pending_uav_writers(cmd, mem_src_stage, mem_src_access,
+                                    mem_dst_stage, mem_dst_access);
       }
       cmd->has_commands = true;
    }
@@ -5806,14 +5885,18 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
          if (res && res->vk_image) {
             if (cmd->num_pending_clears > 0)
                flush_pending_clears_for_res(cmd, res);
+            bool is_ds = res_is_ds_vk(res);
+            VkImageLayout ol = d3d12_barrier_layout_to_vk(
+               b->TextureBarrier.LayoutBefore, is_ds);
             VkImageLayout nl = d3d12_barrier_layout_to_vk(
-               b->TextureBarrier.LayoutAfter, res_is_ds_vk(res));
+               b->TextureBarrier.LayoutAfter, is_ds);
             if (nl == VK_IMAGE_LAYOUT_UNDEFINED)
                nl = VK_IMAGE_LAYOUT_GENERAL;
-            if (res->current_layout == nl && nl != VK_IMAGE_LAYOUT_GENERAL &&
+            if (ol == nl && ol != VK_IMAGE_LAYOUT_UNDEFINED &&
+                nl != VK_IMAGE_LAYOUT_GENERAL &&
                 sa == 0 && (da & AURORA_VK_WRITE_ACCESS_MASK) == 0)
                continue;
-            VkImageAspectFlags aspect = res_is_ds_vk(res)
+            VkImageAspectFlags aspect = is_ds
                                            ? VK_IMAGE_ASPECT_DEPTH_BIT
                                            : VK_IMAGE_ASPECT_COLOR_BIT;
             if (res_has_stencil_vk(res))
@@ -5835,7 +5918,7 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
                .srcAccessMask = sa,
                .dstStageMask = ds,
                .dstAccessMask = da,
-               .oldLayout = res->current_layout,
+               .oldLayout = ol,
                .newLayout = nl,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -5924,12 +6007,8 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
       };
       cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
       if (need_mem_barrier) {
-         if (mem_src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                              VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
-            cmd->pending_gfx_uav_write = false;
-         if (mem_src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-                              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT))
-            cmd->pending_compute_uav_write = false;
+         retire_pending_uav_writers(cmd, mem_src_stage, mem_src_access,
+                                    mem_dst_stage, mem_dst_access);
       }
       cmd->has_commands = true;
    }
@@ -6693,6 +6772,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
                return;
             }
 
+            if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+               end_render_pass_if_active(cmd);
+               flush_pending_uav_barrier_all(cmd);
+            }
             flush_graphics_state(cmd);
             begin_xfb_if_needed(cmd);
             info.arg_buffer = arg_res->vk_buffer;
@@ -6740,6 +6823,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       /* Indirect draws feed stream output like direct ones (test_vertex_id). */
       begin_xfb_if_needed(cmd);
@@ -6758,6 +6845,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       begin_xfb_if_needed(cmd);
       if (has_cnt && dev->vk_caps.draw_indirect_count) {
@@ -6805,6 +6896,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       if (has_cnt && dev->vk_caps.draw_indirect_count) {
          dev->vkt->CmdDrawMeshTasksIndirectCountEXT(

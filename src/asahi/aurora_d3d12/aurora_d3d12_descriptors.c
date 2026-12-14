@@ -137,15 +137,22 @@ heap_retire_bindless_view_locked(struct aurora_d3d12_device *dev,
       h->retired_view_cap = ncap;
    }
    struct aurora_d3d12_retired_view *ent = &h->retired_views[h->retired_view_count++];
+   memset(ent, 0, sizeof(*ent));
    ent->vr = old_vr;
    uint32_t tl_cnt = dev->retire_timeline_count;
    if (tl_cnt > ARRAY_SIZE(ent->seq))
       tl_cnt = ARRAY_SIZE(ent->seq);
    for (uint32_t t = 0; t < tl_cnt; t++) {
-      uint64_t st = __atomic_load_n(&dev->retire_timelines[t].seq_state,
-                                    __ATOMIC_SEQ_CST);
-      ent->seq[t] = (st >> AURORA_RETIRE_PREP_BITS) +
-                    (st & AURORA_RETIRE_PREP_MASK);
+      struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+      AcquireSRWLockExclusive(&tl->prep_lock);
+      if (tl->active_prep_count == 0u && tl->oom_active_preps == 0u) {
+         ent->seq[t] = tl->submitted_seq;
+         ent->wait_prep_id[t] = 0u;
+      } else {
+         ent->seq[t] = 0u;
+         ent->wait_prep_id[t] = tl->next_prep_id;
+      }
+      ReleaseSRWLockExclusive(&tl->prep_lock);
    }
    if (h->retired_view_count >= 256u && (h->retired_view_count & 255u) == 0u)
       *try_reclaim_out = true;
@@ -234,16 +241,44 @@ reclaim_retired_bindless_views(struct aurora_d3d12_device *dev,
       }
    }
    if (alive && h->retired_view_count > 0) {
+      uint64_t cur_submitted[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      uint64_t min_active[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      for (uint32_t t = 0; t < tl_cnt; t++) {
+         struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+         AcquireSRWLockExclusive(&tl->prep_lock);
+         cur_submitted[t] = tl->submitted_seq;
+         if (tl->oom_active_preps > 0u) {
+            min_active[t] = 0u;
+         } else if (tl->active_prep_count == 0u) {
+            min_active[t] = UINT64_MAX;
+         } else {
+            uint64_t m = tl->active_preps[0];
+            for (uint32_t k = 1u; k < tl->active_prep_count; k++) {
+               if (tl->active_preps[k] < m)
+                  m = tl->active_preps[k];
+            }
+            min_active[t] = m;
+         }
+         ReleaseSRWLockExclusive(&tl->prep_lock);
+      }
+
       if (have_sems) {
          uint32_t ready_cap = 0;
          uint32_t kept = 0;
          for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            struct aurora_d3d12_retired_view *ent = &h->retired_views[i];
             bool finished = true;
             for (uint32_t t = 0; t < tl_cnt; t++) {
-               if (h->retired_views[i].seq[t] > done[t]) {
-                  finished = false;
-                  break;
+               if (ent->wait_prep_id[t] != 0u) {
+                  if (min_active[t] > ent->wait_prep_id[t]) {
+                     ent->seq[t] = cur_submitted[t];
+                     ent->wait_prep_id[t] = 0u;
+                  } else {
+                     finished = false;
+                  }
                }
+               if (ent->wait_prep_id[t] == 0u && ent->seq[t] > done[t])
+                  finished = false;
             }
             if (finished) {
                if (ready_cnt == ready_cap) {
@@ -261,7 +296,7 @@ reclaim_retired_bindless_views(struct aurora_d3d12_device *dev,
                   ready = nr;
                   ready_cap = ncap;
                }
-               ready[ready_cnt++] = h->retired_views[i].vr;
+               ready[ready_cnt++] = ent->vr;
             } else {
                if (kept != i)
                   h->retired_views[kept] = h->retired_views[i];
@@ -269,16 +304,63 @@ reclaim_retired_bindless_views(struct aurora_d3d12_device *dev,
             }
          }
          h->retired_view_count = kept;
+      } else {
+         /* Even without timeline semaphores, resolve wait_prep_id barriers so
+          * only entries whose preparers have already submitted enter the
+          * QueueWaitIdle fallback below. */
+         for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            struct aurora_d3d12_retired_view *ent = &h->retired_views[i];
+            for (uint32_t t = 0; t < tl_cnt; t++) {
+               if (ent->wait_prep_id[t] != 0u &&
+                   min_active[t] > ent->wait_prep_id[t]) {
+                  ent->seq[t] = cur_submitted[t];
+                  ent->wait_prep_id[t] = 0u;
+               }
+            }
+         }
       }
       /* Pathological overflow cap (or timeline semaphore unavailable):
-       * detach all remaining entries for a serialized QueueWaitIdle drain. */
+       * detach only entries whose preparing batches have all submitted for a
+       * serialized QueueWaitIdle drain; keep still-preparing entries deferred
+       * so an unsubmitted preparer can never observe a destroyed view. */
       if ((!have_sems && h->retired_view_count >= 1024u) ||
           h->retired_view_count >= 16384u) {
-         fallback_arr = h->retired_views;
-         fallback_cnt = h->retired_view_count;
-         h->retired_views = NULL;
-         h->retired_view_count = 0;
-         h->retired_view_cap = 0;
+         uint32_t detach_cnt = 0;
+         for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            bool all_submitted = true;
+            for (uint32_t t = 0; t < tl_cnt; t++) {
+               if (h->retired_views[i].wait_prep_id[t] != 0u) {
+                  all_submitted = false;
+                  break;
+               }
+            }
+            if (all_submitted)
+               detach_cnt++;
+         }
+         if (detach_cnt > 0u) {
+            fallback_arr = (struct aurora_d3d12_retired_view *)malloc(
+               detach_cnt * sizeof(*fallback_arr));
+            if (fallback_arr) {
+               uint32_t kept = 0;
+               for (uint32_t i = 0; i < h->retired_view_count; i++) {
+                  bool all_submitted = true;
+                  for (uint32_t t = 0; t < tl_cnt; t++) {
+                     if (h->retired_views[i].wait_prep_id[t] != 0u) {
+                        all_submitted = false;
+                        break;
+                     }
+                  }
+                  if (all_submitted) {
+                     fallback_arr[fallback_cnt++] = h->retired_views[i];
+                  } else {
+                     if (kept != i)
+                        h->retired_views[kept] = h->retired_views[i];
+                     kept++;
+                  }
+               }
+               h->retired_view_count = kept;
+            }
+         }
       }
    }
    ReleaseSRWLockExclusive(&dev->desc_lock);

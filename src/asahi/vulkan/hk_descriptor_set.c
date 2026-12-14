@@ -2135,10 +2135,11 @@ hk_CreateDescriptorPool(VkDevice _device,
        * the recording core. */
       pool->cpu_cached = hk_g17p_cached_cmd_memory(&dev->dev);
       pool->explicit_cpu_sync = dev->dev.primary_write_contract;
-      /* On native AGX3, hk_descriptor_set_create() zeroes every allocated set
-       * byte that could hold stale data (using pool->bo_fresh_zero +
-       * pool->dirty_end). Omitting AGX_BO_ZERO_ON_REUSE avoids eagerly zeroing
-       * and dirty-marking unused pool slack/tails when a cached BO is reused. */
+      /* On native AGX3 and Windows D3DKMT, hk_descriptor_set_create() zeroes
+       * every allocated set byte that could hold stale data (using
+       * pool->bo_fresh_zero + pool->dirty_end). Omitting AGX_BO_ZERO_ON_REUSE
+       * avoids eagerly zeroing and dirty-marking unused pool slack/tails when
+       * a cached BO is reused. */
       const enum agx_bo_flags pool_flags =
          AGX_BO_READONLY |
          (pool->explicit_cpu_sync ? AGX_BO_EXPLICIT_CPU_SYNC : 0) |
@@ -2319,7 +2320,8 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
     * KMD shadow memory; only zero and publish the overlapping prefix. Reused
     * cached BOs (bo_fresh_zero == false) zero the full allocated set. */
    uint32_t zero_len = 0;
-   if (set->size > 0 && agx_chip_native_agx3(dev->dev.chip)) {
+   if (set->size > 0 &&
+       (agx_chip_native_agx3(dev->dev.chip) || dev->dev.is_d3dkmt)) {
       if (!pool->bo_fresh_zero) {
          zero_len = set->size;
       } else {

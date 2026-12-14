@@ -391,15 +391,23 @@ struct aurora_d3d12_device {
    SRWLOCK  vk_queue_locks[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    SRWLOCK *vk_queue_lock_ptrs[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    uint32_t vk_queue_retire_idx[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
-   /* Per unique real VkQueue timeline semaphore for lock-free bindless view
-    * retirement. seq_state packs (submitted_seq << AURORA_RETIRE_PREP_BITS) |
-    * preparing so submitted_seq++ / preparing-- is a single atomic add. */
-#define AURORA_RETIRE_PREP_BITS 20u
-#define AURORA_RETIRE_PREP_MASK ((1ULL << AURORA_RETIRE_PREP_BITS) - 1ULL)
-#define AURORA_RETIRE_SEQ_UNIT  (1ULL << AURORA_RETIRE_PREP_BITS)
-   struct {
+   /* Per unique real VkQueue timeline semaphore and active-preparer set for
+    * non-blocking bindless view retirement. Each preparing ExecuteCommandLists
+    * batch claims a monotonic prep_id before descriptor materialization and
+    * retires it atomically alongside submitted_seq under prep_lock after
+    * QueueSubmit2 (or on unwind), preventing out-of-order queue overtaking
+    * from prematurely releasing displaced views. */
+#define AURORA_RETIRE_INLINE_PREPS 32u
+   struct aurora_d3d12_retire_timeline {
       VkSemaphore sem;
-      uint64_t seq_state;
+      SRWLOCK     prep_lock;
+      uint64_t    submitted_seq;
+      uint64_t    next_prep_id;
+      uint64_t    inline_preps[AURORA_RETIRE_INLINE_PREPS];
+      uint64_t   *active_preps;
+      uint32_t    active_prep_count;
+      uint32_t    active_prep_cap;
+      uint32_t    oom_active_preps;
    } retire_timelines[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
    uint32_t retire_timeline_count;
 
@@ -624,6 +632,7 @@ struct aurora_d3d12_desc_heap {
    struct aurora_d3d12_retired_view {
       struct aurora_d3d12_view_ref *vr;
       uint64_t seq[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      uint64_t wait_prep_id[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
    } *retired_views;
    uint32_t retired_view_count;
    uint32_t retired_view_cap;
@@ -827,7 +836,7 @@ struct aurora_d3d12_async_submit {
    VkQueue submit_vkq;
    SRWLOCK *submit_lock;
    uint32_t retire_idx;
-   bool has_retire_ref;
+   uint64_t retire_prep_id;
    uint64_t in_val;
    uint64_t out_val;
    uint32_t count;
@@ -1214,10 +1223,13 @@ struct aurora_d3d12_cmdlist {
 
    /* Lazy UAV barrier state: narrows compute->compute UAV barriers to
     * COMPUTE_SHADER -> COMPUTE_SHADER so Borealis keeps dispatches in one
-    * CDM stream while preserving full ordering for later graphics/transfer ops. */
+    * CDM stream while preserving full cross-CL and intra-CL ordering for
+    * graphics UAV writers (both pending_gfx_uav_for_* start true on Direct
+    * CL reset so prior CL graphics UAV writes are always ordered first). */
    VkPipelineStageFlags2 uav_bar_src_for_compute;
    VkPipelineStageFlags2 uav_bar_src_for_gfx;
-   bool pending_gfx_uav_write;
+   bool pending_gfx_uav_for_compute;
+   bool pending_gfx_uav_for_gfx;
    bool pending_compute_uav_write;
    bool is_present_cmd;
 

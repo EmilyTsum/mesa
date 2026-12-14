@@ -3726,21 +3726,14 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                                   &read_pages, &named, explicit_sync_fallback,
                                   &fallback_reason, &exp_dirty, &nonexp_dirty,
                                   dirty_snapshot_gen);
-      if (explicit_sync_fallback && *explicit_sync_fallback) {
-         static uint32_t logged_fb = 0;
-         if (logged_fb < 4u || (logged_fb & 31u) == 0u) {
-            d3dkmt_log_flushed(
-               "agxw-v6: explicit_sync_fallback #%u reason=0x%x ranges=%u pages=%llu (prim=%llu cpu=%llu) cpu_reads=%u exp=%u nonexp=%u\n",
-               logged_fb, fallback_reason, count, (unsigned long long)read_pages,
-               (unsigned long long)prim_pages,
-               (unsigned long long)(after_cpu_pages - prim_pages),
-               cpu_read_count, exp_dirty, nonexp_dirty);
-         }
-         logged_fb++;
-      }
       if (!(primary_reads && primary_reads->observed)) {
          simple_mtx_lock(&dev->bo_map_lock);
+         uint32_t dropped_wb = 0;
+         uint32_t dropped_wc = 0;
+         uint64_t wc_total_pages = 0;
+         uint32_t wc_total_count = 0;
          if (d3dkmt_ensure_bo_cache_locked(dev, ws)) {
+            wc_total_count = ws->cached_mappable_wc_count;
             for (uint32_t i = 0; i < ws->cached_mappable_wb_count; i++) {
                const uint32_t handle = ws->cached_mappable_wb[i].handle;
                bool wb_tracked = false;
@@ -3764,13 +3757,17 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      (*wb_sync_count)++;
                   }
                   named++;
+               } else {
+                  dropped_wb++;
                }
             }
             /* Walk newest WC mappable BOs first so recently allocated command/upload
              * BOs (most likely to spill to Aperture Segment 1 under VRAM pressure)
              * are never starved behind older Local Segment 2 allocations. */
-            uint32_t dropped_wc = 0;
             for (uint32_t i = ws->cached_mappable_wc_count; i-- > 0;) {
+               wc_total_pages += d3dkmt_range_pages(
+                  ws->cached_mappable_wc[i].gpu_va,
+                  ws->cached_mappable_wc[i].length);
                if (d3dkmt_try_add_nonprimary_read(
                       &ws->policy.layout, ranges, &count, &read_pages,
                       ws->cached_mappable_wc[i].gpu_va,
@@ -3778,16 +3775,6 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                   named++;
                else
                   dropped_wc++;
-            }
-            if (dropped_wc > 0) {
-               static bool logged_drop = false;
-               if (!logged_drop) {
-                  logged_drop = true;
-                  d3dkmt_log_flushed(
-                     "agxw-v6: non-primary WC read_ranges capped: dropped=%u/%u ranges=%u pages=%llu\n",
-                     dropped_wc, ws->cached_mappable_wc_count, count,
-                     (unsigned long long)read_pages);
-               }
             }
          } else {
             for (int pass = 0; pass < 2; pass++) {
@@ -3815,6 +3802,10 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                         continue;
                      wb_tracked = true;
                   }
+                  if (!is_wb) {
+                     wc_total_count++;
+                     wc_total_pages += d3dkmt_range_pages(bo->va->addr, bo->size);
+                  }
                   if (d3dkmt_try_add_nonprimary_read(
                          &ws->policy.layout, ranges, &count, &read_pages,
                          bo->va->addr, bo->size)) {
@@ -3825,11 +3816,45 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                         (*wb_sync_count)++;
                      }
                      named++;
+                  } else if (is_wb) {
+                     dropped_wb++;
+                  } else {
+                     dropped_wc++;
                   }
                }
             }
          }
          simple_mtx_unlock(&dev->bo_map_lock);
+         if (dropped_wb > 0 || dropped_wc > 0) {
+            /* Fail closed: never drop CPU-visible mapped WC/WB BOs from the
+             * shadow sync set when read_ranges hits its 256-range or 16384-page
+             * cap. Request KMD's explicit shadow sweep for this submit instead. */
+            if (explicit_sync_fallback) {
+               *explicit_sync_fallback = true;
+               fallback_reason |= (1u << 5);
+            }
+            static bool logged_drop = false;
+            if (!logged_drop) {
+               logged_drop = true;
+               d3dkmt_log_flushed(
+                  "agxw-v6: non-primary mappable read_ranges capped: dropped_wc=%u/%u (wc_pages=%llu) dropped_wb=%u ranges=%u pages=%llu\n",
+                  dropped_wc, wc_total_count, (unsigned long long)wc_total_pages,
+                  dropped_wb, count, (unsigned long long)read_pages);
+            }
+         }
+      }
+
+      if (explicit_sync_fallback && *explicit_sync_fallback) {
+         static uint32_t logged_fb = 0;
+         if (logged_fb < 4u || (logged_fb & 31u) == 0u) {
+            d3dkmt_log_flushed(
+               "agxw-v6: explicit_sync_fallback #%u reason=0x%x ranges=%u pages=%llu (prim=%llu cpu=%llu) cpu_reads=%u exp=%u nonexp=%u\n",
+               logged_fb, fallback_reason, count, (unsigned long long)read_pages,
+               (unsigned long long)prim_pages,
+               (unsigned long long)(after_cpu_pages - prim_pages),
+               cpu_read_count, exp_dirty, nonexp_dirty);
+         }
+         logged_fb++;
       }
 
       *range_count = count;

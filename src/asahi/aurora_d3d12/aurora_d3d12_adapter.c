@@ -310,7 +310,8 @@ static _Thread_local struct aurora_d3d12_device *g_tls_wait_dev;
 static _Thread_local D3DKMT_HANDLE g_tls_wait_sync;
 static _Thread_local uint64_t g_tls_wait_val;
 static _Thread_local const volatile uint64_t *g_tls_wait_cpu_va;
-static _Thread_local HANDLE g_tls_wait_last_ctx;
+static _Thread_local HANDLE g_tls_wait_seen_ctxs[8];
+static _Thread_local uint32_t g_tls_wait_seen_count;
 static _Thread_local bool g_tls_wait_consumed;
 static _Thread_local struct aurora_d3d12_device *g_tls_cap_dev;
 static _Thread_local HANDLE g_tls_cap_ctxs[8];
@@ -326,7 +327,7 @@ aurora_d3d12_set_pending_submit_wait(struct aurora_d3d12_device *dev,
    g_tls_wait_sync = sync_obj;
    g_tls_wait_val = value;
    g_tls_wait_cpu_va = cpu_va;
-   g_tls_wait_last_ctx = NULL;
+   g_tls_wait_seen_count = 0;
    g_tls_wait_consumed = false;
 }
 
@@ -338,7 +339,7 @@ aurora_d3d12_clear_pending_submit_wait(void)
    g_tls_wait_sync = 0;
    g_tls_wait_val = 0;
    g_tls_wait_cpu_va = NULL;
-   g_tls_wait_last_ctx = NULL;
+   g_tls_wait_seen_count = 0;
    g_tls_wait_consumed = false;
    return consumed;
 }
@@ -374,28 +375,37 @@ tramp_SubmitCommandCb(HANDLE hDevice, CONST D3DDDICB_SUBMITCOMMAND *pData)
                    ? pData->BroadcastContext[0] : NULL;
 
    if (g_tls_wait_dev == dev && g_tls_wait_sync != 0 &&
-       ctx && ctx != g_tls_wait_last_ctx &&
-       dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
-      /* Fast path: if the WDDM queue context already signaled past
-       * g_tls_wait_val, skip the kernel WaitForSyncFromGpu transition. */
-      if (!g_tls_wait_cpu_va || *g_tls_wait_cpu_va < g_tls_wait_val) {
-         D3DKMT_HANDLE sync_arr[1] = { g_tls_wait_sync };
-         UINT64 val_arr[1] = { g_tls_wait_val };
-         D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
-         memset(&w, 0, sizeof(w));
-         w.hContext = ctx;
-         w.ObjectCount = 1;
-         w.ObjectHandleArray = sync_arr;
-         w.MonitoredFenceValueArray = val_arr;
-         HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
-            dev->rt_device.handle, &w);
-         if (FAILED(whr)) {
-            aurora_d3d12_log("tramp_SubmitCommandCb WaitForSyncFromGpu failed hr=0x%08x",
-                             (unsigned)whr);
+       ctx && dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+      bool already_waited = false;
+      for (uint32_t i = 0; i < g_tls_wait_seen_count; i++) {
+         if (g_tls_wait_seen_ctxs[i] == ctx) {
+            already_waited = true;
+            break;
          }
       }
-      g_tls_wait_last_ctx = ctx;
-      g_tls_wait_consumed = true;
+      if (!already_waited) {
+         /* Fast path: if the WDDM queue context already signaled past
+          * g_tls_wait_val, skip the kernel WaitForSyncFromGpu transition. */
+         if (!g_tls_wait_cpu_va || *g_tls_wait_cpu_va < g_tls_wait_val) {
+            D3DKMT_HANDLE sync_arr[1] = { g_tls_wait_sync };
+            UINT64 val_arr[1] = { g_tls_wait_val };
+            D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
+            memset(&w, 0, sizeof(w));
+            w.hContext = ctx;
+            w.ObjectCount = 1;
+            w.ObjectHandleArray = sync_arr;
+            w.MonitoredFenceValueArray = val_arr;
+            HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+               dev->rt_device.handle, &w);
+            if (FAILED(whr)) {
+               aurora_d3d12_log("tramp_SubmitCommandCb WaitForSyncFromGpu failed hr=0x%08x",
+                                (unsigned)whr);
+            }
+         }
+         if (g_tls_wait_seen_count < ARRAY_SIZE(g_tls_wait_seen_ctxs))
+            g_tls_wait_seen_ctxs[g_tls_wait_seen_count++] = ctx;
+         g_tls_wait_consumed = true;
+      }
    }
 
    HRESULT hr = dev->kt_callbacks.pfnSubmitCommandCb(hDevice, pData);
@@ -1248,7 +1258,11 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
             dev->vk_queue_lock_ptrs[c][q] = &dev->vk_queue_locks[c][q];
             uint32_t tidx = dev->retire_timeline_count++;
             dev->vk_queue_retire_idx[c][q] = tidx;
-            dev->retire_timelines[tidx].seq_state = 0;
+            struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[tidx];
+            memset(tl, 0, sizeof(*tl));
+            InitializeSRWLock(&tl->prep_lock);
+            tl->active_preps = tl->inline_preps;
+            tl->active_prep_cap = AURORA_RETIRE_INLINE_PREPS;
             VkSemaphoreTypeCreateInfo stci = {
                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
@@ -1260,7 +1274,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
             };
             VkSemaphore sem = VK_NULL_HANDLE;
             if (dev->vkt->CreateSemaphore(dev->vk_device, &sci, NULL, &sem) == VK_SUCCESS)
-               dev->retire_timelines[tidx].sem = sem;
+               tl->sem = sem;
          }
       }
    }
@@ -1614,11 +1628,16 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
          dev->vkt->DestroyDescriptorSetLayout(dev->vk_device,
                                               dev->empty_dsl, NULL);
       for (uint32_t t = 0; t < dev->retire_timeline_count; t++) {
-         if (dev->retire_timelines[t].sem) {
-            dev->vkt->DestroySemaphore(dev->vk_device,
-                                       dev->retire_timelines[t].sem, NULL);
-            dev->retire_timelines[t].sem = VK_NULL_HANDLE;
+         struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+         if (tl->sem) {
+            dev->vkt->DestroySemaphore(dev->vk_device, tl->sem, NULL);
+            tl->sem = VK_NULL_HANDLE;
          }
+         if (tl->active_preps && tl->active_preps != tl->inline_preps)
+            free(tl->active_preps);
+         tl->active_preps = NULL;
+         tl->active_prep_count = 0;
+         tl->active_prep_cap = 0;
       }
       dev->vkt->DestroyDevice(dev->vk_device, NULL);
       dev->vk_device = VK_NULL_HANDLE;
