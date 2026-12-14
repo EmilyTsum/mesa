@@ -70,6 +70,82 @@ block_inside_loop(const nir_block *block, const nir_loop *loop)
    return cf_node_inside(block->cf_node.parent, &loop->cf_node);
 }
 
+/* Return true if `block` is directly inside `loop` (not inside a nested loop)
+ * and every path from `block` exits `loop` to `succ` without being able to
+ * reach `header` (so `block` executes at most once per loop invocation). */
+static bool
+block_is_loop_break_exit(nir_block *block, nir_loop *loop, nir_block *header,
+                         nir_block *succ)
+{
+   if (!block || block == header || nir_block_is_unreachable(block))
+      return false;
+   if (!block_inside_loop(block, loop))
+      return false;
+
+   for (nir_cf_node *p = block->cf_node.parent; p != &loop->cf_node;
+        p = p->parent) {
+      if (p->type == nir_cf_node_loop)
+         return false;
+   }
+
+   if (nir_block_ends_in_break(block) && block->successors[0] == succ &&
+       block->successors[1] == NULL)
+      return true;
+
+   /* Bounded forward walk for multi-block exit regions (e.g. `if (hit) { ...;
+    * if (detail) { ... } break; }`). Reject cycles, nested loops, back-edges,
+    * or non-`succ` exits (`return`/`halt`). */
+   nir_block *stack[32];
+   nir_block *visited[32];
+   unsigned sp = 0;
+   unsigned nv = 0;
+   bool saw_succ = false;
+
+   stack[sp++] = block;
+   visited[nv++] = block;
+
+   while (sp > 0) {
+      nir_block *cur = stack[--sp];
+      bool has_any_succ = false;
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_block *s = cur->successors[i];
+         if (!s)
+            continue;
+         has_any_succ = true;
+         if (s == header)
+            return false;
+         if (!block_inside_loop(s, loop)) {
+            if (s != succ)
+               return false;
+            saw_succ = true;
+            continue;
+         }
+         for (nir_cf_node *p = s->cf_node.parent; p != &loop->cf_node;
+              p = p->parent) {
+            if (p->type == nir_cf_node_loop)
+               return false;
+         }
+         bool seen = false;
+         for (unsigned v = 0; v < nv; ++v) {
+            if (visited[v] == s) {
+               seen = true;
+               break;
+            }
+         }
+         if (!seen) {
+            if (nv >= ARRAY_SIZE(visited) || sp >= ARRAY_SIZE(stack))
+               return false;
+            visited[nv++] = s;
+            stack[sp++] = s;
+         }
+      }
+      if (!has_any_succ)
+         return false;
+   }
+
+   return saw_succ;
+}
+
 static bool
 block_has_phi(const nir_block *block)
 {
@@ -990,8 +1066,8 @@ match_iv_latch(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
 
 static bool
 analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
-                     nir_block *header, struct hash_table *inv_cache,
-                     struct iv_candidate *c)
+                     nir_block *header, nir_block *succ,
+                     struct hash_table *inv_cache, struct iv_candidate *c)
 {
    memset(c, 0, sizeof(*c));
    c->phi = phi;
@@ -1012,6 +1088,16 @@ analyze_iv_candidate(nir_phi_instr *phi, nir_loop *loop, nir_block *pre,
          continue;
 
       if (!block_inside_loop(ui->block, loop)) {
+         c->has_post_loop_use = true;
+         continue;
+      }
+
+      /* Uses inside an unconditional break-exit block execute at most once
+       * when leaving the loop and never feed a back-edge, so treat them as
+       * exit uses (recovering `iv` in the break block) instead of blocking
+       * full IV replacement. */
+      if (ui->type != nir_instr_type_phi &&
+          block_is_loop_break_exit(ui->block, loop, header, succ)) {
          c->has_post_loop_use = true;
          continue;
       }
@@ -1252,12 +1338,17 @@ candidate_can_full_replace_uncond(const struct iv_candidate *c)
 }
 
 /* Check whether a divergent step `dz` (used to form `du = dz * scale`) can be
- * recovered at `succ` after `loop` exits so `dz` dies completely before `loop`. */
+ * recovered at loop exit(s) (break blocks and/or `succ`) so `dz` dies
+ * completely before `loop`. */
 static bool
 can_recover_step_after_loop(nir_def *dz_def, nir_loop *loop, nir_block *pre,
-                            nir_block *succ, nir_if *version_if,
-                            nir_block *after_if)
+                            nir_block *header, nir_block *succ,
+                            nir_if *version_if, nir_block *after_if,
+                            bool *has_post_use_out, bool *has_break_use_out)
 {
+   *has_post_use_out = false;
+   *has_break_use_out = false;
+
    if (!dz_def || !dz_def->divergent || dz_def->num_components != 1 ||
        dz_def->bit_size != 32)
       return false;
@@ -1275,14 +1366,22 @@ can_recover_step_after_loop(nir_def *dz_def, nir_loop *loop, nir_block *pre,
       return false;
 
    bool has_post_use = false;
+   bool has_break_use = false;
    nir_foreach_use_including_if(u, dz_def) {
       nir_block *ub = nir_src_is_if(u)
                          ? nir_cf_node_as_block(
                               nir_cf_node_prev(&nir_src_use_if(u)->cf_node))
                          : nir_src_use_instr(u)->block;
 
-      if (block_inside_loop(ub, loop))
+      if (block_inside_loop(ub, loop)) {
+         if (!nir_src_is_if(u) &&
+             nir_src_use_instr(u)->type != nir_instr_type_phi &&
+             block_is_loop_break_exit(ub, loop, header, succ)) {
+            has_break_use = true;
+            continue;
+         }
          return false;
+      }
 
       if (version_if && cf_node_inside(&ub->cf_node, &version_if->cf_node))
          continue;
@@ -1309,7 +1408,24 @@ can_recover_step_after_loop(nir_def *dz_def, nir_loop *loop, nir_block *pre,
       return false;
    }
 
-   return has_post_use;
+   *has_post_use_out = has_post_use;
+   *has_break_use_out = has_break_use;
+   return has_post_use || has_break_use;
+}
+
+static nir_def *
+emit_recover_iv(nir_builder *b, const struct iv_candidate *c,
+                nir_phi_instr *u_phi, nir_def *post_add_def,
+                nir_def *pre_add_def, nir_def *inv_scale_def)
+{
+   if (c->is_z_bias)
+      return nir_fadd(b, post_add_def, nir_fneg(b, &u_phi->def));
+
+   nir_def *tmp =
+      post_add_def ? nir_fadd(b, &u_phi->def, nir_fneg(b, post_add_def))
+                   : &u_phi->def;
+   nir_def *sc = nir_fmul(b, tmp, inv_scale_def);
+   return pre_add_def ? nir_fadd(b, sc, nir_fneg(b, pre_add_def)) : sc;
 }
 
 static void
@@ -1585,55 +1701,55 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
          inv_scale_def = nir_frcp(b, scale_def);
       }
 
-      /* Recover original `iv` for any post-loop exit uses. */
+      /* Recover original `iv` for any post-loop or break-block exit uses. */
       if (c->has_post_loop_use) {
          nir_def *succ_rec = NULL;
+         struct hash_table *break_rec_map = NULL;
          nir_foreach_use_including_if_safe(u, &c->phi->def) {
             if (nir_src_is_if(u))
                continue;
             nir_instr *ui = nir_src_use_instr(u);
-            if (block_inside_loop(ui->block, loop))
+            if (block_inside_loop(ui->block, loop)) {
+               if (ui->type == nir_instr_type_phi ||
+                   !block_is_loop_break_exit(ui->block, loop, header, succ))
+                  continue;
+
+               if (!break_rec_map)
+                  break_rec_map = _mesa_pointer_hash_table_create(NULL);
+               struct hash_entry *he =
+                  _mesa_hash_table_search(break_rec_map, ui->block);
+               nir_def *rec;
+               if (he) {
+                  rec = he->data;
+               } else {
+                  b->cursor = nir_after_phis(ui->block);
+                  rec = emit_recover_iv(b, c, u_phi, post_add_def, pre_add_def,
+                                        inv_scale_def);
+                  _mesa_hash_table_insert(break_rec_map, ui->block, rec);
+               }
+               nir_src_rewrite(u, rec);
                continue;
+            }
 
             if (ui->type == nir_instr_type_phi &&
                 !nir_block_dominates(succ,
                                      container_of(u, nir_phi_src, src)->pred)) {
                nir_phi_src *psrc = container_of(u, nir_phi_src, src);
                b->cursor = nir_after_block_before_jump(psrc->pred);
-               nir_def *rec;
-               if (c->is_z_bias) {
-                  rec = nir_fadd(b, post_add_def, nir_fneg(b, &u_phi->def));
-               } else {
-                  nir_def *tmp =
-                     post_add_def
-                        ? nir_fadd(b, &u_phi->def, nir_fneg(b, post_add_def))
-                        : &u_phi->def;
-                  nir_def *sc = nir_fmul(b, tmp, inv_scale_def);
-                  rec = pre_add_def
-                           ? nir_fadd(b, sc, nir_fneg(b, pre_add_def))
-                           : sc;
-               }
+               nir_def *rec = emit_recover_iv(b, c, u_phi, post_add_def,
+                                              pre_add_def, inv_scale_def);
                nir_src_rewrite(u, rec);
             } else {
                if (!succ_rec) {
                   b->cursor = nir_after_phis(succ);
-                  if (c->is_z_bias) {
-                     succ_rec =
-                        nir_fadd(b, post_add_def, nir_fneg(b, &u_phi->def));
-                  } else {
-                     nir_def *tmp =
-                        post_add_def
-                           ? nir_fadd(b, &u_phi->def, nir_fneg(b, post_add_def))
-                           : &u_phi->def;
-                     nir_def *sc = nir_fmul(b, tmp, inv_scale_def);
-                     succ_rec = pre_add_def
-                                   ? nir_fadd(b, sc, nir_fneg(b, pre_add_def))
-                                   : sc;
-                  }
+                  succ_rec = emit_recover_iv(b, c, u_phi, post_add_def,
+                                             pre_add_def, inv_scale_def);
                }
                nir_src_rewrite(u, succ_rec);
             }
          }
+         if (break_rec_map)
+            _mesa_hash_table_destroy(break_rec_map, NULL);
       }
 
       /* Clean dead tap chains and dead bounds tests inside `loop` first so
@@ -1661,65 +1777,100 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
       }
       loop_local_dce(loop);
 
-      /* Recover original divergent step `dz = du * inv_scale` at `succ` when
-       * `dz` is no longer needed inside `loop`, killing `dz` across the loop. */
-      if (can_recover_step_after_loop(c->dz.def, loop, pre, succ, version_if,
-                                      after_if)) {
+      /* Recover original divergent step `dz = du * inv_scale` at loop exit(s)
+       * when `dz` is no longer needed in the loop body, killing `dz` across
+       * the loop. Only safe when `scale` is invertible (Z-bias, statically
+       * proven positive, or dynamically guarded by `version_if`). */
+      bool step_has_post_use = false;
+      bool step_has_break_use = false;
+      if ((c->is_z_bias || c->scale_proven_pos || version_if != NULL) &&
+          can_recover_step_after_loop(c->dz.def, loop, pre, header, succ,
+                                      version_if, after_if, &step_has_post_use,
+                                      &step_has_break_use)) {
          if (!c->is_z_bias && !inv_scale_def) {
             b->cursor = nir_after_block_before_jump(pre);
             inv_scale_def = nir_frcp(b, scale_def);
          }
-         b->cursor = nir_after_phis(succ);
-         nir_def *dz_rec = c->is_z_bias ? nir_fneg(b, du_def)
-                                        : nir_fmul(b, du_def, inv_scale_def);
-         if (version_if) {
-            nir_block *then_end = nir_if_last_then_block(version_if);
-            nir_block *else_end = nir_if_last_else_block(version_if);
-            nir_phi_instr *dz_phi = nir_phi_instr_create(b->shader);
-            nir_def_init(&dz_phi->instr, &dz_phi->def, 1, 32);
-            nir_phi_instr_add_src(dz_phi, then_end, dz_rec);
-            nir_phi_instr_add_src(dz_phi, else_end, c->dz.def);
-            nir_instr_insert(nir_before_block(after_if), &dz_phi->instr);
 
+         if (step_has_break_use) {
+            struct hash_table *dz_break_map =
+               _mesa_pointer_hash_table_create(NULL);
             nir_foreach_use_including_if_safe(u, c->dz.def) {
-               if (nir_src_is_if(u)) {
-                  nir_block *ub = nir_cf_node_as_block(
-                     nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
-                  if (!cf_node_inside(&ub->cf_node, &version_if->cf_node) &&
-                      nir_block_dominates(after_if, ub))
-                     nir_src_rewrite(u, &dz_phi->def);
+               if (nir_src_is_if(u))
                   continue;
-               }
                nir_instr *ui = nir_src_use_instr(u);
-               if (ui == &dz_phi->instr ||
-                   cf_node_inside(&ui->block->cf_node, &version_if->cf_node))
+               if (ui->type == nir_instr_type_phi ||
+                   !block_is_loop_break_exit(ui->block, loop, header, succ))
                   continue;
-               if (ui->type == nir_instr_type_phi) {
-                  nir_phi_src *psrc = container_of(u, nir_phi_src, src);
-                  if (nir_block_dominates(after_if, psrc->pred))
-                     nir_src_rewrite(u, &dz_phi->def);
-               } else if (nir_block_dominates(after_if, ui->block)) {
-                  nir_src_rewrite(u, &dz_phi->def);
+               struct hash_entry *he =
+                  _mesa_hash_table_search(dz_break_map, ui->block);
+               nir_def *dz_rec;
+               if (he) {
+                  dz_rec = he->data;
+               } else {
+                  b->cursor = nir_after_phis(ui->block);
+                  dz_rec = c->is_z_bias ? nir_fneg(b, du_def)
+                                        : nir_fmul(b, du_def, inv_scale_def);
+                  _mesa_hash_table_insert(dz_break_map, ui->block, dz_rec);
                }
+               nir_src_rewrite(u, dz_rec);
             }
-         } else {
-            nir_foreach_use_including_if_safe(u, c->dz.def) {
-               if (nir_src_is_if(u)) {
-                  nir_block *ub = nir_cf_node_as_block(
-                     nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
-                  if (nir_block_dominates(succ, ub))
-                     nir_src_rewrite(u, dz_rec);
-                  continue;
+            _mesa_hash_table_destroy(dz_break_map, NULL);
+         }
+
+         if (step_has_post_use) {
+            b->cursor = nir_after_phis(succ);
+            nir_def *dz_rec = c->is_z_bias ? nir_fneg(b, du_def)
+                                           : nir_fmul(b, du_def, inv_scale_def);
+            if (version_if) {
+               nir_block *then_end = nir_if_last_then_block(version_if);
+               nir_block *else_end = nir_if_last_else_block(version_if);
+               nir_phi_instr *dz_phi = nir_phi_instr_create(b->shader);
+               nir_def_init(&dz_phi->instr, &dz_phi->def, 1, 32);
+               nir_phi_instr_add_src(dz_phi, then_end, dz_rec);
+               nir_phi_instr_add_src(dz_phi, else_end, c->dz.def);
+               nir_instr_insert(nir_before_block(after_if), &dz_phi->instr);
+
+               nir_foreach_use_including_if_safe(u, c->dz.def) {
+                  if (nir_src_is_if(u)) {
+                     nir_block *ub = nir_cf_node_as_block(
+                        nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
+                     if (!cf_node_inside(&ub->cf_node, &version_if->cf_node) &&
+                         nir_block_dominates(after_if, ub))
+                        nir_src_rewrite(u, &dz_phi->def);
+                     continue;
+                  }
+                  nir_instr *ui = nir_src_use_instr(u);
+                  if (ui == &dz_phi->instr ||
+                      cf_node_inside(&ui->block->cf_node, &version_if->cf_node))
+                     continue;
+                  if (ui->type == nir_instr_type_phi) {
+                     nir_phi_src *psrc = container_of(u, nir_phi_src, src);
+                     if (nir_block_dominates(after_if, psrc->pred))
+                        nir_src_rewrite(u, &dz_phi->def);
+                  } else if (nir_block_dominates(after_if, ui->block)) {
+                     nir_src_rewrite(u, &dz_phi->def);
+                  }
                }
-               nir_instr *ui = nir_src_use_instr(u);
-               if (ui == nir_def_instr(dz_rec))
-                  continue;
-               if (ui->type == nir_instr_type_phi) {
-                  nir_phi_src *psrc = container_of(u, nir_phi_src, src);
-                  if (nir_block_dominates(succ, psrc->pred))
+            } else {
+               nir_foreach_use_including_if_safe(u, c->dz.def) {
+                  if (nir_src_is_if(u)) {
+                     nir_block *ub = nir_cf_node_as_block(
+                        nir_cf_node_prev(&nir_src_use_if(u)->cf_node));
+                     if (nir_block_dominates(succ, ub))
+                        nir_src_rewrite(u, dz_rec);
+                     continue;
+                  }
+                  nir_instr *ui = nir_src_use_instr(u);
+                  if (ui == nir_def_instr(dz_rec))
+                     continue;
+                  if (ui->type == nir_instr_type_phi) {
+                     nir_phi_src *psrc = container_of(u, nir_phi_src, src);
+                     if (nir_block_dominates(succ, psrc->pred))
+                        nir_src_rewrite(u, dz_rec);
+                  } else if (nir_block_dominates(succ, ui->block)) {
                      nir_src_rewrite(u, dz_rec);
-               } else if (nir_block_dominates(succ, ui->block)) {
-                  nir_src_rewrite(u, dz_rec);
+                  }
                }
             }
          }
@@ -1944,8 +2095,8 @@ version_loop_for_uniform_ivs(nir_builder *b, nir_function_impl *impl,
 
    util_dynarray_foreach(&fast_phis, nir_phi_instr *, pp) {
       struct iv_candidate fc;
-      if (!analyze_iv_candidate(*pp, fast_loop, fast_pre, fast_header, fast_inv,
-                                &fc))
+      if (!analyze_iv_candidate(*pp, fast_loop, fast_pre, fast_header,
+                                fast_succ, fast_inv, &fc))
          continue;
       if (fc.scale_uniform_guardable || candidate_can_full_replace_uncond(&fc)) {
          apply_iv_transform(b, &fc, fast_loop, fast_pre, fast_header, fast_succ,
@@ -2018,7 +2169,8 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
          struct util_dynarray cands = UTIL_DYNARRAY_INIT;
          util_dynarray_foreach(&phis, nir_phi_instr *, pp) {
             struct iv_candidate cand;
-            if (analyze_iv_candidate(*pp, loop, pre, header, inv_cache, &cand))
+            if (analyze_iv_candidate(*pp, loop, pre, header, succ, inv_cache,
+                                     &cand))
                util_dynarray_append(&cands, cand);
          }
 
@@ -2044,7 +2196,7 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
             _mesa_hash_table_clear(inv_cache, NULL);
             util_dynarray_foreach(&phis, nir_phi_instr *, pp) {
                struct iv_candidate cand;
-               if (analyze_iv_candidate(*pp, loop, pre, header, inv_cache,
+               if (analyze_iv_candidate(*pp, loop, pre, header, succ, inv_cache,
                                         &cand))
                   util_dynarray_append(&cands, cand);
             }
@@ -2075,9 +2227,26 @@ process_cf_list(nir_builder *b, nir_function_impl *impl, struct exec_list *list,
          }
 
          /* Step 5: Pressure-gated derived IV fallback when versioning did not
-          * apply (e.g. divergent runtime scale or large/barrier loop). */
+          * apply (e.g. divergent runtime scale or large/barrier loop).
+          * Prioritize candidates by descending saved FP ops per iteration so
+          * scarce occupancy-safe slots go to the highest-value IVs first. */
          if (!versioned_if &&
              util_dynarray_num_elements(&cands, struct iv_candidate) > 0) {
+            struct iv_candidate *carr = util_dynarray_begin(&cands);
+            unsigned nc = util_dynarray_num_elements(&cands, struct iv_candidate);
+            for (unsigned i = 1; i < nc; ++i) {
+               struct iv_candidate key = carr[i];
+               unsigned j = i;
+               while (j > 0 &&
+                      (carr[j - 1].total_tap_ops < key.total_tap_ops ||
+                       (carr[j - 1].total_tap_ops == key.total_tap_ops &&
+                        carr[j - 1].n_taps < key.n_taps))) {
+                  carr[j] = carr[j - 1];
+                  j--;
+               }
+               carr[j] = key;
+            }
+
             unsigned derived_count = 0;
             unsigned derived_added_halves = 0;
             bool computed_peak = false;

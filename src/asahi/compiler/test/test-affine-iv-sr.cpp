@@ -1040,3 +1040,324 @@ TEST(AffineIvSr, PrunesDeadOnMissHeaderIvExit)
    }
 }
 
+/* Uses of iv and step inside a hit-exit break block execute at most once when
+ * leaving the loop and must be classified as exit uses rather than blocking
+ * Step 4 uniform-guarded full IV replacement. */
+TEST(AffineIvSr, BreakBlockExitUseAllowsUniformGuardedFullReplacement)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "break_exit_full_sr");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x_init = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *y_init = nir_u2f32(&b, nir_channel(&b, lid, 1));
+   nir_def *dx = nir_fadd(&b, x_init, nir_imm_float(&b, 0.125f));
+   nir_def *dy = nir_fadd(&b, y_init, nir_imm_float(&b, 0.25f));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x_pre = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *x_s0 = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *x_s1 = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *y_s0 = nir_load_preamble(&b, 1, 32, .base = 10);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   /* Put y first (4 ops/iter) and x second (12 ops/iter). */
+   nir_phi_instr *y_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&y_phi->instr, &y_phi->def, 1, 32);
+   nir_phi_instr_add_src(y_phi, pre, y_init);
+   nir_def *y = &y_phi->def;
+
+   nir_phi_instr *x_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&x_phi->instr, &x_phi->def, 1, 32);
+   nir_phi_instr_add_src(x_phi, pre, x_init);
+   nir_def *x = &x_phi->def;
+
+   nir_def *xt0 = x;
+   nir_def *xt1 = nir_fadd(&b, x, dx);
+   nir_def *xt2 = nir_ffma(&b, dx, nir_imm_float(&b, 2.0f), x);
+   nir_def *xt3 = nir_ffma(&b, dx, nir_imm_float(&b, 3.0f), x);
+
+   nir_def *ux0 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt0, x_pre), x_s0));
+   nir_def *ux1 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt1, x_pre), x_s0));
+   nir_def *ux2 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt2, x_pre), x_s0));
+   nir_def *ux3 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt3, x_pre), x_s0));
+
+   nir_def *yt0 = y;
+   nir_def *yt1 = nir_fadd(&b, y, dy);
+   nir_def *yt2 = nir_ffma(&b, dy, nir_imm_float(&b, 2.0f), y);
+   nir_def *yt3 = nir_ffma(&b, dy, nir_imm_float(&b, 3.0f), y);
+
+   nir_def *uy0 = nir_fmul(&b, yt0, y_s0);
+   nir_def *uy1 = nir_fmul(&b, yt1, y_s0);
+   nir_def *uy2 = nir_fmul(&b, yt2, y_s0);
+   nir_def *uy3 = nir_fmul(&b, yt3, y_s0);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, ux0, ux1), nir_fadd(&b, ux2, ux3));
+   sum = nir_fadd(&b, sum, nir_fadd(&b, nir_fadd(&b, uy0, uy1), nir_fadd(&b, uy2, uy3)));
+
+   nir_def *hit = nir_flt(&b, sum, nir_imm_float(&b, 0.5f));
+   nir_push_if(&b, hit);
+   nir_def *hit_x = nir_ffma(&b, sum, dx, x);
+   nir_def *hit_y = nir_ffma(&b, sum, dy, y);
+   nir_block *hit_brk = nir_cursor_current_block(b.cursor);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *x_next = nir_ffma(&b, dx, nir_imm_float(&b, 4.0f), x);
+   nir_def *y_next = nir_ffma(&b, dy, nir_imm_float(&b, 4.0f), y);
+   nir_def *xdiff = nir_fabs(&b, nir_fadd(&b, x_next, nir_imm_float(&b, -0.5f)));
+   nir_def *ydiff = nir_fabs(&b, nir_fadd(&b, y_next, nir_imm_float(&b, -0.5f)));
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *bx = nir_flt(&b, xdiff, nir_imm_float(&b, 0.5f));
+   nir_def *by = nir_flt(&b, ydiff, nir_imm_float(&b, 0.5f));
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   nir_push_if(&b, nir_inot(&b, nir_iand(&b, bx, by)));
+   nir_block *miss_brk = nir_cursor_current_block(b.cursor);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(y_phi, latch, y_next);
+   nir_phi_instr_add_src(x_phi, latch, x_next);
+   nir_instr_insert(nir_before_block(header), &y_phi->instr);
+   nir_instr_insert(nir_before_block(header), &x_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_block *after = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *out_x = nir_phi_instr_create(b.shader);
+   nir_def_init(&out_x->instr, &out_x->def, 1, 32);
+   nir_phi_instr_add_src(out_x, hit_brk, hit_x);
+   nir_phi_instr_add_src(out_x, miss_brk, x_init);
+   nir_instr_insert(nir_before_block(after), &out_x->instr);
+
+   nir_phi_instr *out_y = nir_phi_instr_create(b.shader);
+   nir_def_init(&out_y->instr, &out_y->def, 1, 32);
+   nir_phi_instr_add_src(out_y, hit_brk, hit_y);
+   nir_phi_instr_add_src(out_y, miss_brk, y_init);
+   nir_instr_insert(nir_before_block(after), &out_y->instr);
+
+   b.cursor = nir_after_block(after);
+   nir_store_global(&b, nir_vec2(&b, &out_x->def, &out_y->def), ptr, .align_mul = 8);
+   nir_validate_shader(b.shader, "before break-exit full sr");
+
+   EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   clean_nir(b.shader);
+
+   nir_if *ver_if = find_first_if(b.shader);
+   ASSERT_NE(ver_if, nullptr);
+   nir_loop *fast_loop = find_first_loop_in_list(&ver_if->then_list);
+   ASSERT_NE(fast_loop, nullptr);
+
+   /* Both x and y must be full-replaced with zero extra loop phis. */
+   EXPECT_EQ(count_loop_phis(fast_loop), 2u);
+   /* Bounds fabs must be eliminated inside the fast loop. */
+   EXPECT_EQ(count_loop_alu(fast_loop, nir_op_fabs), 0u);
+   /* No tap fmuls remain in the fast loop header (recovery fmuls live only in
+    * the hit-exit break block). */
+   nir_block *fast_hdr = nir_loop_first_block(fast_loop);
+   unsigned hdr_fmuls = 0;
+   nir_foreach_instr(instr, fast_hdr) {
+      if (instr->type == nir_instr_type_alu &&
+          nir_instr_as_alu(instr)->op == nir_op_fmul)
+         hdr_fmuls++;
+   }
+   EXPECT_EQ(hdr_fmuls, 0u);
+
+   /* Original dx/dy must have zero uses inside the fast loop (recovered from
+    * du * inv_scale in the break block). */
+   struct step_use_ctx {
+      nir_def *dx;
+      nir_def *dy;
+      unsigned dx_uses;
+      unsigned dy_uses;
+   } sctx = {dx, dy, 0, 0};
+   auto count_step_src = [](nir_src *s, void *state) -> bool {
+      auto *c = static_cast<step_use_ctx *>(state);
+      if (s->ssa == c->dx) c->dx_uses++;
+      if (s->ssa == c->dy) c->dy_uses++;
+      return true;
+   };
+   nir_foreach_block_in_cf_node(blk, &fast_loop->cf_node) {
+      nir_foreach_instr(instr, blk) {
+         nir_foreach_src(instr, count_step_src, &sctx);
+      }
+   }
+   EXPECT_EQ(sctx.dx_uses, 0u);
+   EXPECT_EQ(sctx.dy_uses, 0u);
+
+   ralloc_free(b.shader);
+}
+
+/* A break inside a nested loop exits only the inner loop, NOT the outer loop.
+ * Uses of the outer IV inside an inner-loop break block must remain unhandled
+ * in-loop uses and must NOT trigger full replacement of the outer IV. */
+TEST(AffineIvSr, NestedLoopBreakDoesNotCountAsOuterExit)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "nested_break_neg");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *init = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *dx = nir_fadd(&b, init, nir_imm_float(&b, 0.25f));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *outer = nir_push_loop(&b);
+   nir_block *outer_hdr = nir_loop_first_block(outer);
+
+   nir_phi_instr *x_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&x_phi->instr, &x_phi->def, 1, 32);
+   nir_phi_instr_add_src(x_phi, pre, init);
+   nir_def *x = &x_phi->def;
+
+   /* One tap so full replace would want to fire if nested break were misclassified. */
+   nir_def *u0 = nir_fmul(&b, x, nir_imm_float(&b, 2.0f));
+   nir_def *u1 = nir_fmul(&b, nir_fadd(&b, x, dx), nir_imm_float(&b, 2.0f));
+
+   nir_loop *inner = nir_push_loop(&b);
+   nir_push_if(&b, nir_flt(&b, u0, u1));
+   nir_store_global(&b, x, ptr, .align_mul = 4);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, inner);
+
+   nir_def *x_next = nir_fadd(&b, x, dx);
+   nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 10.0f), x_next));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(x_phi, latch, x_next);
+   nir_instr_insert(nir_before_block(outer_hdr), &x_phi->instr);
+   nir_pop_loop(&b, outer);
+
+   nir_validate_shader(b.shader, "before nested break neg");
+   agx_nir_opt_affine_iv_sr(b.shader);
+   clean_nir(b.shader);
+
+   /* Outer IV x must NOT be full-replaced (the inner-loop store still needs x). */
+   nir_loop *outer_after = find_first_loop(b.shader);
+   ASSERT_NE(outer_after, nullptr);
+   bool found_store_using_phi = false;
+   nir_block *hdr_after = nir_loop_first_block(outer_after);
+   nir_foreach_block_in_cf_node(blk, &outer_after->cf_node) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_global) {
+            nir_instr *src_i = nir_def_instr(nir_instr_as_intrinsic(instr)->src[0].ssa);
+            if (src_i->type == nir_instr_type_phi && src_i->block == hdr_after)
+               found_store_using_phi = true;
+         }
+      }
+   }
+   EXPECT_TRUE(found_store_using_phi);
+   ralloc_free(b.shader);
+}
+
+/* When Step 5 derived-IV fallback is pressure-limited to a single slot, it
+ * must sort candidates by descending total_tap_ops so a high-value IV (12 FP
+ * ops/iter) wins over an earlier low-value IV (4 ops/iter). */
+TEST(AffineIvSr, Step5DerivedIvPrioritizesHigherTapOps)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "step5_sort_profit");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *base = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *dx = nir_u2f32(&b, nir_channel(&b, lid, 1));
+   nir_def *dy = nir_fadd(&b, dx, nir_imm_float(&b, 0.5f));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   /* Divergent runtime scales force Step 5 derived-IV fallback (Step 4 uniform
+    * versioning cannot apply). */
+   nir_def *x_pre = nir_fadd(&b, base, nir_imm_float(&b, 1.0f));
+   nir_def *x_s0 = nir_fadd(&b, base, nir_imm_float(&b, 2.0f));
+   nir_def *x_s1 = nir_fadd(&b, base, nir_imm_float(&b, 3.0f));
+   nir_def *y_s0 = nir_fadd(&b, base, nir_imm_float(&b, 4.0f));
+
+   /* Add live-across-loop divergent values so loop_peak sits near the top of
+    * the 128h tier (~112h): 1st derived IV (+6h -> +8 reserve = 126h <= 128h)
+    * fits, while a 2nd (+12h -> 132h > 128h) would cross the occupancy cliff. */
+   nir_def *keep[39];
+   for (unsigned i = 0; i < 39; ++i)
+      keep[i] = nir_fadd(&b, base, nir_imm_float(&b, (float)(i + 10)));
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   /* Put low-value y (4 ops/iter) FIRST in header phis, high-value x (12 ops/iter) SECOND. */
+   nir_phi_instr *y_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&y_phi->instr, &y_phi->def, 1, 32);
+   nir_phi_instr_add_src(y_phi, pre, base);
+   nir_def *y = &y_phi->def;
+
+   nir_phi_instr *x_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&x_phi->instr, &x_phi->def, 1, 32);
+   nir_phi_instr_add_src(x_phi, pre, base);
+   nir_def *x = &x_phi->def;
+
+   nir_def *yt0 = y;
+   nir_def *yt1 = nir_fadd(&b, y, dy);
+   nir_def *yt2 = nir_ffma(&b, dy, nir_imm_float(&b, 2.0f), y);
+   nir_def *yt3 = nir_ffma(&b, dy, nir_imm_float(&b, 3.0f), y);
+   nir_def *uy0 = nir_fmul(&b, yt0, y_s0);
+   nir_def *uy1 = nir_fmul(&b, yt1, y_s0);
+   nir_def *uy2 = nir_fmul(&b, yt2, y_s0);
+   nir_def *uy3 = nir_fmul(&b, yt3, y_s0);
+
+   nir_def *xt0 = x;
+   nir_def *xt1 = nir_fadd(&b, x, dx);
+   nir_def *xt2 = nir_ffma(&b, dx, nir_imm_float(&b, 2.0f), x);
+   nir_def *xt3 = nir_ffma(&b, dx, nir_imm_float(&b, 3.0f), x);
+   nir_def *ux0 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt0, x_pre), x_s0));
+   nir_def *ux1 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt1, x_pre), x_s0));
+   nir_def *ux2 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt2, x_pre), x_s0));
+   nir_def *ux3 = nir_fmul(&b, x_s1, nir_fmul(&b, nir_fadd(&b, xt3, x_pre), x_s0));
+
+   nir_def *acc = nir_fadd(&b, nir_fadd(&b, ux0, ux1), nir_fadd(&b, ux2, ux3));
+   acc = nir_fadd(&b, acc, nir_fadd(&b, nir_fadd(&b, uy0, uy1), nir_fadd(&b, uy2, uy3)));
+   nir_store_global(&b, acc, ptr, .align_mul = 4);
+
+   nir_def *x_next = nir_ffma(&b, dx, nir_imm_float(&b, 4.0f), x);
+   nir_def *y_next = nir_ffma(&b, dy, nir_imm_float(&b, 4.0f), y);
+
+   /* Keep unhandled in-loop use so neither can full-replace unconditionally. */
+   nir_push_if(&b, nir_flt(&b, nir_fadd(&b, x, y), nir_imm_float(&b, 0.0f)));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(y_phi, latch, y_next);
+   nir_phi_instr_add_src(x_phi, latch, x_next);
+   nir_instr_insert(nir_before_block(header), &y_phi->instr);
+   nir_instr_insert(nir_before_block(header), &x_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   /* Consume all 39 live-across values after the loop so they stay live in loop. */
+   nir_def *kacc = keep[0];
+   for (unsigned i = 1; i < 39; ++i)
+      kacc = nir_fadd(&b, kacc, keep[i]);
+   nir_store_global(&b, nir_fadd(&b, kacc, nir_fadd(&b, x, y)), ptr, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before step5 sort");
+   unsigned fmuls_before = count_loop_alu(loop, nir_op_fmul);
+   EXPECT_EQ(fmuls_before, 12u);
+
+   EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   clean_nir(b.shader);
+
+   nir_loop *loop_after = find_first_loop(b.shader);
+   ASSERT_NE(loop_after, nullptr);
+   /* Exactly 1 derived IV slot fits (2 orig phis + 1 derived = 3). */
+   EXPECT_EQ(count_loop_phis(loop_after), 3u);
+   /* High-value x (8 fmuls removed) must win over y (only 4 fmuls removed). */
+   EXPECT_EQ(count_loop_alu(loop_after, nir_op_fmul), 4u);
+
+   ralloc_free(b.shader);
+}
+
