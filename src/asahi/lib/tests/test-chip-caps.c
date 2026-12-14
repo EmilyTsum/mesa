@@ -281,6 +281,17 @@ test_vdm_usc_inval_elide(void)
    }
 }
 
+static void
+test_global_int64_atomics(void)
+{
+   for (unsigned i = 0; i <= AGX_CHIP_UNKNOWN; ++i) {
+      const enum agx_chip c = (enum agx_chip)i;
+      CHECK_CHIP(agx_chip_has_global_int64_atomics(c) ==
+                    (c == AGX_CHIP_G16G || c == AGX_CHIP_G17P),
+                 c);
+   }
+}
+
 /* shaderSharedInt64Atomics is exposed on both AGX3 paths (native AGX3, M5,
  * and G18G) and G13G (M1). */
 static void
@@ -316,6 +327,7 @@ main(void)
    test_cdm_pure_ssbo_weak();
    test_vdm_usc_inval_elide();
    test_shared_int64_atomics();
+   test_global_int64_atomics();
 
    if (failures) {
       fprintf(stderr, "agx_chip_caps: %u of %u checks failed\n", failures,

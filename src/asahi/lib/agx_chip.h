@@ -1166,6 +1166,15 @@ agx_chip_g17p_or_m5(enum agx_chip chip)
    return chip == AGX_CHIP_G17P || agx_chip_g17_m5(chip);
 }
 
+/* Buffer and image atomics share the same device-scope lock table.
+ * Shared memory atomics are lowered independently.
+ */
+static inline bool
+agx_chip_has_global_int64_atomics(enum agx_chip chip)
+{
+   return chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P;
+}
+
 /*
  * Whether Borealis exposes Vulkan 1.2 shaderSharedInt64Atomics. The compiler
  * runs agx_nir_lower_shared_atomic64() on every chip; it is hardware-qualified

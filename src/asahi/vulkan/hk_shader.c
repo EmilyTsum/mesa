@@ -521,6 +521,32 @@ hk_compute_pair_info_valid(const struct hk_compute_pair_info *pair)
    return false;
 }
 
+/* Unrolling before image lowering duplicates a texel address calculation
+ * and a lock loop for every R64 atomic in each iteration.
+ */
+static void
+hk_keep_atomic64_loop(nir_loop *loop)
+{
+   if (loop->control != nir_loop_control_none)
+      return;
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (hk_image_access_is_atomic64(intr) ||
+             ((intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+               intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) &&
+              intr->def.bit_size == 64)) {
+            loop->control = nir_loop_control_dont_unroll;
+            return;
+         }
+      }
+   }
+}
+
 void
 hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
 {
@@ -559,6 +585,11 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
     * nir_lower_io_vars_to_temporaries */
    UNUSED bool progress = false;
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_loop(loop, impl)
+         hk_keep_atomic64_loop(loop);
+   }
 
    do {
       progress = false;
@@ -8893,8 +8924,9 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
                   UNUSED void *_data)
 {
    nir_def *addr, *data = NULL, *cmp = NULL;
-   bool atomic = nir_intrinsic_has_access(intr) &&
-                 (nir_intrinsic_access(intr) & ACCESS_ATOMIC);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_has_access(intr) ? nir_intrinsic_access(intr) : 0;
+   const bool atomic = access & ACCESS_ATOMIC;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_global_atomic:
@@ -8953,6 +8985,32 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
    if (fs)
       nir_push_if(b, nir_inot(b, nir_is_helper_invocation(b, 1)));
 
+   /* A hot counter or texel can otherwise serialize a whole dispatch on
+    * two device fences per lane, while every losing lane keeps issuing CAS.
+    * Combine consecutive operations on the same word in a compute subgroup.
+    * Compare the full address: unrelated words can hash to the same lock.
+    * For a store or unused exchange, order the elected writer last. A load
+    * can broadcast one snapshot, and an unused add needs only the sum.
+    * Preserve individual volatile accesses and returned RMW values. */
+   const bool load = intr->intrinsic == nir_intrinsic_load_global;
+   const bool add = intr->intrinsic == nir_intrinsic_global_atomic &&
+                    nir_intrinsic_atomic_op(intr) == nir_atomic_op_iadd;
+   const bool xchg = intr->intrinsic == nir_intrinsic_global_atomic &&
+                     nir_intrinsic_atomic_op(intr) == nir_atomic_op_xchg;
+   const enum gl_access_qualifier locked_access =
+      ACCESS_COHERENT | (access & ACCESS_VOLATILE);
+   nir_def *same = NULL;
+   if (b->shader->info.stage == MESA_SHADER_COMPUTE &&
+       !(access & ACCESS_VOLATILE) &&
+       (load || store || ((add || xchg) && nir_def_is_unused(&intr->def)))) {
+      same = nir_vote_ieq(b, 1, addr);
+      if (add) {
+         nir_def *sum = nir_reduce(b, data, .reduction_op = nir_op_iadd);
+         data = nir_bcsel(b, same, sum, data);
+      }
+      nir_push_if(b, nir_ior(b, nir_inot(b, same), nir_elect(b, 1)));
+   }
+
    nir_push_loop(b);
    {
       nir_def *held =
@@ -8968,7 +9026,7 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *old = NULL, *value = data;
          if (!store) {
             old = nir_load_global(b, 1, 64, addr, .align_mul = 8,
-                                  .access = ACCESS_COHERENT);
+                                  .access = locked_access);
             nir_store_var(b, result, old, 1);
          }
 
@@ -8982,7 +9040,7 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
 
          if (value) {
             nir_store_global(b, value, addr, .align_mul = 8,
-                             .access = ACCESS_COHERENT);
+                             .access = locked_access);
          }
 
          nir_barrier(b, .memory_scope = SCOPE_DEVICE,
@@ -8995,27 +9053,36 @@ hk_lower_atomic64(nir_builder *b, nir_intrinsic_instr *intr,
       nir_pop_if(b, NULL);
    }
    nir_pop_loop(b, NULL);
-   if (fs)
+   if (fs || same)
       nir_pop_if(b, NULL);
 
-   if (store)
+   if (store) {
       nir_instr_remove(&intr->instr);
-   else
-      nir_def_replace(&intr->def, nir_load_var(b, result));
+   } else {
+      nir_def *old = nir_load_var(b, result);
+      if (same && load)
+         old = nir_bcsel(b, same, nir_read_first_invocation(b, old), old);
+      nir_def_replace(&intr->def, old);
+   }
    return true;
 }
 
 static void
 hk_lower_atomic64_nir(const struct hk_device *dev, nir_shader *nir)
 {
-   if (!nir || dev->dev.chip != AGX_CHIP_G17P)
+   if (!nir || !agx_chip_has_global_int64_atomics(dev->dev.chip))
       return;
 
    bool progress = false;
    NIR_PASS(progress, nir, nir_shader_intrinsics_pass, hk_lower_atomic64,
             nir_metadata_none, NULL);
-   if (progress)
+   if (progress) {
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      /* Sparse deferral may be followed by the abbreviated preprocessing
+       * path, which expects subgroup intrinsics to be lowered already. */
+      if (nir->info.stage == MESA_SHADER_COMPUTE)
+         NIR_PASS(_, nir, agx_nir_lower_subgroups_g17p);
+   }
 }
 
 /* R64 images hold R32G32_UINT texels (hk_format_to_pipe_format()), so 64-bit
@@ -9055,7 +9122,8 @@ hk_lower_image_64bit(nir_builder *b, nir_intrinsic_instr *intr,
             .format = PIPE_FORMAT_R64_UINT, .access = access);
          nir_def *texel = nir_load_global(b, 1, 64, addr, .align_mul = 8,
                                           .access = ACCESS_ATOMIC |
-                                                    ACCESS_COHERENT);
+                                                    ACCESS_COHERENT |
+                                                    (access & ACCESS_VOLATILE));
          /* Earlier passes may have shrunk the load below vec4. */
          nir_def_replace(
             &intr->def,
