@@ -16,8 +16,8 @@
 
 _Static_assert(offsetof(D3DDDI_DEVICECALLBACKS, pfnDeallocate2Cb) == 46 * sizeof(void *),
                "D3DDDI_DEVICECALLBACKS layout must match agxw_ddi_devicecallbacks");
-_Static_assert(sizeof(struct aurora_gpu_bridge_v4) == 64,
-               "aurora_gpu_bridge_v4 size must match AuroraGpuBridge v4 (LLP64)");
+_Static_assert(sizeof(struct aurora_gpu_bridge_v4) == (sizeof(void *) == 8 ? 64 : 36),
+               "aurora_gpu_bridge_v4 size must match AuroraGpuBridge v4");
 
 /* =========================================================================
  * Driver-Key Admission Gate & Diagnostics Log
@@ -868,6 +868,7 @@ fill_d3d11_1_funcs(D3D11_1DDI_DEVICEFUNCS *p)
    p->pfnDsSetConstantBuffers                     = aurora_DsSetConstantBuffers11_1;
    p->pfnCsSetConstantBuffers                     = aurora_CsSetConstantBuffers11_1;
    p->pfnResourceCopyRegion                       = aurora_ResourceCopyRegion_11_1;
+   p->pfnResourceConvertRegion                    = aurora_ResourceConvertRegion_11_1;
    p->pfnResourceUpdateSubresourceUP              = aurora_ResourceUpdateSubresourceUP_11_1;
    p->pfnFlush                                    = aurora_Flush11_1;
    p->pfnCalcPrivateBlendStateSize                = aurora_CalcPrivateBlendStateSize_11_1;
@@ -1035,7 +1036,8 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    aurora_perfstats_init();
    aurora_perfstats_tune_screen(dev->screen);
 
-   dev->pctx = dev->screen->context_create(dev->screen, NULL, 0);
+   dev->pctx = dev->screen->context_create(dev->screen, NULL,
+                                           PIPE_CONTEXT_ROBUST_BUFFER_ACCESS);
    if (!dev->pctx) {
       aurora_log("CreateDevice: screen->context_create failed");
       dev->screen->destroy(dev->screen);

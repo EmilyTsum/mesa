@@ -2738,6 +2738,17 @@ aurora_ResourceConvertRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
 }
 
 void APIENTRY
+aurora_ResourceConvertRegion_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
+                                  UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ,
+                                  D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
+                                  const D3D10_DDI_BOX *pSrcBox, UINT CopyFlags)
+{
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
+   aurora_ResourceCopyRegion_11_1(hDevice, hDst, DstSubresource, DstX, DstY, DstZ,
+                                  hSrc, SrcSubresource, pSrcBox, CopyFlags);
+}
+
+void APIENTRY
 aurora_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes)
 {
    (void)hRes;

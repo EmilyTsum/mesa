@@ -53,10 +53,10 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    if (!skip_unshared_blt_cb &&
        (!dev->hKMContext || !dev->pfnPresentCb || src_alloc == 0u)) {
       InterlockedDecrement(&dev->present_in_flight);
-      aurora_log("present(%s): refused ctx=%p cb=%p alloc=%u dst_alloc=%u flags=0x%x", tag,
-                 dev->hKMContext, (void *)dev->pfnPresentCb,
-                 (unsigned)src->hKMAllocation, (unsigned)dst_alloc,
-                 (unsigned)flags.Value);
+      aurora_log_err("present(%s): refused ctx=%p cb=%p alloc=%u dst_alloc=%u flags=0x%x", tag,
+                     dev->hKMContext, (void *)dev->pfnPresentCb,
+                     (unsigned)src->hKMAllocation, (unsigned)dst_alloc,
+                     (unsigned)flags.Value);
       return DXGI_ERROR_UNSUPPORTED;
    }
 

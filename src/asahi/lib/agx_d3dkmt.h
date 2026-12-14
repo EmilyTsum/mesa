@@ -169,9 +169,9 @@ struct agx_kmt_allocationinfo2 { /* D3DDDI_ALLOCATIONINFO2 */
    agx_kmt_gpuva GpuVirtualAddress;
    union {
       uint32_t Priority;
-      uint64_t Unused;
+      uintptr_t Unused;
    };
-   uint64_t Reserved[5];
+   uintptr_t Reserved[5];
 };
 
 /* D3DKMT_CREATEALLOCATIONFLAGS, d3dkmthk.h. Bit positions, not bitfields. */
@@ -294,8 +294,8 @@ struct agx_kmt_unlock2 { /* D3DKMT_UNLOCK2 */
 struct agx_kmt_invalidatecache { /* D3DKMT_INVALIDATECACHE */
    agx_kmt_handle hDevice;
    agx_kmt_handle hAllocation;
-   uint64_t Offset;
-   uint64_t Length;
+   size_t Offset;
+   size_t Length;
 };
 
 /* -------------------------------------------------------------------------
@@ -432,7 +432,7 @@ struct agx_kmt_updategpuva { /* D3DKMT_UPDATEGPUVIRTUALADDRESS */
    agx_kmt_handle hFenceObject;
    uint32_t NumOperations;
    struct agx_kmt_updategpuva_op *Operations;
-   uint64_t Reserved0;
+   size_t Reserved0;
    uint64_t Reserved1;
    uint64_t FenceValue;
    uint32_t Flags;
