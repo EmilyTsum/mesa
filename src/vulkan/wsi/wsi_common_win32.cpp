@@ -804,17 +804,45 @@ wsi_create_d3d11_image_mem(const struct wsi_swapchain *drv_chain,
     * - Triton/DXVK allocates MISC_SHARED textures with GPU-tiled OPTIMAL layout
     *   (uncompressed, matching this Vulkan driver's OPTIMAL image).
     * - Mesa's native Gallium AuroraD3D11 UMD allocates MISC_SHARED 2D textures
-    *   LINEAR (16/128-byte aligned pitch, 64 KiB aligned size).
-    * Auto-detect native AuroraD3D11 from the active UMD already loaded in this
-    * process after CreateTexture2D(), while keeping MESA_VK_WSI_D3D11_LINEAR_SHARED
-    * as an explicit 0/1 override for either path. */
-   const bool native_aurora_d3d11 =
-      GetModuleHandleA("AuroraD3D11Triton.dll") == NULL &&
-      GetModuleHandleA("dxvk_d3d11.dll") == NULL &&
-      (GetModuleHandleA("AuroraD3D11.dll") != NULL ||
-       GetModuleHandleA("AuroraD3D11_arm64.dll") != NULL ||
-       GetModuleHandleA("AuroraD3D11_ec.dll") != NULL ||
-       GetModuleHandleA("AuroraD3D11_x86.dll") != NULL);
+    *   LINEAR (16/128-byte aligned pitch, 64 KiB aligned size) — even when
+    *   packaged under the legacy AuroraD3D11Triton_{arm64,ec}.dll filenames.
+    * Auto-detect native AuroraD3D11 via its AuroraD3D11IsLinearShared export
+    * (with module-name fallback for older native AuroraD3D11.dll builds), while
+    * keeping MESA_VK_WSI_D3D11_LINEAR_SHARED as an explicit 0/1 override. */
+   bool native_aurora_d3d11 = false;
+   if (GetModuleHandleA("dxvk_d3d11.dll") == NULL) {
+      static const char *const kAuroraMods[] = {
+         "AuroraD3D11Triton_arm64.dll",
+         "AuroraD3D11Triton_ec.dll",
+         "AuroraD3D11Triton_x86.dll",
+         "AuroraD3D11Triton.dll",
+         "AuroraD3D11_arm64.dll",
+         "AuroraD3D11_ec.dll",
+         "AuroraD3D11_x86.dll",
+         "AuroraD3D11.dll",
+      };
+      typedef BOOL (WINAPI *PFN_AuroraD3D11IsLinearShared)(void);
+      for (unsigned i = 0; i < ARRAY_SIZE(kAuroraMods); i++) {
+         HMODULE mod = GetModuleHandleA(kAuroraMods[i]);
+         if (!mod)
+            continue;
+         PFN_AuroraD3D11IsLinearShared fn =
+            (PFN_AuroraD3D11IsLinearShared)GetProcAddress(
+               mod, "AuroraD3D11IsLinearShared");
+         if (fn && fn()) {
+            native_aurora_d3d11 = true;
+            break;
+         }
+      }
+      if (!native_aurora_d3d11 &&
+          GetModuleHandleA("AuroraD3D11Triton.dll") == NULL &&
+          (GetModuleHandleA("AuroraD3D11.dll") != NULL ||
+           GetModuleHandleA("AuroraD3D11_arm64.dll") != NULL ||
+           GetModuleHandleA("AuroraD3D11_ec.dll") != NULL ||
+           GetModuleHandleA("AuroraD3D11_x86.dll") != NULL)) {
+         native_aurora_d3d11 = true;
+      }
+   }
    const bool linear_shared =
       debug_get_bool_option("MESA_VK_WSI_D3D11_LINEAR_SHARED",
                             native_aurora_d3d11);

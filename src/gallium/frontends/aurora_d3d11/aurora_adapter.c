@@ -1272,6 +1272,13 @@ adapter_create_common(D3D10DDIARG_OPENADAPTER *pOpenData)
 
 __declspec(dllexport) HRESULT APIENTRY OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData);
 __declspec(dllexport) HRESULT APIENTRY OpenAdapter10(D3D10DDIARG_OPENADAPTER *pOpenData);
+__declspec(dllexport) BOOL APIENTRY AuroraD3D11IsLinearShared(void);
+
+__declspec(dllexport) BOOL APIENTRY
+AuroraD3D11IsLinearShared(void)
+{
+   return TRUE;
+}
 
 __declspec(dllexport) HRESULT APIENTRY
 OpenAdapter10_2(D3D10DDIARG_OPENADAPTER *pOpenData)
