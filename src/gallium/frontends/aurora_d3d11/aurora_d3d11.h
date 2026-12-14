@@ -455,6 +455,11 @@ struct aurora_pending_clear {
  * agx_d3dkmt_bridge's alive/in_flight pointers remain valid forever). */
 struct aurora_bridge_slot {
    D3DDDI_DEVICECALLBACKS callbacks_copy;
+   D3D10DDI_HRTCORELAYER hRTCoreLayer;
+   PFND3DWDDM2_0DDI_CREATECONTEXTVIRTUAL_CB wddm20_create_ctx_virtual_cb;
+   PFND3DDDI_CREATECONTEXTVIRTUALCB raw_kt_create_ctx_virtual_cb;
+   HANDLE render_hctx;
+   bool allow_wddm20_render_ctx;
    volatile LONG alive;
    volatile LONG in_flight;
    struct aurora_gpu_bridge_v4 bridge;
@@ -468,6 +473,7 @@ struct aurora_device {
    UINT interface_version;
    D3DDDI_DEVICECALLBACKS kt_callbacks;
    const D3D11DDI_CORELAYER_DEVICECALLBACKS *um_callbacks;
+   const D3DWDDM2_0DDI_CORELAYER_DEVICECALLBACKS *wddm20_um_callbacks;
 
    /* DXGI present callbacks captured in CreateDevice. */
    PFNDDXGIDDI_PRESENTCB pfnPresentCb;
@@ -858,7 +864,7 @@ void aurora_flush_locked(struct aurora_device *dev,
                          struct pipe_fence_handle **out_fence);
 void aurora_flush_all_pending_clears_locked(struct aurora_device *dev);
 void aurora_flush_shared_pending_clears_locked(struct aurora_device *dev);
-void aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
+bool aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
                                                 struct aurora_resource *res);
 void aurora_cancel_pending_clears_for_res_locked(struct aurora_device *dev,
                                                  struct aurora_resource *res);

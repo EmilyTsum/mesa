@@ -4724,6 +4724,36 @@ agx_context_get_last_submit_fence(struct pipe_context *pctx,
 }
 
 bool
+agx_context_ensure_queue(struct pipe_context *pctx)
+{
+   if (!pctx || !pctx->screen)
+      return false;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   if (ctx->any_faults)
+      return false;
+   if (ctx->queue_id == UINT32_MAX) {
+      struct agx_device *dev = agx_device(pctx->screen);
+      ctx->queue_id = agx_create_async_command_queue(
+         dev, ctx->virt_ring_idx - 1, &ctx->async_submit);
+      ctx->sib.id[0] = ctx->queue_id;
+   }
+   return ctx->queue_id != UINT32_MAX;
+}
+
+void
+agx_context_flush_deferred(struct pipe_context *pctx)
+{
+   if (!pctx || !pctx->screen)
+      return;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   struct agx_device *dev = agx_device(pctx->screen);
+   if (dev->is_d3dkmt && ctx->queue_id != UINT32_MAX)
+      (void)agx_d3dkmt_flush_queue(dev, ctx->queue_id);
+}
+
+bool
 agx_resource_has_active_writer(struct pipe_context *pctx,
                                struct pipe_resource *prsrc)
 {
@@ -4743,6 +4773,34 @@ agx_resource_has_active_writer(struct pipe_context *pctx,
          agx_writer_get(ctx, rsrc->separate_stencil->bo->handle);
       if (writer &&
           (agx_batch_is_active(writer) || agx_batch_is_queued(writer)))
+         return true;
+   }
+   return false;
+}
+
+bool
+agx_resource_has_pending_writer(struct pipe_context *pctx,
+                                struct pipe_resource *prsrc)
+{
+   if (!pctx || !prsrc)
+      return false;
+   pctx = threaded_context_unwrap_sync(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   while (agx_cleanup_batches(ctx) >= 0) {}
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   if (rsrc->bo) {
+      struct agx_batch *writer = agx_writer_get(ctx, rsrc->bo->handle);
+      if (writer &&
+          (agx_batch_is_active(writer) || agx_batch_is_queued(writer) ||
+           agx_batch_is_submitted(writer)))
+         return true;
+   }
+   if (rsrc->separate_stencil && rsrc->separate_stencil->bo) {
+      struct agx_batch *writer =
+         agx_writer_get(ctx, rsrc->separate_stencil->bo->handle);
+      if (writer &&
+          (agx_batch_is_active(writer) || agx_batch_is_queued(writer) ||
+           agx_batch_is_submitted(writer)))
          return true;
    }
    return false;
