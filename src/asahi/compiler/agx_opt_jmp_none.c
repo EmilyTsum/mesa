@@ -187,6 +187,132 @@ block_is_at_or_after(agx_context *ctx, agx_block *from, agx_block *target)
    return false;
 }
 
+static bool
+is_pure_alu_instr(const agx_instr *I)
+{
+   if (I->op == AGX_OPCODE_POP_EXEC || instr_after_logical_end(I))
+      return false;
+
+   const struct agx_opcode_info *info = &agx_opcodes_info[I->op];
+   return info->schedule_class == AGX_SCHEDULE_CLASS_NONE &&
+          info->can_reorder && info->can_eliminate;
+}
+
+static bool
+block_outside_range(const agx_block *blk, const agx_block *first,
+                    const agx_block *last)
+{
+   return blk->index < first->index || blk->index > last->index;
+}
+
+static bool
+is_short_sampled_loop_break_arm(agx_context *ctx, agx_block *from,
+                                agx_instr *from_I, agx_block *target,
+                                bool skip_to_end_of_target)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
+       ctx->stage != MESA_SHADER_COMPUTE || skip_to_end_of_target)
+      return false;
+
+   if (from_I->op != AGX_OPCODE_IF_ICMP && from_I->op != AGX_OPCODE_IF_FCMP)
+      return false;
+
+   if (from_I->nest == 0)
+      return false;
+
+   /* Require a single then block between `from` and `target`, with no else. */
+   agx_block *then_blk = agx_next_block(from);
+   if (!then_blk || then_blk == target || agx_next_block(then_blk) != target)
+      return false;
+
+   if (from->successors[0] != then_blk || from->successors[1] != target)
+      return false;
+
+   if (agx_num_predecessors(then_blk) != 1)
+      return false;
+
+   /* Normal matching pop_exec at target (no else_*). */
+   agx_instr *pop = agx_first_instr(target);
+   if (!pop || pop->op != AGX_OPCODE_POP_EXEC || pop->nest != from_I->nest)
+      return false;
+
+   /* The single then block must contain only pure ALU and end with an
+    * unconditional break (no nested control flow, no memory/texture/side
+    * effects). */
+   agx_instr *last = agx_last_instr(then_blk);
+   if (!last || last->op != AGX_OPCODE_BREAK || last->nest <= from_I->nest ||
+       !last->target)
+      return false;
+
+   agx_foreach_instr_in_block(then_blk, I) {
+      if (I == last)
+         break;
+      if (!is_pure_alu_instr(I))
+         return false;
+   }
+
+   /* Find the innermost natural loop containing `from`. */
+   agx_block *inner_header = NULL;
+   agx_block *inner_latch = NULL;
+   agx_foreach_block(ctx, blk) {
+      if (!blk->loop_header || blk->index > from->index)
+         continue;
+
+      agx_block *max_latch = NULL;
+      agx_foreach_block_from(ctx, blk, cand) {
+         agx_foreach_successor(cand, succ) {
+            if (succ == blk && cand->index >= blk->index) {
+               if (!max_latch || cand->index > max_latch->index)
+                  max_latch = cand;
+            }
+         }
+      }
+
+      if (max_latch && from->index <= max_latch->index) {
+         if (!inner_header || blk->index > inner_header->index) {
+            inner_header = blk;
+            inner_latch = max_latch;
+         }
+      }
+   }
+
+   if (!inner_header || !inner_latch)
+      return false;
+
+   /* Target pop_exec must stay in the loop, and the break must exit it. */
+   if (block_outside_range(target, inner_header, inner_latch))
+      return false;
+   if (!block_outside_range(last->target, inner_header, inner_latch))
+      return false;
+
+   bool has_sample = false;
+   unsigned exit_count = 0;
+   agx_foreach_block_from(ctx, inner_header, blk) {
+      bool exits = false;
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+            has_sample = true;
+         if ((I->op == AGX_OPCODE_BREAK || I->op == AGX_OPCODE_BREAK_IF_ICMP ||
+              I->op == AGX_OPCODE_BREAK_IF_FCMP) &&
+             I->target && block_outside_range(I->target, inner_header, inner_latch))
+            exits = true;
+      }
+
+      agx_foreach_successor(blk, succ) {
+         if (block_outside_range(succ, inner_header, inner_latch))
+            exits = true;
+      }
+
+      if (exits)
+         exit_count++;
+
+      if (blk == inner_latch)
+         break;
+   }
+
+   return has_sample && exit_count >= 2;
+}
+
 static void
 try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
                   agx_cursor cursor, agx_block *target,
@@ -233,7 +359,9 @@ try_insert_jmp_at(agx_context *ctx, agx_block *from, agx_instr *from_I,
    const bool low_cost_jmp =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ((ctx->stage == MESA_SHADER_FRAGMENT || uniform_cond) &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+      is_short_sampled_loop_break_arm(ctx, from, from_I, target,
+                                      skip_to_end_of_target);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
    if (!must_skip && cost_instructions < cost_jmp * inverse_probability)
       return;

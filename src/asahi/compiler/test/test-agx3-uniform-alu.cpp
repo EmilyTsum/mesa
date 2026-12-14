@@ -1409,6 +1409,240 @@ TEST(AGX3PixelTests, EmptyExecutionSkipsShortAluArmOnAgx3)
    }
 }
 
+TEST(AGX3PixelTests, ShortSampledLoopTerminalBreakArmOnAgx3cCompute)
+{
+   enum test_variant {
+      VARIANT_MATCH,
+      VARIANT_TOO_SHORT,
+      VARIANT_NO_SAMPLE,
+      VARIANT_SINGLE_EXIT,
+      VARIANT_SIDE_EFFECT,
+      VARIANT_NESTED_CF,
+      VARIANT_NO_BREAK,
+      VARIANT_HAS_ELSE,
+      VARIANT_AGX2,
+   };
+
+   const struct {
+      enum test_variant variant;
+      bool expect_jump;
+   } cases[] = {
+      {VARIANT_MATCH, true},
+      {VARIANT_TOO_SHORT, false},
+      {VARIANT_NO_SAMPLE, false},
+      {VARIANT_SINGLE_EXIT, false},
+      {VARIANT_SIDE_EFFECT, false},
+      {VARIANT_NESTED_CF, false},
+      {VARIANT_NO_BREAK, false},
+      {VARIANT_HAS_ELSE, false},
+      {VARIANT_AGX2, false},
+   };
+
+   for (const auto &c : cases) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = c.variant == VARIANT_AGX2 ? AGX_ISA_ENCODING_AGX2
+                                                   : AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip =
+         c.variant == VARIANT_AGX2 ? AGX_CHIP_G13G : AGX_CHIP_G17S;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_block *pre = list_first_entry(&b->shader->blocks, agx_block, link);
+      agx_block *hdr = agx_test_block(b->shader);
+      agx_block *then_blk = agx_test_block(b->shader);
+      agx_block *pop_blk = agx_test_block(b->shader);
+      agx_block *exit2_blk = agx_test_block(b->shader);
+      agx_block *pop2_blk = agx_test_block(b->shader);
+      agx_block *latch = agx_test_block(b->shader);
+      agx_block *after = agx_test_block(b->shader);
+
+      hdr->loop_header = true;
+      agx_block_add_successor(pre, hdr);
+      agx_block_add_successor(hdr, then_blk);
+      agx_block_add_successor(hdr, pop_blk);
+      if (c.variant == VARIANT_NO_BREAK)
+         agx_block_add_successor(then_blk, pop_blk);
+      else
+         agx_block_add_successor(then_blk, after);
+      agx_block_add_successor(pop_blk, exit2_blk);
+      agx_block_add_successor(pop_blk, pop2_blk);
+      if (c.variant == VARIANT_SINGLE_EXIT)
+         agx_block_add_successor(exit2_blk, pop2_blk);
+      else
+         agx_block_add_successor(exit2_blk, after);
+      agx_block_add_successor(pop2_blk, latch);
+      agx_block_add_successor(latch, hdr);
+
+      /* Header: optional sample + divergent if_fcmp to pop_blk */
+      agx_builder bh = agx_init_builder(b->shader, agx_after_block(hdr));
+      if (c.variant != VARIANT_NO_SAMPLE) {
+         agx_texture_sample_to(&bh, agx_register(4, AGX_SIZE_32),
+                               agx_register(6, AGX_SIZE_32), agx_zero(),
+                               agx_zero(), agx_zero(), agx_zero(), agx_zero(),
+                               AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD,
+                               0x1, false, false, false, AGX_GATHER_NONE,
+                               false);
+      }
+      agx_if_fcmp(&bh, agx_register(4, AGX_SIZE_32), agx_register(8, AGX_SIZE_32),
+                  1, AGX_FCOND_LT, false, pop_blk);
+
+      /* Then block: 10 pure ALU ops (or 3 for TOO_SHORT) + optional break */
+      agx_builder bt = agx_init_builder(b->shader, agx_after_block(then_blk));
+      unsigned n_alu = c.variant == VARIANT_TOO_SHORT ? 3 : 10;
+      for (unsigned i = 0; i < n_alu; ++i) {
+         agx_iadd_to(&bt, agx_register(10, AGX_SIZE_32),
+                     agx_register(10, AGX_SIZE_32), agx_immediate(1), 0);
+      }
+      if (c.variant == VARIANT_SIDE_EFFECT)
+         agx_device_store(&bt, agx_register(10, AGX_SIZE_32),
+                          agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                          AGX_FORMAT_I32, 0x1, 0, false);
+      if (c.variant == VARIANT_NESTED_CF) {
+         agx_if_icmp(&bt, agx_register(10, AGX_SIZE_32), agx_immediate(0), 1,
+                     AGX_ICOND_UEQ, false, pop_blk);
+         agx_pop_exec(&bt, 1);
+      }
+      if (c.variant != VARIANT_NO_BREAK)
+         agx_break(&bt, 2, after);
+
+      /* Matching pop_exec (or else_icmp for negative test) */
+      agx_builder bp = agx_init_builder(b->shader, agx_after_block(pop_blk));
+      if (c.variant == VARIANT_HAS_ELSE)
+         agx_else_icmp(&bp, agx_zero(), agx_zero(), 1, AGX_ICOND_UEQ, false,
+                       pop_blk);
+      else
+         agx_pop_exec(&bp, 1);
+      agx_if_icmp(&bp, agx_register(12, AGX_SIZE_32), agx_immediate(0), 1,
+                  AGX_ICOND_UEQ, false, pop2_blk);
+
+      /* Second exit arm (short, cost 4, must stay jump-free) */
+      agx_builder be2 = agx_init_builder(b->shader, agx_after_block(exit2_blk));
+      agx_mov_imm_to(&be2, agx_register(14, AGX_SIZE_32), 0);
+      agx_mov_imm_to(&be2, agx_register(16, AGX_SIZE_32), 0);
+      agx_mov_imm_to(&be2, agx_register(18, AGX_SIZE_32), 0);
+      if (c.variant != VARIANT_SINGLE_EXIT)
+         agx_break(&be2, 2, after);
+
+      agx_builder bp2 = agx_init_builder(b->shader, agx_after_block(pop2_blk));
+      agx_pop_exec(&bp2, 1);
+
+      agx_builder bl = agx_init_builder(b->shader, agx_after_block(latch));
+      agx_jmp_exec_any(&bl, hdr);
+      agx_pop_exec(&bl, 1);
+
+      agx_builder ba = agx_init_builder(b->shader, agx_after_block(after));
+      agx_stop(&ba);
+
+      agx_opt_jmp_none(b->shader);
+
+      agx_instr *hdr_last = agx_last_instr(hdr);
+      EXPECT_EQ(hdr_last->op == AGX_OPCODE_JMP_EXEC_NONE, c.expect_jump)
+         << "variant=" << c.variant;
+      if (c.expect_jump) {
+         /* Must target the matching pop_exec block, never the loop exit. */
+         EXPECT_EQ(hdr_last->target, pop_blk);
+         EXPECT_NE(hdr_last->target, after);
+      }
+
+      /* Short second exit arm (cost 4) must never get a jump. */
+      agx_instr *pop_last = agx_last_instr(pop_blk);
+      EXPECT_NE(pop_last->op, AGX_OPCODE_JMP_EXEC_NONE);
+
+      /* Verify AGX execution-mask nesting semantics with and without the
+       * jmp_exec_none across no hits, all hits, mixed hits, and exhausted
+       * counter with no hit. */
+      if (c.variant == VARIANT_MATCH) {
+         auto simulate = [](bool with_jmp, uint8_t hit_mask, uint8_t max_iters) {
+            constexpr unsigned N = 4;
+            unsigned r0l[N] = {0, 0, 0, 0};
+            unsigned hit[N] = {0, 0, 0, 0};
+            unsigned iters[N] = {0, 0, 0, 0};
+            unsigned skipped_body = 0;
+
+            for (unsigned iter = 0; iter < 8; ++iter) {
+               /* if_fcmp (hit on lane i at iter == 1 if bit set in hit_mask) */
+               for (unsigned i = 0; i < N; ++i) {
+                  if (r0l[i] > 0) {
+                     r0l[i]++;
+                  } else {
+                     bool cond = (iter == 1) && ((hit_mask >> i) & 1);
+                     if (!cond)
+                        r0l[i] = 1;
+                  }
+               }
+               bool any_active = false;
+               for (unsigned i = 0; i < N; ++i)
+                  any_active |= (r0l[i] == 0);
+
+               if (with_jmp && !any_active) {
+                  skipped_body++;
+               } else {
+                  /* then_blk: record hit and break n=2 */
+                  for (unsigned i = 0; i < N; ++i) {
+                     if (r0l[i] == 0) {
+                        hit[i] = 1;
+                        r0l[i] = 2;
+                     }
+                  }
+               }
+               /* pop_blk: pop_exec n=1 */
+               for (unsigned i = 0; i < N; ++i) {
+                  if (r0l[i] > 0)
+                     r0l[i]--;
+               }
+               /* Second exit: counter exhaustion */
+               for (unsigned i = 0; i < N; ++i) {
+                  if (r0l[i] > 0) {
+                     r0l[i]++;
+                  } else {
+                     iters[i]++;
+                     if (iters[i] < max_iters)
+                        r0l[i] = 1;
+                  }
+               }
+               for (unsigned i = 0; i < N; ++i) {
+                  if (r0l[i] == 0)
+                     r0l[i] = 2;
+               }
+               for (unsigned i = 0; i < N; ++i) {
+                  if (r0l[i] > 0)
+                     r0l[i]--;
+               }
+               bool cont = false;
+               for (unsigned i = 0; i < N; ++i)
+                  cont |= (r0l[i] == 0);
+               if (!cont)
+                  break;
+            }
+            /* loop exit pop_exec n=1 */
+            for (unsigned i = 0; i < N; ++i) {
+               if (r0l[i] > 0)
+                  r0l[i]--;
+            }
+            uint32_t digest = 0;
+            for (unsigned i = 0; i < N; ++i)
+               digest = digest * 31 + r0l[i] * 7 + hit[i] * 3 + iters[i];
+            return std::pair<uint32_t, unsigned>{digest, skipped_body};
+         };
+
+         /* No hits, all hits, mixed hits, and exhausted counter with no hit. */
+         for (auto [mask, max_it] : std::initializer_list<std::pair<uint8_t, uint8_t>>{
+                 {0x0, 3}, {0xf, 3}, {0x5, 3}, {0x0, 1}}) {
+            auto ref = simulate(false, mask, max_it);
+            auto opt = simulate(true, mask, max_it);
+            EXPECT_EQ(opt.first, ref.first);
+            if (mask == 0x0) {
+               EXPECT_GT(opt.second, 0u);
+            }
+         }
+      }
+
+      ralloc_free(mem);
+   }
+}
+
 TEST(AGX3UniformALU, M5NativeMultiplyAndFmaUniformWitnesses)
 {
    const struct {
