@@ -467,6 +467,7 @@ struct aurora_d3d12_heap {
    bool use_write_watch;
    bool in_ww_list;
    bool wc_via_vk;
+   bool cpu_via_vk;
    SRWLOCK map_lock;
    void *cpu_ptr;
    void *wc_ptr;
@@ -607,6 +608,9 @@ struct aurora_d3d12_desc_heap {
    struct aurora_d3d12_bindless_entry *bindless_entries;
    uint32_t bindless_entry_count;
    uint32_t bindless_entry_cap;
+   struct aurora_d3d12_view_ref **retired_views;
+   uint32_t retired_view_count;
+   uint32_t retired_view_cap;
    bool tracked_in_list;
    struct aurora_d3d12_desc_heap *next;
 };

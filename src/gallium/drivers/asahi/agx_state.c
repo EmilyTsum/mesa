@@ -750,27 +750,35 @@ agx_create_sampler_state(struct pipe_context *pctx,
       state->wrap_t == PIPE_TEX_WRAP_CLAMP ||
       state->wrap_r == PIPE_TEX_WRAP_CLAMP;
 
-   if (uses_border && state->border_color_format != PIPE_FORMAT_NONE) {
+   if (uses_border) {
       union pipe_color_union border = state->border_color;
       enum pipe_format format =
-         fixup_border_zs(state->border_color_format, &border);
-      const bool integer = util_format_is_pure_integer(format);
+         state->border_color_format != PIPE_FORMAT_NONE
+            ? fixup_border_zs(state->border_color_format, &border)
+            : PIPE_FORMAT_NONE;
+      const bool integer =
+         format != PIPE_FORMAT_NONE && util_format_is_pure_integer(format);
 
       /* A fixed-point depth comparison uses the border depth clamped to
        * [0, 1]; a floating-point one uses it unclamped. Z24 is clamped
        * above, before its promotion to Z32F. */
-      const struct util_format_description *zdesc =
-         util_format_description(format);
-      if (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE &&
-          util_format_has_depth(zdesc) &&
-          zdesc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
-         border.f[0] = SATURATE(border.f[0]);
+      if (format != PIPE_FORMAT_NONE) {
+         const struct util_format_description *zdesc =
+            util_format_description(format);
+         if (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE &&
+             util_format_has_depth(zdesc) &&
+             zdesc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
+            border.f[0] = SATURATE(border.f[0]);
+      }
 
       if (!agx_gallium_classify_standard_border(
              border.ui, integer, &so->border_colour)) {
          so->uses_custom_border = true;
          so->border_colour = AGX_BORDER_COLOUR_CUSTOM;
-         agx_pack_border(&so->border, border.ui, format);
+         agx_pack_border(&so->border, border.ui,
+                         format != PIPE_FORMAT_NONE
+                            ? format
+                            : PIPE_FORMAT_R32G32B32A32_FLOAT);
          memcpy(so->custom_border, border.ui, sizeof(so->custom_border));
       }
    }
@@ -8280,8 +8288,23 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          if (custom_borders) {
             STATIC_ASSERT(sizeof(sampler->border) == AGX_BORDER_LENGTH);
 
-            memcpy(out_sampler + AGX_SAMPLER_LENGTH, &sampler->border,
-                   AGX_BORDER_LENGTH);
+            if (sampler->uses_custom_border &&
+                sampler->base.border_color_format == PIPE_FORMAT_NONE &&
+                i < ctx->stage[stage].texture_count &&
+                ctx->stage[stage].textures[i] &&
+                ctx->stage[stage].textures[i]->base.format != PIPE_FORMAT_NONE &&
+                !util_format_is_compressed(ctx->stage[stage].textures[i]->base.format)) {
+               union pipe_color_union border = sampler->base.border_color;
+               enum pipe_format dyn_fmt = fixup_border_zs(
+                  ctx->stage[stage].textures[i]->base.format, &border);
+               struct agx_border_packed dyn_border;
+               agx_pack_border(&dyn_border, border.ui, dyn_fmt);
+               memcpy(out_sampler + AGX_SAMPLER_LENGTH, &dyn_border,
+                      AGX_BORDER_LENGTH);
+            } else {
+               memcpy(out_sampler + AGX_SAMPLER_LENGTH, &sampler->border,
+                      AGX_BORDER_LENGTH);
+            }
          } else {
             assert(!sampler->uses_custom_border && "invalid combination");
          }
@@ -8317,7 +8340,20 @@ agx_upload_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
    if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER)
       agx_set_sampler_uniforms(batch, stage);
 
-   if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER)
+   bool dirty_samplers = (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER) != 0;
+   if (!dirty_samplers && (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_IMAGE) &&
+       !agx_chip_agx3_path(agx_device(ctx->base.screen)->chip)) {
+      for (unsigned i = 0; i < ctx->stage[stage].sampler_count; ++i) {
+         struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
+         if (sampler && sampler->uses_custom_border &&
+             sampler->base.border_color_format == PIPE_FORMAT_NONE) {
+            dirty_samplers = true;
+            break;
+         }
+      }
+   }
+
+   if (dirty_samplers)
       agx_upload_samplers(batch, cs, stage);
 
    agx_upload_stage_table(batch, cs);

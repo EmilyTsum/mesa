@@ -131,6 +131,9 @@ struct wsi_win32_swapchain {
       IDXGISwapChain1 *swapchain;
       HWND swapchain_hwnd;
       struct wsi_win32_swapchain *next_global;
+      bool destroying;
+      bool present_stopping;
+      uint32_t global_pins;
       ID3D11Texture2D *headless_target;
       bool present_thread_active;
       bool present_stop;
@@ -1136,31 +1139,9 @@ wsi_win32_image_finish(struct wsi_win32_swapchain *chain,
 }
 
 static SRWLOCK g_wsi_d3d11_global_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_wsi_d3d11_global_cv = CONDITION_VARIABLE_INIT;
 static struct wsi_win32_swapchain *g_wsi_d3d11_swapchains = NULL;
 static volatile LONG g_wsi_diag_lines = 0;
-
-static void
-wsi_win32_diag_log(const char *fmt, ...)
-{
-   if (InterlockedIncrement(&g_wsi_diag_lines) > 256)
-      return;
-   char buf[512];
-   int off = snprintf(buf, sizeof(buf), "[pid=%lu tid=%lu] ",
-                      (unsigned long)GetCurrentProcessId(),
-                      (unsigned long)GetCurrentThreadId());
-   if (off < 0 || (size_t)off >= sizeof(buf))
-      return;
-   va_list ap;
-   va_start(ap, fmt);
-   vsnprintf(buf + off, sizeof(buf) - (size_t)off, fmt, ap);
-   va_end(ap);
-   OutputDebugStringA(buf);
-   FILE *f = fopen("C:\\Temp\\wsi_win32_diag.log", "a");
-   if (f) {
-      fputs(buf, f);
-      fclose(f);
-   }
-}
 
 static bool
 wsi_win32_trace_enabled(void)
@@ -1174,6 +1155,34 @@ wsi_win32_trace_enabled(void)
 }
 
 static void
+wsi_win32_diag_log(const char *fmt, ...)
+{
+   if (!wsi_win32_trace_enabled())
+      return;
+   if (InterlockedIncrement(&g_wsi_diag_lines) > 256)
+      return;
+   char buf[512];
+   int off = snprintf(buf, sizeof(buf), "[pid=%lu tid=%lu] ",
+                      (unsigned long)GetCurrentProcessId(),
+                      (unsigned long)GetCurrentThreadId());
+   if (off < 0 || (size_t)off >= sizeof(buf))
+      return;
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(buf + off, sizeof(buf) - (size_t)off, fmt, ap);
+   va_end(ap);
+   OutputDebugStringA(buf);
+   const char *trace_file = getenv("AGX_WSI_TRACE_FILE");
+   if (trace_file && trace_file[0]) {
+      FILE *f = fopen(trace_file, "a");
+      if (f) {
+         fputs(buf, f);
+         fclose(f);
+      }
+   }
+}
+
+static void
 wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain);
 
 static VkResult
@@ -1183,9 +1192,13 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
    struct wsi_win32_swapchain *chain =
       (struct wsi_win32_swapchain *) drv_chain;
 
-   /* Unlink from process-global HWND registry first so no concurrent creator
-    * can grab this chain while we stop its present thread and free it. */
+   /* Mark destroying, unlink from the process-global registry, and wait for
+    * any concurrent swapchain creator that pinned this chain to finish
+    * draining its present thread before we stop/free it. Marking destroying
+    * before stopping the thread also prevents attached_on_retry from
+    * re-inserting this chain onto g_wsi_d3d11_swapchains. */
    AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
+   chain->d3d11.destroying = true;
    {
       struct wsi_win32_swapchain **pp = &g_wsi_d3d11_swapchains;
       while (*pp) {
@@ -1196,6 +1209,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
          }
          pp = &(*pp)->d3d11.next_global;
       }
+   }
+   while (chain->d3d11.global_pins > 0) {
+      SleepConditionVariableSRW(&g_wsi_d3d11_global_cv,
+                                &g_wsi_d3d11_global_lock, INFINITE, 0);
    }
    ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
 
@@ -1632,17 +1649,19 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
 
    if (attached_on_retry) {
       AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
-      bool found = false;
-      for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
-           it = it->d3d11.next_global) {
-         if (it == chain) {
-            found = true;
-            break;
+      if (!chain->d3d11.destroying) {
+         bool found = false;
+         for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
+              it = it->d3d11.next_global) {
+            if (it == chain) {
+               found = true;
+               break;
+            }
          }
-      }
-      if (!found) {
-         chain->d3d11.next_global = g_wsi_d3d11_swapchains;
-         g_wsi_d3d11_swapchains = chain;
+         if (!found) {
+            chain->d3d11.next_global = g_wsi_d3d11_swapchains;
+            g_wsi_d3d11_swapchains = chain;
+         }
       }
       ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
    }
@@ -1981,23 +2000,44 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
 
    /* Also drain any OTHER swapchain bound to this HWND across all VkInstances
-    * in this process before touching IDXGISwapChain1 ownership. */
+    * in this process before touching IDXGISwapChain1 ownership. Pin the
+    * target under g_wsi_d3d11_global_lock across the lock drop so a concurrent
+    * wsi_win32_swapchain_destroy() cannot free it while we stop its thread. */
    if (hwnd) {
       for (;;) {
          struct wsi_win32_swapchain *to_stop = NULL;
-         AcquireSRWLockShared(&g_wsi_d3d11_global_lock);
+         bool wait_other_stopper = false;
+         AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
          for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
               it = it->d3d11.next_global) {
-            if (it != chain && it->d3d11.swapchain_hwnd == hwnd &&
-                it->d3d11.present_thread_active) {
+            if (it == chain || it->wnd != hwnd || it->d3d11.destroying)
+               continue;
+            if (it->d3d11.present_stopping) {
+               wait_other_stopper = true;
+               break;
+            }
+            if (it->d3d11.present_thread_active) {
+               it->d3d11.present_stopping = true;
+               it->d3d11.global_pins++;
                to_stop = it;
                break;
             }
          }
-         ReleaseSRWLockShared(&g_wsi_d3d11_global_lock);
+         if (wait_other_stopper) {
+            SleepConditionVariableSRW(&g_wsi_d3d11_global_cv,
+                                      &g_wsi_d3d11_global_lock, INFINITE, 0);
+            ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
+            continue;
+         }
+         ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
          if (!to_stop)
             break;
          wsi_win32_d3d11_stop_present_thread(to_stop);
+         AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
+         to_stop->d3d11.present_stopping = false;
+         to_stop->d3d11.global_pins--;
+         WakeAllConditionVariable(&g_wsi_d3d11_global_cv);
+         ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
       }
    }
 
@@ -2009,12 +2049,11 @@ wsi_win32_surface_create_swapchain_d3d11(
    IDXGISwapChain1 *reused_sc = NULL;
    bool detached_other_same_dev = false;
    AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
-   if (old_chain && old_chain->wsi != wsi && old_chain->d3d11.swapchain &&
-       old_chain->d3d11.swapchain_hwnd == hwnd) {
+   if (old_chain && old_chain->wsi != wsi && old_chain->wnd == hwnd) {
       struct wsi_win32 *ow = old_chain->wsi;
       if (ow && ow->d3d11.lock_init)
          mtx_lock(&ow->d3d11.lock);
-      if (old_chain->d3d11.swapchain) {
+      if (old_chain->d3d11.swapchain && old_chain->d3d11.swapchain_hwnd == hwnd) {
          old_chain->d3d11.swapchain->Release();
          old_chain->d3d11.swapchain = NULL;
          old_chain->d3d11.swapchain_hwnd = NULL;
@@ -2028,7 +2067,7 @@ wsi_win32_surface_create_swapchain_d3d11(
    }
    for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
         it = it->d3d11.next_global) {
-      if (it == chain || it->wsi == wsi || it->d3d11.swapchain_hwnd != hwnd)
+      if (it == chain || it->wsi == wsi || it->wnd != hwnd)
          continue;
       struct wsi_win32 *ow = it->wsi;
       if (ow && ow->d3d11.lock_init)

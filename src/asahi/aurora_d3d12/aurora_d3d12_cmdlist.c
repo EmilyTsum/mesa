@@ -1173,13 +1173,10 @@ d3d12_state_to_vk_stage_access(const struct aurora_d3d12_cmdlist *cmd,
    if (st & D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS) {
       if (is_compute_cl) {
          stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-      } else if (is_src && cmd &&
-                 cmd->pending_compute_uav_write && !cmd->pending_gfx_uav_write) {
-         stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-      } else if (is_src && cmd &&
-                 cmd->pending_gfx_uav_write && !cmd->pending_compute_uav_write) {
-         stage |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
       } else {
+         /* Keep both compute and graphics stages in srcStageMask on Direct
+          * queues so cross-command-list UAV writes from an earlier command
+          * list on the same queue are always ordered. */
          stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                   VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
       }
@@ -1491,7 +1488,6 @@ emit_full_memory_barrier(struct aurora_d3d12_cmdlist *cmd)
    cmd->uav_bar_src_for_gfx = 0;
    cmd->pending_gfx_uav_write = false;
    cmd->pending_compute_uav_write = false;
-   cmd->is_present_cmd = false;
 }
 
 static void
@@ -2546,12 +2542,16 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
             w.pBufferInfo = &bi;
             dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
          }
-         ReleaseSRWLockShared(&dev->res_lock);
+         /* Perform heap promotion/write-watch demotion while still holding
+          * res_lock shared so DestroyHeapAndResource() (which takes res_lock
+          * exclusive in res_list_remove/heap_list_remove before freeing heap)
+          * cannot free root_heap concurrently. */
          if (root_heap) {
             aurora_d3d12_heap_promote_cpu_write(root_heap);
             if (root_is_uav)
                aurora_d3d12_heap_disable_write_watch(root_heap);
          }
+         ReleaseSRWLockShared(&dev->res_lock);
          continue;
       }
 
@@ -5701,18 +5701,11 @@ aurora_d3d12_ResourceBarrier(
          end_render_pass_if_active(cmd);
          cmd->pending_gfx_uav_write = true;
       }
-      VkPipelineStageFlags2 uav_src = 0;
-      if (cmd->qclass == AURORA_QCLASS_COMPUTE) {
-         uav_src = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-      } else {
-         if (cmd->pending_compute_uav_write)
-            uav_src |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-         if (cmd->pending_gfx_uav_write)
-            uav_src |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
-         if (uav_src == 0)
-            uav_src = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
-      }
+      VkPipelineStageFlags2 uav_src =
+         (cmd->qclass == AURORA_QCLASS_COMPUTE)
+            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
       cmd->uav_bar_src_for_compute |= uav_src;
       if (cmd->qclass != AURORA_QCLASS_COMPUTE)
          cmd->uav_bar_src_for_gfx |= uav_src;

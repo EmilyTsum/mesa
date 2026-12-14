@@ -736,9 +736,22 @@ compile_vertex_list(struct gl_context *ctx)
 
       /* Increase indices storage if the original estimation was too small. */
       if (idx + verts_per_primitive * vertex_count > max_index_count) {
-         max_index_count = max_index_count + verts_per_primitive * vertex_count;
-         indices = (uint32_t*) realloc(indices, max_index_count * sizeof(uint32_t));
-         tmp_indices = all_prims_supported ? NULL : realloc(tmp_indices, max_index_count * sizeof(uint32_t));
+         int new_max = max_index_count + verts_per_primitive * vertex_count;
+         uint32_t *new_indices = (uint32_t *)realloc(indices, new_max * sizeof(uint32_t));
+         if (new_indices == NULL) {
+            _mesa_error(ctx, GL_OUT_OF_MEMORY, "indices allocation failed");
+            goto oom_fail;
+         }
+         indices = new_indices;
+         if (!all_prims_supported) {
+            void *new_tmp = realloc(tmp_indices, new_max * sizeof(uint32_t));
+            if (new_tmp == NULL) {
+               _mesa_error(ctx, GL_OUT_OF_MEMORY, "indices allocation failed");
+               goto oom_fail;
+            }
+            tmp_indices = new_tmp;
+         }
+         max_index_count = new_max;
       }
 
       /* Line strips may get converted to lines */
@@ -757,9 +770,20 @@ compile_vertex_list(struct gl_context *ctx)
          if (!new_count)
             continue;
          if (idx + new_count > max_index_count) {
-            max_index_count = idx + new_count;
-            indices = (uint32_t*) realloc(indices, max_index_count * sizeof(uint32_t));
-            tmp_indices = realloc(tmp_indices, max_index_count * sizeof(uint32_t));
+            int new_max = idx + new_count;
+            uint32_t *new_indices = (uint32_t *)realloc(indices, new_max * sizeof(uint32_t));
+            if (new_indices == NULL) {
+               _mesa_error(ctx, GL_OUT_OF_MEMORY, "indices allocation failed");
+               goto oom_fail;
+            }
+            indices = new_indices;
+            void *new_tmp = realloc(tmp_indices, new_max * sizeof(uint32_t));
+            if (new_tmp == NULL) {
+               _mesa_error(ctx, GL_OUT_OF_MEMORY, "indices allocation failed");
+               goto oom_fail;
+            }
+            tmp_indices = new_tmp;
+            max_index_count = new_max;
          }
          trans_func(original_prims[i].start, new_count, tmp_indices);
          vertex_count = new_count;
@@ -1169,6 +1193,18 @@ compile_vertex_list(struct gl_context *ctx)
    /* Reset our structures for the next run of vertices:
     */
    reset_counters(ctx);
+   return;
+
+oom_fail:
+   free(indices);
+   free(tmp_indices);
+   free(merged_prims);
+   free(temp_vertices_buffer);
+   if (vertex_to_index)
+      _mesa_hash_table_destroy(vertex_to_index, NULL);
+   free(node->cold->prims);
+   node->cold->prims = NULL;
+   save->out_of_memory = true;
 }
 
 

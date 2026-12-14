@@ -832,8 +832,12 @@ aurora_CreateSampler(D3D10DDI_HDEVICE hDevice,
       s->reduction_mode = PIPE_TEX_REDUCTION_WEIGHTED_AVERAGE;
    }
    memcpy(s->border_color.f, pDesc->BorderColor, sizeof(float) * 4u);
+   /* D3D11 samplers do not declare a texture format; leave non-comparison
+    * border_color_format as PIPE_FORMAT_NONE so Asahi uses format-independent
+    * float custom borders on AGX3/G17P and packs against the bound texture's
+    * format at draw time on AGX1/AGX2. */
    s->border_color_format =
-      (reduction == 1u) ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_R8G8B8A8_UNORM;
+      (reduction == 1u) ? PIPE_FORMAT_Z32_FLOAT : PIPE_FORMAT_NONE;
 
    aurora_lock(dev);
    st->cso = dev->pctx->create_sampler_state(dev->pctx, s);

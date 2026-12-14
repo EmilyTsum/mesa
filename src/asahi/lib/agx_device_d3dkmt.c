@@ -3401,6 +3401,11 @@ d3dkmt_mark_va_cpu_written_chunk(struct agx_device *dev, uint64_t gpu_va,
                      .gen = gen,
                      .explicit_sync = false,
                   };
+            } else {
+               /* All slots are non-explicit and could not coalesce further:
+                * fail closed so KMD sweeps CPU-visible shadows on submit
+                * instead of silently dropping the dirty range. */
+               ws->explicit_dirty_overflow_gen = gen;
             }
          }
       }
@@ -3487,9 +3492,11 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
       }
    }
 
-   /* Drain write-watched / freshly-unmapped non-CpuAuth ranges second; any
-    * oversized burst safely defers via min_skipped_gen without tripping the
-    * explicit-sync fallback sweep. */
+   /* Drain write-watched / freshly-unmapped non-CpuAuth ranges second. If any
+    * range cannot fit in the 256-range / 16384-page v6 read_ranges budget,
+    * fail closed for the current submit via explicit_sync_fallback so KMD
+    * sweeps CPU-visible shadows before GPU execution, and keep min_skipped_gen
+    * capped so skipped ranges are also re-queued on subsequent submits. */
    uint64_t min_skipped_gen = UINT64_MAX;
    for (uint32_t i = 0; i < ws->explicit_dirty_count; ++i) {
       const struct agx_d3dkmt_dirty_range *e = &ws->explicit_dirty[i];
@@ -3500,8 +3507,14 @@ d3dkmt_explicit_dirty_drain(struct agx_d3dkmt_winsys *ws,
                                   read_pages, e->gpu_va, e->length, e->bo_va,
                                   e->bo_end)) {
          (*named)++;
-      } else if (e->gen < min_skipped_gen) {
-         min_skipped_gen = e->gen;
+      } else {
+         if (explicit_sync_fallback) {
+            *explicit_sync_fallback = true;
+            if (fallback_reason)
+               *fallback_reason |= (1u << 4);
+         }
+         if (e->gen < min_skipped_gen)
+            min_skipped_gen = e->gen;
       }
    }
    if (exp_dirty_out)

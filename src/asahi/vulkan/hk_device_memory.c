@@ -723,8 +723,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
          if (ded_img != NULL &&
              ded_img->vk.usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
-            mem->bo->flags |= AGX_BO_NO_AMBIENT_CPU_READ;
-            __atomic_add_fetch(&dev->dev.bo_table_gen, 1u, __ATOMIC_RELEASE);
+            agx_d3dkmt_bo_set_ambient_cpu_read(&dev->dev, mem->bo, false, false);
          }
       }
    } else

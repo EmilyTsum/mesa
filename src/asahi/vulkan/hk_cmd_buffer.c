@@ -2141,21 +2141,6 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
  *     instead of forcing every ZERO_INITIALIZED_EXT image uncompressed.
  *
  * Of an ownership transfer, only the acquire initializes (*acquire). */
-static inline uint32_t
-hk_image_range_mip_mask(const struct hk_image *image,
-                        const VkImageSubresourceRange *range)
-{
-   const uint32_t level_count =
-      vk_image_subresource_level_count(&image->vk, range);
-   uint32_t mask = 0;
-   for (uint32_t l = 0; l < level_count; ++l) {
-      const uint32_t mip = range->baseMipLevel + l;
-      if (mip < 32u)
-         mask |= (1u << mip);
-   }
-   return mask;
-}
-
 static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
@@ -2180,30 +2165,9 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
          /* On Gen9/HAL200 (e.g. G15S M3 Pro) and AGX2, zeroed or recycled BO
           * compression metadata bytes (0x00 or stale) do NOT decode as solid
           * zero or uncompressed; partial/scissored draws and texture atlas
-          * uploads after UNDEFINED -> * transitions read corrupted pink tiles
-          * unless compressed metadata is initialized once per image mip. Once
-          * initialized, subsequent GPU writes maintain valid metadata, so
-          * per-frame UNDEFINED -> * discards skip redundant CDM clears. */
-         const uint32_t mip_mask =
-            hk_image_range_mip_mask(image, &bar->subresourceRange);
-         if ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
-             mip_mask == 0u) {
-            needs_init = true;
-         } else {
-            unsigned first_plane, last_plane;
-            hk_image_range_planes(image, &bar->subresourceRange,
-                                  &first_plane, &last_plane);
-            for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
-               if (!image->planes[plane].layout.compressed)
-                  continue;
-               const uint32_t init_mips = __atomic_load_n(
-                  &image->compression_meta_init_mips[plane], __ATOMIC_RELAXED);
-               if ((init_mips & mip_mask) != mip_mask) {
-                  needs_init = true;
-                  break;
-               }
-            }
-         }
+          * uploads after UNDEFINED -> * transitions read corrupted tiles
+          * unless compressed metadata is initialized to valid solid-zero state. */
+         needs_init = true;
       }
    } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
               bar->newLayout != VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
@@ -2323,24 +2287,6 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
                         &bar->subresourceRange, true);
       } else {
          hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
-         if (bar->subresourceRange.baseArrayLayer == 0u &&
-             vk_image_subresource_layer_count(&image->vk,
-                                              &bar->subresourceRange) >=
-                image->vk.array_layers) {
-            const uint32_t mip_mask =
-               hk_image_range_mip_mask(image, &bar->subresourceRange);
-            if (mip_mask != 0u) {
-               unsigned first_plane, last_plane;
-               hk_image_range_planes(image, &bar->subresourceRange,
-                                     &first_plane, &last_plane);
-               for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
-                  if (!image->planes[plane].layout.compressed)
-                     continue;
-                  __atomic_fetch_or(&image->compression_meta_init_mips[plane],
-                                    mip_mask, __ATOMIC_RELAXED);
-               }
-            }
-         }
       }
       if (dev->dev.primary_write_contract)
          hk_sync_xfer_end(cmd);

@@ -813,17 +813,6 @@ kill_swapchain(struct zink_context *ctx, struct zink_resource *res)
    struct zink_screen *screen = zink_screen(ctx->base.screen);
    /* dead swapchain */
    mesa_loge("zink: swapchain killed %p\n", res);
-#ifdef _WIN32
-   {
-      FILE *f = fopen("C:\\Temp\\wsi_win32_diag.log", "a");
-      if (f) {
-         fprintf(f, "[pid=%lu] zink: kill_swapchain res=%p size=%ux%u\n",
-                 (unsigned long)GetCurrentProcessId(), (void *)res,
-                 res->base.b.width0, res->base.b.height0);
-         fclose(f);
-      }
-   }
-#endif
    zink_batch_reference_resource(ctx, res);
    struct pipe_resource *pres = screen->base.resource_create(&screen->base, &res->base.b);
    zink_resource_object_reference(screen, &res->obj, zink_resource(pres)->obj);

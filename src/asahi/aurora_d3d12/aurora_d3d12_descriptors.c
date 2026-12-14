@@ -90,12 +90,12 @@ release_slot_views(struct aurora_d3d12_descriptor *slot)
    slot->vk_sampler = VK_NULL_HANDLE;
 }
 
-static inline void
+static inline struct aurora_d3d12_desc_heap *
 note_heap_slot_written_locked(struct aurora_d3d12_device *dev,
                               const struct aurora_d3d12_descriptor *slot)
 {
    if (!dev || !slot)
-      return;
+      return NULL;
    for (struct aurora_d3d12_desc_heap *h = dev->desc_heap_list; h; h = h->next) {
       if (h->slots && slot >= h->slots && slot < h->slots + h->num_descriptors) {
          uint32_t idx = (uint32_t)(slot - h->slots);
@@ -105,9 +105,57 @@ note_heap_slot_written_locked(struct aurora_d3d12_device *dev,
          uint64_t gen = ++h->write_gen;
          if (h->chunk_gens)
             h->chunk_gens[idx >> AURORA_DESC_CHUNK_SHIFT] = gen;
-         break;
+         return h;
       }
    }
+   return NULL;
+}
+
+/* Retain a displaced view_ref on a descriptor heap that owns persistent
+ * bindless VkDescriptorSets so command lists recorded on other allocators
+ * cannot race with premature VkImageView/VkBufferView destruction. Detaches a
+ * bounded batch to release after DeviceWaitIdle once retired_view_count grows. */
+static inline bool
+heap_retire_bindless_view_locked(struct aurora_d3d12_desc_heap *h,
+                                 struct aurora_d3d12_view_ref *old_vr,
+                                 struct aurora_d3d12_view_ref ***drain_arr_out,
+                                 uint32_t *drain_cnt_out)
+{
+   if (!h || !old_vr || h->bindless_entry_count == 0u)
+      return false;
+   if (h->retired_view_count == h->retired_view_cap) {
+      uint32_t ncap = h->retired_view_cap ? h->retired_view_cap * 2u : 64u;
+      struct aurora_d3d12_view_ref **arr =
+         (struct aurora_d3d12_view_ref **)realloc(h->retired_views,
+                                                  ncap * sizeof(*arr));
+      if (!arr)
+         return false;
+      h->retired_views = arr;
+      h->retired_view_cap = ncap;
+   }
+   h->retired_views[h->retired_view_count++] = old_vr;
+   if (h->retired_view_count >= 1024u) {
+      *drain_arr_out = h->retired_views;
+      *drain_cnt_out = h->retired_view_count;
+      h->retired_views = NULL;
+      h->retired_view_count = 0;
+      h->retired_view_cap = 0;
+   }
+   return true;
+}
+
+static inline void
+drain_retired_bindless_views(struct aurora_d3d12_device *dev,
+                             struct aurora_d3d12_view_ref **arr,
+                             uint32_t count)
+{
+   if (!arr)
+      return;
+   if (dev && dev->hk_ready && dev->vkt && dev->vk_device)
+      dev->vkt->DeviceWaitIdle(dev->vk_device);
+   for (uint32_t i = 0; i < count; i++)
+      aurora_d3d12_view_ref_release(arr[i]);
+   free(arr);
 }
 
 static inline void
@@ -115,18 +163,23 @@ commit_descriptor_slot(struct aurora_d3d12_device *dev,
                        struct aurora_d3d12_descriptor *slot,
                        const struct aurora_d3d12_descriptor *tmp)
 {
+   struct aurora_d3d12_view_ref **drain_arr = NULL;
+   uint32_t drain_cnt = 0;
    if (dev)
       AcquireSRWLockExclusive(&dev->desc_lock);
    struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
    struct aurora_d3d12_res_ref *old_rr = slot->res_ref;
    struct aurora_d3d12_res_ref *old_cr = slot->counter_res_ref;
    *slot = *tmp;
-   note_heap_slot_written_locked(dev, slot);
+   struct aurora_d3d12_desc_heap *h = note_heap_slot_written_locked(dev, slot);
+   if (old_vr && heap_retire_bindless_view_locked(h, old_vr, &drain_arr, &drain_cnt))
+      old_vr = NULL;
    if (dev)
       ReleaseSRWLockExclusive(&dev->desc_lock);
    aurora_d3d12_view_ref_release(old_vr);
    aurora_d3d12_res_ref_release(old_rr);
    aurora_d3d12_res_ref_release(old_cr);
+   drain_retired_bindless_views(dev, drain_arr, drain_cnt);
 }
 
 /* =========================================================================
@@ -739,6 +792,14 @@ aurora_d3d12_DestroyDescriptorHeap(D3D12DDI_HDEVICE hDevice,
    heap->bindless_entries = NULL;
    heap->bindless_entry_count = 0;
    heap->bindless_entry_cap = 0;
+   if (heap->retired_views) {
+      for (uint32_t i = 0; i < heap->retired_view_count; i++)
+         aurora_d3d12_view_ref_release(heap->retired_views[i]);
+      free(heap->retired_views);
+      heap->retired_views = NULL;
+      heap->retired_view_count = 0;
+      heap->retired_view_cap = 0;
+   }
    if (heap->slots) {
       for (uint32_t i = 0; i < heap->num_descriptors; i++)
          release_slot_views(&heap->slots[i]);
@@ -1294,6 +1355,8 @@ copy_descriptor_slot(struct aurora_d3d12_device *dev,
 {
    if (dst == src)
       return;
+   struct aurora_d3d12_view_ref **drain_arr = NULL;
+   uint32_t drain_cnt = 0;
    if (dev)
       AcquireSRWLockExclusive(&dev->desc_lock);
    struct aurora_d3d12_view_ref *new_vr = src->view_ref;
@@ -1306,12 +1369,15 @@ copy_descriptor_slot(struct aurora_d3d12_device *dev,
    aurora_d3d12_res_ref_add(new_rr);
    aurora_d3d12_res_ref_add(new_cr);
    *dst = *src;
-   note_heap_slot_written_locked(dev, dst);
+   struct aurora_d3d12_desc_heap *h = note_heap_slot_written_locked(dev, dst);
+   if (old_vr && heap_retire_bindless_view_locked(h, old_vr, &drain_arr, &drain_cnt))
+      old_vr = NULL;
    if (dev)
       ReleaseSRWLockExclusive(&dev->desc_lock);
    aurora_d3d12_view_ref_release(old_vr);
    aurora_d3d12_res_ref_release(old_rr);
    aurora_d3d12_res_ref_release(old_cr);
+   drain_retired_bindless_views(dev, drain_arr, drain_cnt);
 }
 
 static VOID APIENTRY

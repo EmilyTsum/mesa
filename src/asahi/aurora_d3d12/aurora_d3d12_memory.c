@@ -1089,13 +1089,19 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                    (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
                     init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
                                                 is_barrier_layout)));
+               const uint32_t generic_read_state =
+                  (uint32_t)(D3D12DDI_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+                             D3D12DDI_RESOURCE_STATE_INDEX_BUFFER |
+                             D3D12DDI_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                             D3D12DDI_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                             D3D12DDI_RESOURCE_STATE_INDIRECT_ARGUMENT |
+                             D3D12DDI_RESOURCE_STATE_COPY_SOURCE);
                bool upload_shaped =
                   !want_primary && !gpu_writable_tex && hdesc &&
                   hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
-                  (!rdesc ||
-                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
-                    !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
-                                             is_barrier_layout)));
+                  rdesc && rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+                  !is_barrier_layout &&
+                  (uint32_t)rdesc->InitialResourceState == generic_read_state;
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
                if (upload_shaped) {
@@ -2350,18 +2356,23 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
       ww_list_remove_locked(dev, heap);
       if (heap->wc_ptr) {
          aurora_d3d12_unlock_wc_locked(dev, heap);
-      } else if (heap->cpu_ptr && !heap->ww_ptr && heap->km_alloc &&
-                 dev->kt_callbacks.pfnUnlock2Cb) {
-         D3DDDICB_UNLOCK2 u2;
-         memset(&u2, 0, sizeof(u2));
-         u2.hAllocation = heap->km_alloc;
-         dev->kt_callbacks.pfnUnlock2Cb(dev->rt_device.handle, &u2);
+      } else if (heap->cpu_ptr && !heap->ww_ptr) {
+         if (heap->cpu_via_vk) {
+            if (dev->hk_ready && heap->vk_mem && dev->vkt)
+               dev->vkt->UnmapMemory(dev->vk_device, heap->vk_mem);
+         } else if (heap->km_alloc && dev->kt_callbacks.pfnUnlock2Cb) {
+            D3DDDICB_UNLOCK2 u2;
+            memset(&u2, 0, sizeof(u2));
+            u2.hAllocation = heap->km_alloc;
+            dev->kt_callbacks.pfnUnlock2Cb(dev->rt_device.handle, &u2);
+         }
       }
       if (heap->ww_ptr) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
          heap->ww_ptr = NULL;
       }
       heap->cpu_ptr = NULL;
+      heap->cpu_via_vk = false;
       heap->map_count = 0;
       ReleaseSRWLockExclusive(&heap->map_lock);
       ReleaseSRWLockExclusive(&dev->ww_lock);
@@ -2438,6 +2449,9 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
       if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
          if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
             aurora_d3d12_cpu_dsb();
+         /* Unlink immediately so future aurora_d3d12_flush_ww_heaps() calls
+          * never copy ww_ptr pages over subsequent GPU writes in wc_ptr. */
+         ww_list_remove_locked(dev, heap);
       } else if (heap->ww_ptr) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
          heap->ww_ptr = NULL;
@@ -2530,7 +2544,9 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
             __atomic_store_n(&heap->use_write_watch, false, __ATOMIC_RELEASE);
             heap->track_external_map = true;
             heap->cpu_ptr = heap->wc_ptr;
+            heap->cpu_via_vk = heap->wc_via_vk;
             heap->wc_ptr = NULL;
+            heap->wc_via_vk = false;
             heap->map_count = 1;
             if (heap->agx_bo && heap->agx_bo->dev) {
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev,
@@ -2573,6 +2589,7 @@ direct_map:
                                         heap->size, 0, &ptr);
       if (vr == VK_SUCCESS && ptr) {
          heap->cpu_ptr = ptr;
+         heap->cpu_via_vk = true;
          heap->map_count = 1;
          if (ppData)
             *ppData = ptr;
@@ -2588,6 +2605,7 @@ direct_map:
       HRESULT hr = dev->kt_callbacks.pfnLock2Cb(dev->rt_device.handle, &l2);
       if (SUCCEEDED(hr) && l2.pData) {
          heap->cpu_ptr = l2.pData;
+         heap->cpu_via_vk = false;
          heap->map_count = 1;
          if (heap->track_external_map && heap->agx_bo && heap->agx_bo->dev) {
             agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
@@ -2608,6 +2626,7 @@ direct_map:
       if (dev->vkt->MapMemory(dev->vk_device, heap->vk_mem, 0, heap->size, 0, &ptr) == VK_SUCCESS &&
           ptr) {
          heap->cpu_ptr = ptr;
+         heap->cpu_via_vk = true;
          heap->map_count = 1;
          if (heap->track_external_map && heap->agx_bo && heap->agx_bo->dev) {
             agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
@@ -2651,11 +2670,13 @@ aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
    }
 
    if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
-      bool flushed = aurora_d3d12_flush_ww_heap_locked(dev, heap);
+      bool still_ww = __atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE);
+      bool flushed = still_ww ? aurora_d3d12_flush_ww_heap_locked(dev, heap) : false;
       ww_list_remove_locked(dev, heap);
       aurora_d3d12_unlock_wc_locked(dev, heap);
       heap->cpu_ptr = NULL;
-      if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE)) {
+      heap->cpu_via_vk = false;
+      if (!still_ww) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
          heap->ww_ptr = NULL;
       }
@@ -2668,24 +2689,21 @@ aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
 
    ReleaseSRWLockExclusive(&dev->ww_lock);
 
-   if (!dev->hk_using_rt_bridge && heap->vk_mem && dev->vkt) {
-      dev->vkt->UnmapMemory(dev->vk_device, heap->vk_mem);
-      heap->cpu_ptr = NULL;
-      ReleaseSRWLockExclusive(&heap->map_lock);
-      return;
-   }
-
    if (heap->track_external_map && heap->agx_bo && heap->agx_bo->dev) {
       agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                          false, true);
    }
-   if (dev->kt_callbacks.pfnUnlock2Cb && heap->km_alloc) {
+   if (heap->cpu_via_vk) {
+      if (heap->vk_mem && dev->vkt)
+         dev->vkt->UnmapMemory(dev->vk_device, heap->vk_mem);
+   } else if (dev->kt_callbacks.pfnUnlock2Cb && heap->km_alloc) {
       D3DDDICB_UNLOCK2 u2;
       memset(&u2, 0, sizeof(u2));
       u2.hAllocation = heap->km_alloc;
       dev->kt_callbacks.pfnUnlock2Cb(dev->rt_device.handle, &u2);
    }
    heap->cpu_ptr = NULL;
+   heap->cpu_via_vk = false;
    ReleaseSRWLockExclusive(&heap->map_lock);
 }
 

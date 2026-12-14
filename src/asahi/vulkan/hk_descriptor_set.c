@@ -2149,7 +2149,11 @@ hk_CreateDescriptorPool(VkDevice _device,
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
-      pool->bo_fresh_zero = !pool->bo->reused;
+      /* On Windows D3DKMT, agx_d3dkmt_create_flags_external() sets
+       * AGX_KMT_CREATEALLOC_ALLOWNOTZEROED, so even a non-reused BO may carry
+       * recycled pages from prior allocations in the same process. Never skip
+       * per-set zeroing on D3DKMT. */
+      pool->bo_fresh_zero = !pool->bo->reused && !dev->dev.is_d3dkmt;
       pool->dirty_end = 0;
 
       pool->mapped_ptr = agx_bo_map(pool->bo);
