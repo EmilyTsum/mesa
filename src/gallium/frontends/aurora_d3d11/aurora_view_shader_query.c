@@ -965,12 +965,12 @@ aurora_flush_shared_pending_clears_locked(struct aurora_device *dev)
       emit_pending_clear_standalone_locked(dev, &local[i]);
 }
 
-void
+bool
 aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
                                            struct aurora_resource *res)
 {
    if (!dev || !res || dev->pending_clear_count == 0u)
-      return;
+      return false;
    struct aurora_pending_clear local[AURORA_MAX_PENDING_CLEARS];
    UINT count = 0u;
    for (UINT i = 0; i < AURORA_MAX_PENDING_CLEARS; ++i) {
@@ -981,6 +981,7 @@ aurora_flush_pending_clears_for_res_locked(struct aurora_device *dev,
    }
    for (UINT i = 0; i < count; ++i)
       emit_pending_clear_standalone_locked(dev, &local[i]);
+   return count > 0u;
 }
 
 void
@@ -3563,8 +3564,10 @@ aurora_flush_locked(struct aurora_device *dev,
    bool need_fence = (out_fence != NULL) ||
                      (dev->pending_event_head != NULL) ||
                      dev->has_unflushed_work;
-   if (!need_fence)
+   if (!need_fence) {
+      agx_context_flush_deferred(dev->pctx);
       return;
+   }
    dev->pctx->flush(dev->pctx, &fence, 0);
    dev->has_unflushed_work = false;
    if (need_fence) {
@@ -3987,6 +3990,7 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
    if ((FlushFlags & 0x1u) && !dev->has_unflushed_work &&
        !aurora_has_shared_pending_clears_locked(dev) &&
        dev->pending_event_head == NULL) {
+      agx_context_flush_deferred(dev->pctx);
       aurora_unlock(dev);
       return FALSE;
    }
@@ -3996,7 +4000,7 @@ aurora_Flush11_1(D3D10DDI_HDEVICE hDevice, UINT FlushFlags)
 }
 
 BOOL APIENTRY
-aurora_Flush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT FlushFlags, UINT ContextType)
+aurora_Flush_WDDM2_0(D3D10DDI_HDEVICE hDevice, UINT ContextType, UINT FlushFlags)
 {
    AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_FLUSH);
    (void)ContextType;
