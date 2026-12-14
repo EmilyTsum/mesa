@@ -7374,7 +7374,10 @@ agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view)
       return false;
 
    uint64_t address = agx_map_texture_gpu(rsrc, layer);
-   address += buffer ? view->u.buf.offset : ail_get_level_offset_B(layout, level);
+   address += buffer
+                 ? view->u.buf.offset
+                 : (ail_get_level_offset_B(layout, level) -
+                    layout->level_offsets_B[0]);
    const bool linear = buffer || layout->tiling == AIL_TILING_LINEAR;
    out[0] = address;
    out[1] = address >> 32;
