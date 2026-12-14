@@ -351,7 +351,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
                      &ici, &flist, fmts, 32);
 
    /* Match aurora_d3d12_bind_resource_vk: shareable optimal images carry the
-    * Aurora runtime resource marker so Honeykrisp uses the same layout when
+    * Aurora runtime resource marker so Borealis uses the same layout when
     * computing requirements as when creating the bound VkImage. */
    VkBaseInStructure runtime_tag = {
       .sType = (VkStructureType)0x7ff84159u,
@@ -857,7 +857,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
    bool is_shareable = (kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0;
 
    uint64_t byte_size = hdesc ? hdesc->ByteSize : 0;
-   /* Always check Honeykrisp's layout size for committed resources so the
+   /* Always check Borealis's layout size for committed resources so the
     * implicit heap is never smaller than the bound VkImage requirement even if
     * the runtime passed a non-zero initial ByteSize. */
    if (rdesc) {
@@ -886,7 +886,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
             kmd_flags |= AURORA_AGXW_ALLOC_PRIMARY;
          }
          /* build_vk_image_ci creates ALL primary/row-major 2D textures with
-          * VK_IMAGE_TILING_LINEAR, which Honeykrisp/ail aligns to AIL_CACHELINE
+          * VK_IMAGE_TILING_LINEAR, which Borealis/ail aligns to AIL_CACHELINE
           * (128 B). Advertise PITCH_ALIGN128 for non-BGRA primaries (e.g.
           * R8G8B8A8_UNORM, R10G10B10A2_UNORM, R16G16B16A16_FLOAT) too so DWM
           * (aurora_d3d11 OpenResource) imports the exact same row pitch. */
@@ -1290,7 +1290,7 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
 
       /* Tag shareable non-linear D3D12 textures with the Aurora runtime
        * resource marker (HK_AURORA_RUNTIME_RESOURCE_STYPE = 0x7ff84159) so
-       * Honeykrisp keeps them plain tiled across creator/opener processes. */
+       * Borealis keeps them plain tiled across creator/opener processes. */
       VkBaseInStructure runtime_tag = {
          .sType = (VkStructureType)0x7ff84159u,
          .pNext = (const VkBaseInStructure *)ici.pNext,

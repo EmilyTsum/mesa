@@ -674,7 +674,7 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
        * Once D3D12Core has proven it invokes pfnSignalFence / pfnWaitForFence
        * on this device, consecutive ExecuteCommandLists on the same VkQueue
        * without an intervening Queue::Wait / Present stay pipelined directly
-       * on Honeykrisp without draining through q->wddm_ctx_handle or forcing
+       * on Borealis without draining through q->wddm_ctx_handle or forcing
        * per-ECL Wave-C flushes. Until fence DDIs are observed (or when a
        * WDDM Wait, Present, async overflow, or queue-family switch occurred),
        * bridge bidirectionally through q->wddm_ctx_handle. */

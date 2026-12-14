@@ -2352,7 +2352,7 @@ materialize_bindless_entry(struct aurora_d3d12_device *dev,
          copy.table_offset;
       uint64_t used = (max_w > base_idx) ? ((uint64_t)max_w - base_idx) : 0u;
       if (copy.vk_type != VK_DESCRIPTOR_TYPE_SAMPLER && dev->vk_caps.null_descriptor) {
-         /* Non-sampler bindless sets are pre-zeroed by Honeykrisp on allocation
+         /* Non-sampler bindless sets are pre-zeroed by Borealis on allocation
           * (safe null descriptors), so skip untouched heap tails and empty chunks
           * even on the very first materialization! */
          if (used < write_cnt)
@@ -5693,7 +5693,7 @@ aurora_d3d12_ResourceBarrier(
       flush_pending_clears(cmd);
 
    /* Pure UAV-only barrier call: record lazily so consecutive compute
-    * dispatches emit narrow COMPUTE -> COMPUTE (keeping Honeykrisp's CDM
+    * dispatches emit narrow COMPUTE -> COMPUTE (keeping Borealis's CDM
     * stream open via AGX_CAP_CDM_PURE_SSBO_WEAK) while later graphics/transfer
     * work still receives a full src -> consumer barrier. */
    if (has_uav_barrier && !need_mem_barrier && imb_cnt == 0) {

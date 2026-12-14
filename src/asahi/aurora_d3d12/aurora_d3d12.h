@@ -1190,7 +1190,7 @@ struct aurora_d3d12_cmdlist {
    uint32_t num_pending_clears;
 
    /* Lazy UAV barrier state: narrows compute->compute UAV barriers to
-    * COMPUTE_SHADER -> COMPUTE_SHADER so Honeykrisp keeps dispatches in one
+    * COMPUTE_SHADER -> COMPUTE_SHADER so Borealis keeps dispatches in one
     * CDM stream while preserving full ordering for later graphics/transfer ops. */
    VkPipelineStageFlags2 uav_bar_src_for_compute;
    VkPipelineStageFlags2 uav_bar_src_for_gfx;

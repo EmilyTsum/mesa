@@ -592,7 +592,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
    if (qf_count > 0) {
       bool distinct_comp = (fam_compute != fam_direct);
       bool distinct_copy = (fam_copy != fam_direct && fam_copy != fam_compute);
-      /* Keep total requested queues <= Honeykrisp's independent kernel queue
+      /* Keep total requested queues <= Borealis's independent kernel queue
        * budget (6 on D3DKMT: max_queues=32 / (1 + HK_QUEUE_SIBLINGS_MAX=4))
        * so Direct, Compute, and Copy queues each get a dedicated hardware
        * WDDM context instead of spilling Copy queues onto emulated sharing. */
@@ -1217,7 +1217,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
          VkQueue vkq = VK_NULL_HANDLE;
          dev->vkt->GetDeviceQueue(dev->vk_device, fam, q, &vkq);
          dev->vk_queues[c][q] = vkq;
-         /* When Honeykrisp exposes a single queue family/queue or shares a
+         /* When Borealis exposes a single queue family/queue or shares a
           * backing kernel queue via vk_queue_set_emulated(), multiple D3D12
           * queue classes (Direct, Compute, Copy) can alias the same underlying
           * real_queue. Share ONE SRWLOCK per distinct real_queue so concurrent
