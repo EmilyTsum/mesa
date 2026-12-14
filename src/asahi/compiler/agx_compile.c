@@ -25708,22 +25708,50 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
 
    /* On M5 and G18G vertex shaders, hoisting loads across the full
     * 64-instruction window can extend live ranges just enough to cross an
-    * occupancy cliff. Rather than disabling VS hoisting altogether, step down a
-    * window-capped retry ladder (window / 2, window / 4) and keep the widest
-    * window that strictly improves occupancy or reduces spills. */
+    * occupancy cliff. First step down the window-capped retry ladder
+    * (window / 2, window / 4), then for non-spilling shaders still below max
+    * occupancy try per-block RA-demand-capped hoisting (and next-tier remat
+    * when within 24 halves) so non-peak blocks keep full 64-instruction
+    * hoisting while peak blocks stop before crossing an occupancy tier. */
    if (hoist_window == AGX_HOIST_WINDOW && compiled && (m5_main || g18g_main) &&
        nir->info.stage == MESA_SHADER_VERTEX &&
        (agx_occupancy_for_register_count(out->nr_gprs).max_threads <
            max_threads_hoist ||
         agx_spill_ops(&out->stats) > 0)) {
-      static const unsigned vs_ladder[] = {
-         AGX_HOIST_WINDOW / 2,
-         AGX_HOIST_WINDOW / 4,
+      const unsigned base_hoist_max_dist = hoist_max_dist;
+      static const struct {
+         unsigned w;
+         unsigned cap;
+         bool use_next_remat;
+      } vs_ladder[] = {
+         {AGX_HOIST_WINDOW / 2, 0, false},
+         {AGX_HOIST_WINDOW / 4, 0, false},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, false},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER_SAFE, false},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, true},
       };
       for (unsigned li = 0; li < ARRAY_SIZE(vs_ladder); ++li) {
-         const unsigned w = vs_ladder[li];
-         if (hoist_max_dist <= w)
+         const unsigned w = vs_ladder[li].w;
+         const unsigned cap = vs_ladder[li].cap;
+         const unsigned cur_threads =
+            agx_occupancy_for_register_count(out->nr_gprs).max_threads;
+         unsigned trial_remat_cap = 0;
+         if (cap) {
+            if (!base_hoist_max_dist || agx_spill_ops(&out->stats) > 0 ||
+                agx_effective_scratch_B(out) > 0 ||
+                cur_threads >= max_threads_hoist ||
+                out->stats.instrs > AGX_MAX_TRIAL_INSTRS)
+               continue;
+            if (vs_ladder[li].use_next_remat) {
+               const unsigned next =
+                  agx_max_registers_for_occupancy(cur_threads + 1);
+               if (!(out->nr_gprs > next && out->nr_gprs - next <= 24u))
+                  continue;
+               trial_remat_cap = next;
+            }
+         } else if (hoist_max_dist <= w) {
             continue;
+         }
 
          struct util_dynarray trial = {0};
          bool ok = true;
@@ -25740,23 +25768,46 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned offset = 0;
          bool shifted = false;
          unsigned trial_max_dist = 0;
+         const unsigned trial_hoist_cap =
+            (cap && trial_remat_cap) ? trial_remat_cap : cap;
          ok = ok && agx_compile_function_nir(
             nir, impl, &trial_key, &trial, &info, &offset, 0,
-            AGX_SAMPLED_CAP_DENSE, opt_select_shifted_half, &shifted, 0, false,
-            AGX_M5_SAMPLE_SCHED_DEFAULT, w, 0, &trial_max_dist);
+            trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE,
+            opt_select_shifted_half, &shifted, trial_remat_cap, false,
+            AGX_M5_SAMPLE_SCHED_DEFAULT, w, trial_hoist_cap, &trial_max_dist);
          bool take_trial = false;
          if (ok) {
-            const unsigned cur_threads =
-               agx_occupancy_for_register_count(out->nr_gprs).max_threads;
             const unsigned trial_threads =
                agx_occupancy_for_register_count(info.nr_gprs).max_threads;
             const unsigned cur_spills = agx_spill_ops(&out->stats);
             const unsigned trial_spills = agx_spill_ops(&info.stats);
-            take_trial =
-               (trial_threads > cur_threads ||
-                (trial_threads == cur_threads && trial_spills < cur_spills)) &&
-               info.stats.carriers <= out->stats.carriers &&
-               info.stats.cf_drains <= out->stats.cf_drains;
+            if (cap) {
+               const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+               const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+               const unsigned staging_slack =
+                  MAX2(8u, out->stats.staging_copies / 8);
+               take_trial =
+                  trial_threads > cur_threads &&
+                  (!trial_remat_cap || info.nr_gprs <= trial_remat_cap) &&
+                  trial_spills == 0 && agx_effective_scratch_B(&info) == 0 &&
+                  info.device_loads <= out->device_loads &&
+                  info.shared_loads <= out->shared_loads &&
+                  info.stats.texture_operations == out->stats.texture_operations &&
+                  info.stats.carriers <= out->stats.carriers &&
+                  info.stats.cf_drains <= out->stats.cf_drains &&
+                  info.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                  info.stats.instrs <= out->stats.instrs + air_slack &&
+                  info.stats.native <= out->stats.native + native_slack &&
+                  info.stats.staging_copies <=
+                     out->stats.staging_copies + staging_slack &&
+                  trial_max_dist > 0;
+            } else {
+               take_trial =
+                  (trial_threads > cur_threads ||
+                   (trial_threads == cur_threads && trial_spills < cur_spills)) &&
+                  info.stats.carriers <= out->stats.carriers &&
+                  info.stats.cf_drains <= out->stats.cf_drains;
+            }
          }
          if (take_trial) {
             util_dynarray_fini(binary);

@@ -1610,3 +1610,52 @@ TEST_F(HoistLoads, M5FragmentHoistCapRecoversNear104HalfCliff)
    EXPECT_EQ(info.stats.carriers, 0u);
    EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
 }
+
+TEST_F(HoistLoads, M5VertexHoistCapRecoversOccupancyCliff)
+{
+   /* 20 chained vec4 loads push M5 vertex shaders past the 104-half
+    * (1024-thread) cliff even after window / 2 and window / 4 retries.
+    * Per-block RA-demand-capped load hoisting recovers 1024 threads with
+    * zero spills, zero scratch, and zero wait carriers. */
+   agx_shader_info info = {};
+   compile_m5_chained_loads(MESA_SHADER_VERTEX, 20, &info);
+   EXPECT_EQ(info.stats.spills, 0u);
+   EXPECT_EQ(info.stats.fills, 0u);
+   EXPECT_EQ(info.stats.scratch, 0u);
+   EXPECT_EQ(info.stats.carriers, 0u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads, 1024u);
+}
+
+TEST_F(HoistLoads, RespectsPerBlockRaDemandCapOnVertex)
+{
+   /* Verify per-block RA-demand capping preserves useful load distance on
+    * M5 vertex shaders while stopping before exceeding the register cap. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17S;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &m5_key;
+   b->shader->stage = MESA_SHADER_VERTEX;
+   b->shader->m5_hoist_ra_cap = 10;
+   agx_index x0 = agx_mov_imm(b, 32, 1);
+   agx_index x1 = agx_mov_imm(b, 32, 2);
+   agx_index x2 = agx_mov_imm(b, 32, 3);
+   agx_index x3 = agx_mov_imm(b, 32, 4);
+   agx_index s0 = agx_fadd(b, x0, x1);
+   agx_index s1 = agx_fadd(b, x2, x3);
+   agx_index s2 = agx_fadd(b, s0, s1);
+   agx_index v = load(b, agx_immediate(0), false);
+   agx_unit_test(b, s2);
+   agx_unit_test(b, v);
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+   EXPECT_GT(b->shader->m5_hoist_max_dist, 0u);
+
+   unsigned pos = 0, idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD)
+         pos = idx;
+      idx++;
+   }
+   EXPECT_EQ(pos, 5u);
+}

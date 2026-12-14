@@ -6234,8 +6234,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
       agx_isa_is_agx3(ctx->key->dev.encoding) &&
       (ctx->stage == MESA_SHADER_FRAGMENT ||
-       ((ctx->stage == MESA_SHADER_COMPUTE ||
-         ctx->stage == MESA_SHADER_VERTEX) &&
+       ctx->stage == MESA_SHADER_VERTEX ||
+       (ctx->stage == MESA_SHADER_COMPUTE &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    const bool m5_compute_remat =
