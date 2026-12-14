@@ -4156,6 +4156,134 @@ d3dkmt_count_hw_cmds(const uint8_t *cmdbuf, uint32_t size)
    return hw;
 }
 
+/* Rebase ioctl-relative VDM/CDM barrier indices when appending commands into a
+ * coalesced submission (base_vdm / base_cdm > 0), and enforce full ordering
+ * against all preceding commands of this context when an in-flight same-context
+ * semaphore wait was elided (elided_self_wait).
+ *
+ * On multi-subqueue hardware with EXACT_PRIOR_BARRIERS (e.g. G15S/G15C), VDM
+ * and CDM execute on concurrent firmware rings; eliding a same-context
+ * WaitForSynchronizationObjectFromGpu without upgrading BARRIER_NONE (0xffff)
+ * to base_vdm / base_cdm (0 for prior submissions, or the coalesced prefix
+ * count) allows a command on one subqueue to race ahead of an earlier
+ * submission's command on the other subqueue.
+ *
+ * Reads only from cached src and writes modified fields into dst (which may
+ * alias src or point to write-combined staging memory). */
+static void
+d3dkmt_patch_cmdbuf_barriers(const uint8_t *src, uint8_t *dst, uint32_t size,
+                             uint16_t base_vdm, uint16_t base_cdm,
+                             bool elided_self_wait,
+                             uint16_t *out_add_vdm, uint16_t *out_add_cdm)
+{
+   uint16_t add_vdm = 0, add_cdm = 0;
+
+   for (uint32_t off = 0; off + sizeof(struct drm_asahi_cmd_header) <= size;) {
+      struct drm_asahi_cmd_header hdr;
+      memcpy(&hdr, src + off, sizeof(hdr));
+      uint32_t step = (uint32_t)sizeof(hdr) + hdr.size;
+      if (step > size - off)
+         break;
+      if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER ||
+          hdr.cmd_type == DRM_ASAHI_CMD_COMPUTE) {
+         bool hdr_changed = false;
+         if (hdr.vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+            if (base_vdm > 0) {
+               hdr.vdm_barrier += base_vdm;
+               hdr_changed = true;
+            }
+         } else if (elided_self_wait) {
+            hdr.vdm_barrier = base_vdm;
+            hdr_changed = true;
+         }
+         if (hdr.cdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+            if (base_cdm > 0) {
+               hdr.cdm_barrier += base_cdm;
+               hdr_changed = true;
+            }
+         } else if (elided_self_wait) {
+            hdr.cdm_barrier = base_cdm;
+            hdr_changed = true;
+         }
+         if (hdr_changed)
+            memcpy(dst + off, &hdr, sizeof(hdr));
+
+         if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER &&
+             hdr.size >= sizeof(struct drm_asahi_cmd_render)) {
+            const uint32_t pay_off = off + (uint32_t)sizeof(hdr);
+            uint32_t flags;
+            memcpy(&flags,
+                   src + pay_off + offsetof(struct drm_asahi_cmd_render, flags),
+                   sizeof(flags));
+            if (elided_self_wait && (flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS)) {
+               flags &= ~(uint32_t)DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+               memcpy(dst + pay_off + offsetof(struct drm_asahi_cmd_render, flags),
+                      &flags, sizeof(flags));
+            }
+            if ((flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) &&
+                (hdr.size == sizeof(struct drm_asahi_cmd_render_with_stage_prefixes) ||
+                 hdr.size == sizeof(struct drm_asahi_cmd_render_staged))) {
+               const uint32_t sp_off =
+                  pay_off + hdr.size -
+                  (uint32_t)sizeof(struct drm_asahi_render_stage_prefixes);
+               struct drm_asahi_render_stage_prefixes sp;
+               memcpy(&sp, src + sp_off, sizeof(sp));
+               bool sp_changed = false;
+               if (sp.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+                  if (base_vdm > 0) {
+                     sp.ta_vdm_barrier += base_vdm;
+                     sp_changed = true;
+                  }
+               } else if (elided_self_wait) {
+                  sp.ta_vdm_barrier = base_vdm;
+                  sp_changed = true;
+               }
+               if (sp.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE) {
+                  if (base_cdm > 0) {
+                     sp.ta_cdm_barrier += base_cdm;
+                     sp_changed = true;
+                  }
+               } else if (elided_self_wait) {
+                  sp.ta_cdm_barrier = base_cdm;
+                  sp_changed = true;
+               }
+               if (sp_changed)
+                  memcpy(dst + sp_off, &sp, sizeof(sp));
+            } else if ((flags & DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS) &&
+                       hdr.size == sizeof(struct drm_asahi_cmd_render_with_stage_prior)) {
+               const uint32_t ta_off =
+                  pay_off +
+                  offsetof(struct drm_asahi_cmd_render_with_stage_prior,
+                           ta_cdm_barrier);
+               uint16_t ta_cdm;
+               memcpy(&ta_cdm, src + ta_off, sizeof(ta_cdm));
+               bool ta_changed = false;
+               if (ta_cdm != DRM_ASAHI_BARRIER_NONE) {
+                  if (base_cdm > 0) {
+                     ta_cdm += base_cdm;
+                     ta_changed = true;
+                  }
+               } else if (elided_self_wait) {
+                  ta_cdm = base_cdm;
+                  ta_changed = true;
+               }
+               if (ta_changed)
+                  memcpy(dst + ta_off, &ta_cdm, sizeof(ta_cdm));
+            }
+         }
+         if (hdr.cmd_type == DRM_ASAHI_CMD_RENDER)
+            add_vdm++;
+         else
+            add_cdm++;
+      }
+      off += step;
+   }
+   if (out_add_vdm)
+      *out_add_vdm = add_vdm;
+   if (out_add_cdm)
+      *out_add_cdm = add_cdm;
+}
+
 static int
 d3dkmt_flush_ctx(struct agx_device *dev, uint32_t queue_id)
 {
@@ -5040,58 +5168,16 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          const uint32_t append_off = dctx->defer_cmdbuf_size;
          memcpy(dctx->defer_cmdbuf + append_off,
                 (const void *)(uintptr_t)submit->cmdbuf, submit->cmdbuf_size);
-         /* Rebase ioctl-relative VDM/CDM barrier indices for appended commands. */
+         /* Rebase ioctl-relative VDM/CDM barrier indices for appended commands
+          * and enforce full VDM/CDM ordering when an in-flight self-wait was
+          * elided (including when base_vdm/base_cdm == 0, referencing prior
+          * already-flushed submissions on this context). */
          {
-            const uint16_t base_vdm = dctx->defer_vdm_cmds;
-            const uint16_t base_cdm = dctx->defer_cdm_cmds;
             uint16_t add_vdm = 0, add_cdm = 0;
-            for (uint32_t off = 0;
-                 off + sizeof(struct drm_asahi_cmd_header) <= submit->cmdbuf_size;) {
-               struct drm_asahi_cmd_header *hdr =
-                  (struct drm_asahi_cmd_header *)(dctx->defer_cmdbuf + append_off + off);
-               uint32_t step = (uint32_t)sizeof(*hdr) + hdr->size;
-               if (step > submit->cmdbuf_size - off)
-                  break;
-               if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER ||
-                   hdr->cmd_type == DRM_ASAHI_CMD_COMPUTE) {
-                  if (base_vdm > 0) {
-                     if (hdr->vdm_barrier != DRM_ASAHI_BARRIER_NONE)
-                        hdr->vdm_barrier += base_vdm;
-                     else if (elided_self_wait)
-                        hdr->vdm_barrier = base_vdm;
-                  }
-                  if (base_cdm > 0) {
-                     if (hdr->cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-                        hdr->cdm_barrier += base_cdm;
-                     else if (elided_self_wait)
-                        hdr->cdm_barrier = base_cdm;
-                  }
-                  if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER &&
-                      hdr->size >= sizeof(struct drm_asahi_cmd_render_staged)) {
-                     struct drm_asahi_cmd_render_staged *staged =
-                        (struct drm_asahi_cmd_render_staged *)(hdr + 1);
-                     if (staged->render.legacy.legacy.flags & DRM_ASAHI_RENDER_STAGE_PREFIXES) {
-                        if (base_vdm > 0) {
-                           if (staged->stage_prefixes.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE)
-                              staged->stage_prefixes.ta_vdm_barrier += base_vdm;
-                           else if (elided_self_wait)
-                              staged->stage_prefixes.ta_vdm_barrier = base_vdm;
-                        }
-                        if (base_cdm > 0) {
-                           if (staged->stage_prefixes.ta_cdm_barrier != DRM_ASAHI_BARRIER_NONE)
-                              staged->stage_prefixes.ta_cdm_barrier += base_cdm;
-                           else if (elided_self_wait)
-                              staged->stage_prefixes.ta_cdm_barrier = base_cdm;
-                        }
-                     }
-                  }
-                  if (hdr->cmd_type == DRM_ASAHI_CMD_RENDER)
-                     add_vdm++;
-                  else
-                     add_cdm++;
-               }
-               off += step;
-            }
+            d3dkmt_patch_cmdbuf_barriers(
+               dctx->defer_cmdbuf + append_off, dctx->defer_cmdbuf + append_off,
+               submit->cmdbuf_size, dctx->defer_vdm_cmds, dctx->defer_cdm_cmds,
+               elided_self_wait, &add_vdm, &add_cdm);
             dctx->defer_vdm_cmds += add_vdm;
             dctx->defer_cdm_cmds += add_cdm;
          }
@@ -5360,6 +5446,7 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    uint32_t n_wait = 0;
    uint32_t n_sig = 0;
    uint64_t retire;
+   bool elided_self_wait = false;
 
    simple_mtx_lock(&ws->lock);
    for (uint32_t i = 0; i < n_in; ++i) {
@@ -5374,15 +5461,19 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                          ? (s->timeline_offset + syncs[i].timeline_value)
                          : agx_d3dkmt_binary_wait_value(s);
       /* Elide redundant GPU waits: already signaled on CPU, or queued on this
-       * exact strictly-FIFO WDDM context (avoids VidSch wait-queue stalls). */
+       * exact WDDM context (avoids VidSch wait-queue stalls; when eliding an
+       * in-flight same-context wait, upgrade BARRIER_NONE commands to 0 below
+       * so concurrent VDM/CDM firmware subqueues still honor submission order). */
       if (s->cpu_va != NULL && *s->cpu_va >= wval)
          continue;
       const bool foreign_done =
          s->foreign_signal_val == 0 ||
          (s->cpu_va != NULL && *s->cpu_va >= s->foreign_signal_val);
       if (s->last_signal_ctx == ctx->hContext &&
-          wval <= s->last_signal_val && foreign_done)
+          wval <= s->last_signal_val && foreign_done) {
+         elided_self_wait = true;
          continue;
+      }
       waits[n_wait] = s->kmt;
       wait_values[n_wait] = wval;
       n_wait++;
@@ -5427,6 +5518,15 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    signal_values[n_sig] = retire;
    n_sig++;
    simple_mtx_unlock(&ws->lock);
+
+   if (elided_self_wait && submit->cmdbuf_size > 0) {
+      d3dkmt_patch_cmdbuf_barriers((const uint8_t *)(uintptr_t)submit->cmdbuf,
+                                   map + sizeof(dma), submit->cmdbuf_size,
+                                   0, 0, true, NULL, NULL);
+      if (agx_bo_sync_for_device(staging, staging_offset + sizeof(dma),
+                                 submit->cmdbuf_size))
+         goto out;
+   }
 
    if (d3dkmt_sync_residency_for_submit(ws, ctx->hContext) != 0)
       goto out;

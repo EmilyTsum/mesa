@@ -2088,20 +2088,35 @@ hk_classify_pass_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info
    return hk_barrier_classify_ex(info, &state, used_local_read);
 }
 
+static inline void
+hk_image_range_planes(const struct hk_image *image,
+                      const VkImageSubresourceRange *range,
+                      unsigned *first_plane, unsigned *last_plane)
+{
+   const bool z = (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+   const bool s = (range->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+   unsigned first = (s && !z) ? 1 : 0;
+   unsigned last = s ? 1 : 0;
+   if (image->plane_count <= 1) {
+      first = 0;
+      last = 0;
+   } else if (last >= image->plane_count) {
+      last = image->plane_count - 1;
+      if (first > last)
+         first = last;
+   }
+   *first_plane = first;
+   *last_plane = last;
+}
+
 static bool
 hk_image_range_has_compressed_level(const struct hk_image *image,
                                     const VkImageSubresourceRange *range)
 {
    const uint32_t level_count =
       vk_image_subresource_level_count(&image->vk, range);
-   const bool z = (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-   const bool s = (range->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
-   unsigned first_plane = (s && !z) ? 1 : 0;
-   unsigned last_plane = s ? 1 : 0;
-   if (image->plane_count == 1) {
-      first_plane = 0;
-      last_plane = 0;
-   }
+   unsigned first_plane, last_plane;
+   hk_image_range_planes(image, range, &first_plane, &last_plane);
 
    for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
       const struct ail_layout *layout = &image->planes[plane].layout;
@@ -2171,11 +2186,23 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
           * per-frame UNDEFINED -> * discards skip redundant CDM clears. */
          const uint32_t mip_mask =
             hk_image_range_mip_mask(image, &bar->subresourceRange);
-         const uint32_t init_mips = __atomic_load_n(
-            &image->compression_meta_init_mips, __ATOMIC_RELAXED);
          if ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
-             mip_mask == 0u || (init_mips & mip_mask) != mip_mask) {
+             mip_mask == 0u) {
             needs_init = true;
+         } else {
+            unsigned first_plane, last_plane;
+            hk_image_range_planes(image, &bar->subresourceRange,
+                                  &first_plane, &last_plane);
+            for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+               if (!image->planes[plane].layout.compressed)
+                  continue;
+               const uint32_t init_mips = __atomic_load_n(
+                  &image->compression_meta_init_mips[plane], __ATOMIC_RELAXED);
+               if ((init_mips & mip_mask) != mip_mask) {
+                  needs_init = true;
+                  break;
+               }
+            }
          }
       }
    } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
@@ -2303,8 +2330,15 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
             const uint32_t mip_mask =
                hk_image_range_mip_mask(image, &bar->subresourceRange);
             if (mip_mask != 0u) {
-               __atomic_fetch_or(&image->compression_meta_init_mips, mip_mask,
-                                 __ATOMIC_RELAXED);
+               unsigned first_plane, last_plane;
+               hk_image_range_planes(image, &bar->subresourceRange,
+                                     &first_plane, &last_plane);
+               for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+                  if (!image->planes[plane].layout.compressed)
+                     continue;
+                  __atomic_fetch_or(&image->compression_meta_init_mips[plane],
+                                    mip_mask, __ATOMIC_RELAXED);
+               }
             }
          }
       }
