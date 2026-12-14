@@ -1561,6 +1561,34 @@ aurora_float_to_pipe_color(enum pipe_format pf, const FLOAT Color[4],
       }
    } else {
       memcpy(out->f, Color, sizeof(float) * 4u);
+      /* D3D11 Spec §3.2.3.4 / §3.2.3.5: clamp finite overflow to max finite
+       * while preserving +/-Inf and NaN (and negative -> 0 on R11G11B10_FLOAT). */
+      if (pf == PIPE_FORMAT_R11G11B10_FLOAT) {
+         const float max_c[3] = { 65024.0f, 65024.0f, 64512.0f };
+         for (unsigned k = 0; k < 3u; ++k) {
+            float v = out->f[k];
+            if (v < INFINITY) {
+               if (v < 0.0f)
+                  v = 0.0f;
+               else if (v > max_c[k])
+                  v = max_c[k];
+               out->f[k] = v;
+            }
+         }
+      } else if (pf == PIPE_FORMAT_R16_FLOAT ||
+                 pf == PIPE_FORMAT_R16G16_FLOAT ||
+                 pf == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+         for (unsigned k = 0; k < 4u; ++k) {
+            float v = out->f[k];
+            if (isfinite(v)) {
+               if (v > 65504.0f)
+                  v = 65504.0f;
+               else if (v < -65504.0f)
+                  v = -65504.0f;
+               out->f[k] = v;
+            }
+         }
+      }
    }
 }
 

@@ -4531,6 +4531,148 @@ agx_shader_reads_image_sideband(nir_shader *nir)
 }
 
 static nir_def *
+agx_d3dkmt_clamp_r11g11b10_vec(nir_builder *b, nir_def *val)
+{
+   const unsigned bit_size = val->bit_size;
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, bit_size);
+   nir_def *inf = nir_imm_floatN_t(b, INFINITY, bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; ++c) {
+      nir_def *ch = nir_channel(b, val, c);
+      if (c < 3) {
+         nir_def *max_v =
+            nir_imm_floatN_t(b, c < 2 ? 65024.0 : 64512.0, bit_size);
+         nir_def *clamped = nir_fmin(b, nir_fmax(b, ch, zero), max_v);
+         comps[c] = nir_bcsel(b, nir_flt(b, ch, inf), clamped, ch);
+      } else {
+         comps[c] = ch;
+      }
+   }
+
+   b->fp_math_ctrl = saved_ctrl;
+   return nir_vec(b, comps, val->num_components);
+}
+
+static nir_def *
+agx_d3dkmt_clamp_f16_vec(nir_builder *b, nir_def *val)
+{
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *neg_max = nir_imm_float(b, -65504.0f);
+   nir_def *pos_max = nir_imm_float(b, 65504.0f);
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
+   nir_def *res =
+      nir_bcsel(b, nir_flt(b, nir_fabs(b, val), inf), clamped, val);
+
+   b->fp_math_ctrl = saved_ctrl;
+   return res;
+}
+
+/* Windows D3DKMT (Aurora D3D11): clamp finite float overflow on typed and
+ * formatless R11G11B10_FLOAT ({65024, 65024, 64512}, negative -> 0) and
+ * R16*_FLOAT ([-65504, 65504]) UAV stores while preserving +/-Inf and NaN.
+ * Formatless SM5 stores inspect the stage PBE descriptor word0. */
+static bool
+lower_d3dkmt_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const struct agx_device *dev = data;
+   if (!dev || !dev->is_d3dkmt || b->shader->info.internal)
+      return false;
+
+   const bool is_bindful = intr->intrinsic == nir_intrinsic_image_store;
+   const bool is_bindless = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if (!is_bindful && !is_bindless)
+      return false;
+
+   nir_def *val = intr->src[3].ssa;
+   const unsigned bit_size = val->bit_size;
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], agx_d3dkmt_clamp_r11g11b10_vec(b, val));
+      return true;
+   }
+
+   if (fmt == PIPE_FORMAT_R16_FLOAT || fmt == PIPE_FORMAT_R16G16_FLOAT ||
+       fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      if (bit_size != 32)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], agx_d3dkmt_clamp_f16_vec(b, val));
+      return true;
+   }
+
+   if (fmt != PIPE_FORMAT_NONE)
+      return false;
+
+   if (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+       nir_type_float)
+      return false;
+
+   const unsigned desc_size = agx_gallium_texture_descriptor_size(
+      agx_chip_descriptor_generation(dev->chip));
+   if (!desc_size)
+      return false;
+
+   mesa_shader_stage stage = b->shader->info.stage;
+   if (stage == MESA_SHADER_VERTEX && b->shader->info.vs.tes_poly)
+      stage = MESA_SHADER_TESS_EVAL;
+   if ((unsigned)stage > MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_def *idx = NULL;
+   if (is_bindful) {
+      idx = intr->src[0].ssa;
+   } else {
+      nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+      if (!handle || handle->intrinsic != nir_intrinsic_load_texture_handle_agx)
+         return false;
+      idx = handle->src[0].ssa;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = nir_load_sysval_agx(
+      b, 1, 64, .desc_set = AGX_SYSVAL_STAGE(stage),
+      .binding = offsetof(struct agx_stage_uniforms, texture_base));
+   nir_def *addr =
+      nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, nir_u2u32(b, idx), desc_size)));
+   nir_def *header =
+      nir_load_global_constant(b, 1, 32, addr, .align_mul = 4);
+   nir_def *type = nir_iand_imm(b, nir_ushr_imm(b, header, 13), 7);
+   nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, header, 6), 127);
+
+   nir_def *is_float = nir_ieq_imm(b, type, AGX_TEXTURE_TYPE_FLOAT);
+   nir_def *is_r11 =
+      nir_iand(b, is_float, nir_ieq_imm(b, channels, AGX_CHANNELS_R11G11B10));
+   nir_def *val_r11 = agx_d3dkmt_clamp_r11g11b10_vec(b, val);
+
+   nir_def *res;
+   if (bit_size == 32) {
+      nir_def *is_16 = nir_ior(
+         b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
+         nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16),
+                 nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)));
+      nir_def *is_f16 = nir_iand(b, is_float, is_16);
+      nir_def *val_f16 = agx_d3dkmt_clamp_f16_vec(b, val);
+      res = nir_bcsel(b, is_r11, val_r11, nir_bcsel(b, is_f16, val_f16, val));
+   } else {
+      res = nir_bcsel(b, is_r11, val_r11, val);
+   }
+
+   nir_src_rewrite(&intr->src[3], res);
+   return true;
+}
+
+static nir_def *
 agx_buffer_texture_metadata(nir_builder *b, nir_tex_instr *tex)
 {
    const int src = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
@@ -5080,6 +5222,10 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                lower_g17g_dynamic_sampler, nir_metadata_none, NULL);
    NIR_PASS(_, nir, agx_nir_lower_bindings, &binding_options);
    so->info.image_records = binding_options.image_records;
+   if (dev->is_d3dkmt && !nir->info.internal) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               lower_d3dkmt_float_image_store, nir_metadata_control_flow, dev);
+   }
 
    /* We need to do some I/O lowering before lowering textures */
    so->info.reads_cb0 = agx_shader_reads_cb0(nir);
@@ -6693,6 +6839,7 @@ agx_update_fs(struct agx_batch *batch)
       .epilog.fs.api_sample_mask = sample_mask,
       .epilog.fs.link = ctx->fs->epilog_key,
       .epilog.fs.force_small_tile = dev->debug & AGX_DBG_SMALLTILE,
+      .epilog.fs.d3d12_finite_float_clamp = dev->is_d3dkmt,
       .epilog.fs.main_pixel_held =
          agx_chip_g17_m5(dev->chip) ? ctx->fs->b.info.agx3_pixel_held : 0,
       .epilog.fs.rt0_resident =

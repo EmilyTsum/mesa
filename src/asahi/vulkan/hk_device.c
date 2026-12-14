@@ -1570,6 +1570,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
+   /* On Windows (D3DKMT), clamp finite out-of-range float32 values to max
+    * finite on R11G11B10_FLOAT ({65024, 65024, 64512}, negative -> 0) and
+    * R16*_FLOAT ([-65504, 65504]) while preserving +/-Inf and NaN. Vulkan 1.4
+    * §3.9.2/§3.9.3 explicitly permits clamping finite overflow to max finite,
+    * matching desktop GPUs and preventing +Inf * 0 -> NaN black-sun artifacts
+    * in HDR renderers on Apple AGX hardware. */
+   dev->d3d12_finite_float_clamp = dev->dev.is_d3dkmt;
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,

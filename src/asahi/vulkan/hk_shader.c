@@ -10789,11 +10789,12 @@ d3d12_clamp_f16_vec(nir_builder *b, nir_def *val)
    return res;
 }
 
-/* Direct3D 12 Spec §3.2.3.4 / §3.2.3.5: finite float values written to typed
- * R11G11B10_FLOAT or R16*_FLOAT UAVs clamp to max finite rather than
- * overflowing to +Inf (while preserving genuine +Inf / -Inf / NaN; negative
- * values to unsigned R11G11B10_FLOAT clamp to 0). Formatless DXIL float UAV
- * stores inspect the native AGX3 PBE descriptor header word0. */
+/* Direct3D 12 Spec §3.2.3.4 / §3.2.3.5 & Vulkan 1.4 §3.9.2 / §3.9.3: finite
+ * float values written to typed R11G11B10_FLOAT or R16*_FLOAT storage images
+ * clamp to max finite rather than overflowing to +Inf (while preserving
+ * genuine +Inf / -Inf / NaN; negative values to unsigned R11G11B10_FLOAT clamp
+ * to 0). Formatless float stores inspect PBE descriptor header word0 (identical
+ * Type/Channels bit positions on AGX2 and AGX3). */
 static bool
 lower_d3d12_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
                               void *data)
@@ -10826,7 +10827,7 @@ lower_d3d12_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
       return true;
    }
 
-   if (fmt != PIPE_FORMAT_NONE || !agx_chip_agx3_path(dev->dev.chip))
+   if (fmt != PIPE_FORMAT_NONE)
       return false;
 
    if (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
