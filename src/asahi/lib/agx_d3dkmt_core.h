@@ -710,6 +710,8 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX (UINT64_C(1) << 20)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES (UINT64_C(1) << 28)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS (UINT64_C(1) << 30)
+#define AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH (UINT64_C(1) << 31)
+#define AGX_D3DKMT_G17_FEATURE_G18_NATIVE_TILE_SAMPLES (UINT64_C(1) << 32)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 (UINT64_C(1) << 33)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION (UINT64_C(1) << 34)
 #define AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT (UINT64_C(1) << 38)
@@ -718,6 +720,9 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
 #define AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS (UINT64_C(1) << 45)
 #define AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K (UINT64_C(1) << 46)
 #define AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH (UINT64_C(1) << 47)
+#define AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED (UINT64_C(1) << 48)
+#define AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES (UINT64_C(1) << 52)
+#define AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS (UINT64_C(1) << 53)
 #define AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED (UINT64_C(1) << 63)
 #define AGX_D3DKMT_G17_SUPPORTED_FEATURES                                      \
    (AGX_D3DKMT_G17_FEATURE_VM_STATUS |                                         \
@@ -730,6 +735,8 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
     AGX_D3DKMT_G17_FEATURE_COMPUTE_MATRIX |                                    \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_RESOURCES |                                 \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_NO_QUERY_ACCESS |                           \
+    AGX_D3DKMT_G17_FEATURE_G18_GRAPHICS_SCRATCH |                              \
+    AGX_D3DKMT_G17_FEATURE_G18_NATIVE_TILE_SAMPLES |                           \
     AGX_D3DKMT_G17_FEATURE_RENDER_STAGE_PREFIXES_V2 |                          \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_VISIBLE_COMPLETION |                        \
     AGX_D3DKMT_G17_FEATURE_RENDER_MESH_OUTPUT |                                \
@@ -738,6 +745,9 @@ _Static_assert(sizeof(struct agx_d3dkmt_allocation_info) == 32,
     AGX_D3DKMT_G17_FEATURE_ORDERED_PARTIAL_RENDERS |                           \
     AGX_D3DKMT_G17_FEATURE_TILE_BUFFER_48K |                                   \
     AGX_D3DKMT_G17_FEATURE_COMPUTE_TI_SPILL_LAUNCH |                           \
+    AGX_D3DKMT_G17_FEATURE_SUBMIT_REFUSAL_UNTOUCHED |                          \
+    AGX_D3DKMT_G17_FEATURE_G18_COMPUTE_RESOURCES |                             \
+    AGX_D3DKMT_G17_FEATURE_RETIRED_RENDER_STAMPS |                             \
     AGX_D3DKMT_G17_FEATURE_GPU_TIMESTAMPS_PUBLISHED)
 /* DRM_ASAHI_PARAM_GROUP_VM_STATUS (agx_device_d3dkmt.c static_asserts it). */
 #define AGX_D3DKMT_PARAM_GROUP_VM_STATUS    1u

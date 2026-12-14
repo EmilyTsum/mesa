@@ -1206,7 +1206,7 @@ static inline bool
 agx_d3dkmt_identity_is_unified_v6(const struct agxw_adapter_identity *id)
 {
    return id != NULL &&
-          (id->gpu_generation >= 15u || id->gpu_generation == 13u) &&
+          id->gpu_generation >= 13u &&
           id->submit_private_max_version >= AGXW_AGREE_SUBMIT_VERSION;
 }
 
@@ -5389,7 +5389,8 @@ d3dkmt_vm_create(struct agx_device *dev, struct drm_asahi_vm_create *vm)
     * the head, the layout must be the one the guard was derived from, and
     * d3dkmt_reserve() refuses both a failed reservation and a moved base.
     */
-   if (ws->m5_guard_required != agx_chip_g17_m5(dev->chip)) {
+   if (ws->m5_guard_required !=
+       (agx_chip_g17_m5(dev->chip) || dev->chip == AGX_CHIP_G18G)) {
       d3dkmt_log_flushed("D3DKMT: G17 guard decision disagrees with the chip\n");
       errno = EINVAL;
       return -1;
@@ -6188,9 +6189,10 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
    /* Every bind, read range, USC window and context/submit record is checked
     * against the user VA this reply publishes: the 42-bit AGX3+ window minus
     * its fixed driver range, or the fixed G14 window before G15. */
-   if (agxw_va_layout_from_params(params->gpu_generation, params->vm_start,
-                                  params->vm_end, params->vm_kernel_min_size,
-                                  &ws->policy.layout) != 0) {
+   if (agxw_va_layout_from_params_ex(params->gpu_generation, params->gpu_variant,
+                                     params->vm_start, params->vm_end,
+                                     params->vm_kernel_min_size,
+                                     &ws->policy.layout) != 0) {
       d3dkmt_report_unusable(
          3, "GET_PARAMS VM window [0x%llx, 0x%llx) with a 0x%llx-byte driver "
             "range is not a well-formed 42-bit AGX layout",
@@ -6207,11 +6209,13 @@ agx_d3dkmt_open_device_rt(struct agx_device *dev, const struct agx_kmt_luid *lui
     * d3dkmt_vm_create() refuses if the two ever disagree. */
    const enum agx_chip opened_chip = agx_chip_from_params(params);
    const bool is_agx3_42bit = (params->gpu_generation >= 15u);
-   ws->m5_guard_required = agx_chip_g17_m5(opened_chip);
+   ws->m5_guard_required =
+      agx_chip_g17_m5(opened_chip) || opened_chip == AGX_CHIP_G18G;
    /* Runtime-bridge mode requires a unified v6 adapter (42-bit AGX3+ or
-    * 39-bit G13 implementing the v6 primary-write contract). */
+    * 39-bit G13/G14 implementing the v6 primary-write contract). */
    if ((rt_bridge != NULL || agx_d3dkmt_bridge_enabled()) &&
-       ((!is_agx3_42bit && params->gpu_generation != 13u) ||
+       ((!is_agx3_42bit && params->gpu_generation != 13u &&
+         params->gpu_generation != 14u) ||
         !agx_d3dkmt_identity_is_unified_v6(&identity)))
       goto fail_params;
 
