@@ -1553,3 +1553,112 @@ TEST_F(HoistLoads, Agx3BGfxSplitRematFragmentAndVertexCompile)
       EXPECT_TRUE(saw_cliff_or_spill) << "stage=" << stage;
    }
 }
+
+TEST_F(HoistLoads, OrderSampleConsumersFifoWithAddends)
+{
+   /* Four texture samples issued as s0, s1, s2, s3 followed by reverse-LIFO
+    * consumers (s3, add2+s2, add1+s1, add0+s0) and a reduction tree.
+    * agx_order_sample_consumers() should reorder the first-level consumer
+    * groups into FIFO sample order (add0+s0, add1+s1, add2+s2, s3) while
+    * keeping all four sample issues and the trailing reduction untouched. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17S;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &m5_key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_mov_imm(b, 32, 1);
+   agx_index step = agx_mov_imm(b, 32, 2);
+
+   auto sample = [&](agx_index c) {
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_sample_to(b, dst, c, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_zero(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false,
+                            AGX_GATHER_NONE, false);
+      return dst;
+   };
+
+   agx_index s0 = sample(base);
+   agx_index s1 = sample(base);
+   agx_index s2 = sample(base);
+   agx_index s3 = sample(base);
+
+   /* Reverse LIFO consumption (mirrors Lighting block7) */
+   agx_index c3 = agx_ffma(b, s3, s3, base);
+   agx_index a2 = agx_fadd(b, base, step);
+   agx_index c2 = agx_ffma(b, s2, s2, a2);
+   agx_index a1 = agx_ffma(b, step, base, base);
+   agx_index c1 = agx_ffma(b, s1, s1, a1);
+   agx_index a0 = agx_ffma(b, step, step, base);
+   agx_index c0 = agx_ffma(b, s0, s0, a0);
+
+   agx_index r0 = agx_fadd(b, c0, c1);
+   agx_index r1 = agx_fadd(b, c2, c3);
+   agx_index r2 = agx_fadd(b, r0, r1);
+   agx_unit_test(b, r2);
+
+   EXPECT_TRUE(agx_order_sample_consumers(b->shader));
+
+   unsigned pos_c0 = 0, pos_c1 = 0, pos_c2 = 0, pos_c3 = 0;
+   unsigned pos_a0 = 0, pos_a1 = 0, pos_a2 = 0, pos_r0 = 0;
+   unsigned idx = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL) {
+         const unsigned v = I->dest[0].value;
+         if (v == c0.value) pos_c0 = idx;
+         if (v == c1.value) pos_c1 = idx;
+         if (v == c2.value) pos_c2 = idx;
+         if (v == c3.value) pos_c3 = idx;
+         if (v == a0.value) pos_a0 = idx;
+         if (v == a1.value) pos_a1 = idx;
+         if (v == a2.value) pos_a2 = idx;
+         if (v == r0.value) pos_r0 = idx;
+      }
+      idx++;
+   }
+
+   EXPECT_LT(pos_a0, pos_c0);
+   EXPECT_LT(pos_c0, pos_a1);
+   EXPECT_LT(pos_a1, pos_c1);
+   EXPECT_LT(pos_c1, pos_a2);
+   EXPECT_LT(pos_a2, pos_c2);
+   EXPECT_LT(pos_c2, pos_c3);
+   EXPECT_LT(pos_c3, pos_r0);
+
+   /* Already in FIFO order: second call must be a no-op. */
+   EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+}
+
+TEST_F(HoistLoads, OrderSampleConsumersRespectsDependencies)
+{
+   /* When the consumer of the older sample depends on the consumer of the
+    * newer sample, agx_order_sample_consumers() must keep the original order. */
+   agx_shader_key m5_key = {};
+   m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   m5_key.dev.chip = AGX_CHIP_G17S;
+
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &m5_key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   agx_index base = agx_mov_imm(b, 32, 1);
+   auto sample = [&](agx_index c) {
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_sample_to(b, dst, c, agx_zero(), agx_zero(), agx_zero(),
+                            agx_zero(), agx_zero(), AGX_DIM_2D,
+                            AGX_LOD_MODE_AUTO_LOD, 0x1, false, false, false,
+                            AGX_GATHER_NONE, false);
+      return dst;
+   };
+
+   agx_index s0 = sample(base);
+   agx_index s1 = sample(base);
+   agx_index c1 = agx_ffma(b, s1, s1, base);
+   agx_index c0 = agx_ffma(b, s0, s0, c1);
+   agx_unit_test(b, c0);
+
+   EXPECT_FALSE(agx_order_sample_consumers(b->shader));
+}
