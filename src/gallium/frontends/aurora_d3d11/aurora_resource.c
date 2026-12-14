@@ -1579,7 +1579,17 @@ aurora_ResourceMap(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
    }
 
    aurora_lock(dev);
-   aurora_flush_pending_clears_for_res_locked(dev, r);
+   bool flushed_clear = aurora_flush_pending_clears_for_res_locked(dev, r);
+   if (flushed_clear ||
+       (r->dim != D3D10DDIRESOURCE_BUFFER &&
+        (usage & PIPE_MAP_UNSYNCHRONIZED) &&
+        agx_resource_has_pending_writer(dev->pctx, r->prsrc))) {
+      /* Never let an unsynchronized CPU map race ahead of a flushed deferred
+       * clear (e.g. CreateResource zero-init) or an in-flight GPU texture
+       * writer: on a TBDR GPU the clear/EOT store would overwrite the CPU
+       * writes when it executes. */
+      usage &= ~PIPE_MAP_UNSYNCHRONIZED;
+   }
    if (d24_shadow && !r->d24_shadow) {
       r->d24_shadow = (uint8_t **)calloc(MAX2(r->num_subresources, 1u),
                                          sizeof(uint8_t *));
@@ -1836,13 +1846,14 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
       map_flags |= PIPE_MAP_UNSYNCHRONIZED;
 
    aurora_lock(dev);
-   aurora_flush_pending_clears_for_res_locked(dev, r);
    if (r->dim == D3D10DDIRESOURCE_BUFFER) {
       if (pDstBox &&
           (pDstBox->left >= pDstBox->right || pDstBox->left >= r->width)) {
          aurora_unlock(dev);
          return;
       }
+      if (aurora_flush_pending_clears_for_res_locked(dev, r))
+         map_flags &= ~PIPE_MAP_UNSYNCHRONIZED;
       UINT offset = pDstBox ? pDstBox->left : 0u;
       UINT size = pDstBox ? (pDstBox->right - pDstBox->left) : r->width;
       if (size > r->width - offset)
@@ -1900,6 +1911,24 @@ update_subresource_common(struct aurora_device *dev, struct aurora_resource *r,
             map_flags |= PIPE_MAP_DISCARD_WHOLE_RESOURCE;
       }
       if (box.width > 0 && box.height > 0 && box.depth > 0) {
+         if (r->dim != D3D10DDIRESOURCE_TEXTURE3D &&
+             !util_format_is_depth_or_stencil(r->prsrc->format) &&
+             box.x == 0 && box.y == 0 &&
+             (UINT)box.width >= mip_w && (UINT)box.height >= mip_h) {
+            aurora_cancel_pending_clear_subres_locked(dev, r, false, level, slice);
+         }
+         bool flushed_clear = aurora_flush_pending_clears_for_res_locked(dev, r);
+         if (flushed_clear ||
+             ((map_flags & PIPE_MAP_UNSYNCHRONIZED) &&
+              agx_resource_has_pending_writer(dev->pctx, r->prsrc))) {
+            /* A deferred clear (including CreateResource zero-init) or an
+             * active/in-flight GPU writer batch on this texture must complete
+             * before a CPU texture_subdata writes into the BO; otherwise
+             * PIPE_MAP_UNSYNCHRONIZED skips writer sync and the GPU clear/EOT
+             * later overwrites the uploaded texels (e.g. DWM's 2048x8 D2D
+             * brush LUT updated with D3D11_COPY_NO_OVERWRITE). */
+            map_flags &= ~PIPE_MAP_UNSYNCHRONIZED;
+         }
          if (aurora_res_is_d24s8_on_z32s8(r))
             aurora_d24s8_texture_subdata(dev->pctx, r->prsrc, level,
                                          map_flags, &box, pSysMemUP,
@@ -2751,8 +2780,16 @@ aurora_ResourceConvertRegion_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE h
 void APIENTRY
 aurora_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes)
 {
-   (void)hRes;
    struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   struct aurora_resource *res = (struct aurora_resource *)hRes.pDrvPrivate;
+   /* Asahi tracks coherent render-target / copy RAW/WAR/WAW hazards per BO in
+    * agx_batch_reads() and agx_batch_compute_barriers(). Only incoherent shader
+    * writes (UAV) and streamout need a full memory_barrier() epoch bump here;
+    * calling memory_barrier(PIPE_BARRIER_ALL) on every RTV->SRV bind poisons
+    * barrier_seqnum across disjoint compositor passes. */
+   if (res && !(res->bind_flags & (D3D11_DDI_BIND_UNORDERED_ACCESS |
+                                   D3D10_DDI_BIND_STREAM_OUTPUT)))
+      return;
    if (dev && dev->pctx && dev->pctx->memory_barrier) {
       aurora_lock(dev);
       dev->pctx->memory_barrier(dev->pctx, PIPE_BARRIER_ALL);

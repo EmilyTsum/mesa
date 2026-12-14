@@ -405,6 +405,103 @@ aurora_flush_and_wait(struct aurora_device *dev)
 static SRWLOCK g_bridge_pool_lock = SRWLOCK_INIT;
 static struct aurora_bridge_slot g_bridge_pool[AURORA_MAX_BRIDGE_SLOTS];
 
+static HANDLE
+aurora_device_render_hctx(struct aurora_device *dev)
+{
+   if (!dev || !dev->bridge_slot)
+      return NULL;
+   HANDLE hctx = NULL;
+   AcquireSRWLockShared(&g_bridge_pool_lock);
+   hctx = dev->bridge_slot->render_hctx;
+   ReleaseSRWLockShared(&g_bridge_pool_lock);
+   if (!hctx && dev->pctx) {
+      (void)agx_context_ensure_queue(dev->pctx);
+      AcquireSRWLockShared(&g_bridge_pool_lock);
+      hctx = dev->bridge_slot->render_hctx;
+      ReleaseSRWLockShared(&g_bridge_pool_lock);
+   }
+   return hctx;
+}
+
+static HRESULT APIENTRY CALLBACK
+aurora_bridge_create_context_virtual_cb(
+   HANDLE hRTDevice, D3DDDICB_CREATECONTEXTVIRTUAL *pData)
+{
+   if (!pData)
+      return E_INVALIDARG;
+
+   D3D10DDI_HRTCORELAYER hRTCoreLayer = { NULL };
+   PFND3DWDDM2_0DDI_CREATECONTEXTVIRTUAL_CB wddm20_cb = NULL;
+   PFND3DDDI_CREATECONTEXTVIRTUALCB raw_kt_cb = NULL;
+   bool allow_render_reg = false;
+   int slot_idx = -1;
+
+   AcquireSRWLockShared(&g_bridge_pool_lock);
+   for (unsigned i = 0; i < AURORA_MAX_BRIDGE_SLOTS; ++i) {
+      if (g_bridge_pool[i].in_use &&
+          g_bridge_pool[i].bridge.hRTDevice == hRTDevice) {
+         slot_idx = (int)i;
+         hRTCoreLayer = g_bridge_pool[i].hRTCoreLayer;
+         wddm20_cb = g_bridge_pool[i].wddm20_create_ctx_virtual_cb;
+         raw_kt_cb = g_bridge_pool[i].raw_kt_create_ctx_virtual_cb;
+         allow_render_reg = g_bridge_pool[i].allow_wddm20_render_ctx;
+         break;
+      }
+   }
+   ReleaseSRWLockShared(&g_bridge_pool_lock);
+
+   /* Route the real Gallium Asahi render queue (created after screen init,
+    * without VA_INTERLOCK) through the WDDM 2.0 core-layer callback so
+    * d3d11.dll registers our GPU render hContext for WDDM 2.2+ shared-fence
+    * Signal/Wait, and record render_hctx for WDDM 2.1 Acquire/ReleaseResource
+    * sync-token callbacks. Screen-init probe queues and VA-interlock helper
+    * contexts stay on raw KT callbacks. */
+   bool is_render_queue = false;
+   if (allow_render_reg && pData->pPrivateDriverData &&
+       pData->PrivateDriverDataSize >= sizeof(struct aurora_agxw_context_private)) {
+      const struct aurora_agxw_context_private *priv =
+         (const struct aurora_agxw_context_private *)pData->pPrivateDriverData;
+      is_render_queue =
+         ((priv->flags & AURORA_AGXW_CONTEXT_FLAG_VA_INTERLOCK) == 0u);
+   }
+
+   HRESULT hr;
+   if (is_render_queue && wddm20_cb != NULL) {
+      D3DWDDM2_0DDICB_CREATECONTEXTVIRTUAL cc20;
+      memset(&cc20, 0, sizeof(cc20));
+      cc20.NodeOrdinal = pData->NodeOrdinal;
+      cc20.EngineAffinity = pData->EngineAffinity;
+      cc20.Flags = pData->Flags;
+      cc20.ContextTypeFlags = D3DWDDM2_0DDI_CONTEXTTYPE_3D |
+                              D3DWDDM2_0DDI_CONTEXTTYPE_COMPUTE |
+                              D3DWDDM2_0DDI_CONTEXTTYPE_COPY;
+      cc20.pPrivateDriverData = pData->pPrivateDriverData;
+      cc20.PrivateDriverDataSize = pData->PrivateDriverDataSize;
+      hr = wddm20_cb(hRTCoreLayer, &cc20);
+      if (SUCCEEDED(hr))
+         pData->hContext = cc20.hContext;
+      aurora_log("render-context(WDDM2.0): hr=0x%08lx hCtx=%p",
+                 (unsigned long)hr, SUCCEEDED(hr) ? (void *)cc20.hContext : NULL);
+   } else {
+      if (!raw_kt_cb)
+         return E_FAIL;
+      hr = raw_kt_cb(hRTDevice, pData);
+   }
+
+   if (is_render_queue && SUCCEEDED(hr) && slot_idx >= 0) {
+      AcquireSRWLockExclusive(&g_bridge_pool_lock);
+      if (g_bridge_pool[slot_idx].in_use &&
+          g_bridge_pool[slot_idx].bridge.hRTDevice == hRTDevice &&
+          g_bridge_pool[slot_idx].render_hctx == NULL) {
+         g_bridge_pool[slot_idx].render_hctx = pData->hContext;
+         g_bridge_pool[slot_idx].allow_wddm20_render_ctx = false;
+      }
+      ReleaseSRWLockExclusive(&g_bridge_pool_lock);
+   }
+
+   return hr;
+}
+
 static struct aurora_bridge_slot *
 aurora_bridge_slot_alloc(struct aurora_device *dev)
 {
@@ -417,6 +514,20 @@ aurora_bridge_slot_alloc(struct aurora_device *dev)
          LONG gen = InterlockedIncrement(&slot->alive);
          slot->in_flight = 0;
          slot->callbacks_copy = dev->kt_callbacks;
+         slot->hRTCoreLayer = dev->hRTCoreLayer;
+         slot->raw_kt_create_ctx_virtual_cb =
+            dev->kt_callbacks.pfnCreateContextVirtualCb;
+         slot->wddm20_create_ctx_virtual_cb =
+            (dev->wddm20_um_callbacks &&
+             dev->wddm20_um_callbacks->pfnCreateContextVirtualCb)
+               ? dev->wddm20_um_callbacks->pfnCreateContextVirtualCb
+               : NULL;
+         slot->render_hctx = NULL;
+         slot->allow_wddm20_render_ctx = false;
+         if (slot->raw_kt_create_ctx_virtual_cb != NULL) {
+            slot->callbacks_copy.pfnCreateContextVirtualCb =
+               aurora_bridge_create_context_virtual_cb;
+         }
          slot->bridge.struct_size = sizeof(slot->bridge);
          slot->bridge.abi_version = AURORA_GPU_BRIDGE_ABI_VERSION;
          slot->bridge.callbacks = &slot->callbacks_copy;
@@ -446,6 +557,8 @@ aurora_bridge_slot_release(struct aurora_bridge_slot *slot)
       Sleep(1);
    }
    AcquireSRWLockExclusive(&g_bridge_pool_lock);
+   slot->render_hctx = NULL;
+   slot->allow_wddm20_render_ctx = false;
    slot->in_use = false;
    ReleaseSRWLockExclusive(&g_bridge_pool_lock);
 }
@@ -535,14 +648,68 @@ static void APIENTRY
 aurora_AcquireResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
                        HANDLE hSync)
 {
-   (void)hDevice; (void)hRes; (void)hSync;
+   (void)hRes;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   if (!dev || !dev->pctx)
+      return;
+   aurora_lock(dev);
+   /* Queue the GPU-side wait on render_hctx WITHOUT flushing the current
+    * unsubmitted Gallium render pass. DWM calls AcquireResource once per
+    * composited surface mid-frame; flushing here would split one fullscreen
+    * backbuffer render pass into N separate store+reload passes per frame.
+    * Because all producers flush before ReleaseResource/Signal, placing the
+    * wait ahead of the current unsubmitted batch cannot deadlock and strictly
+    * orders all subsequent (and batched) reads after hSync completes. */
+   HANDLE render_hctx = aurora_device_render_hctx(dev);
+   HRESULT hr = E_FAIL;
+   if (hSync && render_hctx &&
+       dev->interface_version >= D3DWDDM2_1_DDI_INTERFACE_VERSION &&
+       dev->kt_callbacks.pfnAcquireResourceCb) {
+      D3DDDICB_SYNCTOKEN tok;
+      memset(&tok, 0, sizeof(tok));
+      tok.hSyncToken = hSync;
+      tok.BroadcastContextCount = 1u;
+      tok.BroadcastContextArray = &render_hctx;
+      hr = dev->kt_callbacks.pfnAcquireResourceCb(dev->hRTDevice.handle, &tok);
+   }
+   if (FAILED(hr)) {
+      aurora_log_err("AcquireResource fallback CPU wait: hSync=%p hCtx=%p hr=0x%08lx",
+                     hSync, render_hctx, (unsigned long)hr);
+      aurora_flush_and_wait(dev);
+   }
+   aurora_unlock(dev);
 }
 
 static void APIENTRY
 aurora_ReleaseResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hRes,
                        HANDLE hSync)
 {
-   (void)hDevice; (void)hRes; (void)hSync;
+   struct aurora_device *dev = (struct aurora_device *)hDevice.pDrvPrivate;
+   if (!dev || !dev->pctx)
+      return;
+   struct aurora_resource *res = (struct aurora_resource *)hRes.pDrvPrivate;
+   aurora_lock(dev);
+   if (res)
+      aurora_flush_pending_clears_for_res_locked(dev, res);
+   aurora_flush_locked(dev, NULL);
+   HANDLE render_hctx = aurora_device_render_hctx(dev);
+   HRESULT hr = E_FAIL;
+   if (hSync && render_hctx &&
+       dev->interface_version >= D3DWDDM2_1_DDI_INTERFACE_VERSION &&
+       dev->kt_callbacks.pfnReleaseResourceCb) {
+      D3DDDICB_SYNCTOKEN tok;
+      memset(&tok, 0, sizeof(tok));
+      tok.hSyncToken = hSync;
+      tok.BroadcastContextCount = 1u;
+      tok.BroadcastContextArray = &render_hctx;
+      hr = dev->kt_callbacks.pfnReleaseResourceCb(dev->hRTDevice.handle, &tok);
+   }
+   if (FAILED(hr)) {
+      aurora_log_err("ReleaseResource fallback CPU wait: hSync=%p hCtx=%p hr=0x%08lx",
+                     hSync, render_hctx, (unsigned long)hr);
+      aurora_flush_and_wait(dev);
+   }
+   aurora_unlock(dev);
 }
 
 #define AURORA_DEFINE_SHADER_WITH_IFACES(ST, STAGE, BIND)                 \
@@ -1000,6 +1167,10 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
    dev->interface_version = pArgs->Interface;
    dev->kt_callbacks = *pArgs->pKTCallbacks;
    dev->um_callbacks = pArgs->p11UMCallbacks;
+   if (pArgs->Interface == D3DWDDM2_0_DDI_INTERFACE_VERSION ||
+       pArgs->Interface == D3DWDDM2_1_DDI_INTERFACE_VERSION) {
+      dev->wddm20_um_callbacks = pArgs->pWDDM2_0UMCallbacks;
+   }
    dev->sample_mask = 0xffffffffu;
    dev->pipe_prim = MESA_PRIM_TRIANGLES;
 
@@ -1046,6 +1217,17 @@ aurora_CreateDevice(D3D10DDI_HADAPTER hAdapter,
       dev->bridge_slot = NULL;
       glsl_type_singleton_decref();
       return E_FAIL;
+   }
+
+   /* Eagerly bind the Gallium render queue during CreateDevice (after screen
+    * init's probe queue has already been created and destroyed) so d3d11.dll
+    * owns the exact 3D hContext before the first Wait/Signal/Acquire/Release. */
+   AcquireSRWLockExclusive(&g_bridge_pool_lock);
+   dev->bridge_slot->allow_wddm20_render_ctx = true;
+   ReleaseSRWLockExclusive(&g_bridge_pool_lock);
+   if (dev->wddm20_um_callbacks &&
+       dev->wddm20_um_callbacks->pfnCreateContextVirtualCb) {
+      (void)agx_context_ensure_queue(dev->pctx);
    }
 
    InitializeCriticalSection(&dev->lock);
