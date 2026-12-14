@@ -1751,8 +1751,9 @@ aurora_d3d12_GetCaps(
       memcpy(pArgs->pData, &o, copy_sz);
       if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0053))
          adapter->runtime_supports_render_pass = true;
-      if (adapter && pArgs->DataSize >= sizeof(D3D12DDI_D3D12_OPTIONS_DATA_0083))
-         adapter->runtime_supports_video = true;
+      /* D3D12 Video decode/encode command-list execution is not implemented
+       * yet; keep runtime_supports_video false so clients fall back cleanly
+       * to D3D11VA / Media Foundation instead of executing no-op video stubs. */
       break;
    }
 
@@ -1964,10 +1965,7 @@ aurora_d3d12_GetOptionalDDITables(
       reqs[count].numTables = 1u;
       count++;
    }
-   if (adapter &&
-       (adapter->runtime_supports_video ||
-        adapter->enabled_video_version != 0u ||
-        adapter->negotiated_ddi_version >= D3D12DDI_SUPPORTED_0094)) {
+   if (adapter && adapter->enabled_video_version != 0u) {
       reqs[count].tableType = D3D12DDI_TABLE_TYPE_0020_DEVICE_VIDEO;
       reqs[count].numTables = 1u;
       count++;
@@ -2001,9 +1999,11 @@ aurora_d3d12_GetSupportedExtendedFeatures(
    (void)hDevice;
    if (!puFeatures)
       return E_INVALIDARG;
+   /* Do not advertise D3D12DDI_FEATURE_0020_VIDEO while DecodeFrame and
+    * EncodeFrame are unimplemented no-ops; clients should fall back to
+    * D3D11VA (AppleAvd) and Media Foundation (AppleAve). */
    static const D3D12DDI_FEATURE_0020 kFeats[] = {
       D3D12DDI_FEATURE_0043_RENDER_PASS,
-      D3D12DDI_FEATURE_0020_VIDEO,
    };
    const UINT32 count = (UINT32)(sizeof(kFeats) / sizeof(kFeats[0]));
    if (!pFeatures) {
@@ -2041,18 +2041,7 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
       return S_OK;
    }
    if (Feature == D3D12DDI_FEATURE_0020_VIDEO) {
-      UINT32 vers[2];
-      UINT32 count = 0u;
-      if (dev && dev->ddi_version >= D3D12DDI_SUPPORTED_0094)
-         vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0094_0;
-      vers[count++] = D3D12DDI_FEATURE_VERSION_VIDEO_0083_0;
-      if (!pVersions) {
-         *puVersions = count;
-         return S_OK;
-      }
-      UINT32 n = *puVersions < count ? *puVersions : count;
-      memcpy(pVersions, vers, n * sizeof(UINT32));
-      *puVersions = count;
+      *puVersions = 0u;
       return S_OK;
    }
    *puVersions = 0;

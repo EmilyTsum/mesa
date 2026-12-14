@@ -3622,9 +3622,9 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
 {
    struct agx_d3dkmt_winsys *ws = agx_d3dkmt_ws(dev);
    if (!agx_bridge_vma_winsys_healthy(ws)) {
-      simple_mtx_lock(&ws->lock);
+      /* agx_d3dkmt_mark_device_lost acquires ws->lock internally (non-recursive
+       * futex mutex on Windows); do not pre-lock here. */
       agx_d3dkmt_mark_device_lost(ws, NULL);
-      simple_mtx_unlock(&ws->lock);
       errno = EIO;
       return -1;
    }

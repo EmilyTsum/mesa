@@ -31,85 +31,11 @@ _Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0063) == 14u * s
 _Static_assert(sizeof(D3D12DDI_COMMAND_LIST_FUNCS_VIDEO_PROCESS_0094) == 15u * sizeof(void *),
                "CMDLIST_VIDEO_PROCESS_0094 ptr count");
 
-/* =========================================================================
- * \\.\AppleAvd & \\.\AppleAve Kernel IOCTL Mirrors
- * ========================================================================= */
-#define AURORA_D3D12_AVD_PATH          "\\\\.\\AppleAvd"
-#define AURORA_D3D12_FILE_DEVICE_AVD   0x00008360u
-#define AURORA_D3D12_IOCTL_AVD_CAPS \
-   CTL_CODE(AURORA_D3D12_FILE_DEVICE_AVD, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
-
+/* Capability bits (used when D3D12 Video hardware execution is wired). */
 #define AURORA_D3D12_AVD_CAP_HEVC      (1u << 0)
 #define AURORA_D3D12_AVD_CAP_H264      (1u << 1)
-
-struct aurora_d3d12_avd_caps_out {
-   uint32_t AbiVersion;
-   uint32_t HwVersion;
-   uint32_t Capabilities;
-   uint32_t Quirks;
-   uint32_t QfwActive;
-   uint32_t FifoSlots;
-   uint32_t MultiVp;
-   uint32_t VpPool[4];
-   uint32_t DartVersion;
-   uint32_t DartVaWidth;
-   uint32_t DartPaWidth;
-   uint32_t DartPageSize;
-   uint32_t Ready;
-   uint32_t LastError;
-   uint32_t LastDartError;
-   uint32_t Reserved0;
-   uint64_t LastDartFaultAddr;
-   uint64_t FramesDecoded;
-   uint64_t FrameErrors;
-   uint64_t Resets;
-};
-
-#define AURORA_D3D12_AVE_PATH          "\\\\.\\AppleAve"
-#define AURORA_D3D12_FILE_DEVICE_AVE   0x00008361u
-#define AURORA_D3D12_IOCTL_AVE_CAPS \
-   CTL_CODE(AURORA_D3D12_FILE_DEVICE_AVE, 0x800, METHOD_BUFFERED, FILE_READ_ACCESS)
-
 #define AURORA_D3D12_AVE_CAP_H264      (1u << 0)
 #define AURORA_D3D12_AVE_CAP_HEVC      (1u << 1)
-#define AURORA_D3D12_AVE_FW_BROKEN     3u
-
-struct aurora_d3d12_ave_caps_out {
-   uint32_t AbiVersion;
-   uint32_t Ready;
-   uint32_t FwState;
-   uint32_t Capabilities;
-   uint32_t LayoutId;
-   uint32_t BootStage;
-   uint32_t BootDeviceId;
-   uint32_t DeviceType;
-   uint32_t TextSize;
-   uint32_t DataSize;
-   uint32_t TextCrc32;
-   uint32_t DataCrc32;
-   uint32_t Hello[4];
-   uint32_t CoprocCtrl;
-   uint32_t CoprocStatus;
-   uint32_t BootArgAfter;
-   uint32_t MboxStatus;
-   uint32_t DartVersion;
-   uint32_t DartVaWidth;
-   uint32_t DartPaWidth;
-   uint32_t DartPageSize;
-   uint32_t IoSlots;
-   uint32_t T2hSlots;
-   uint32_t LastError;
-   uint32_t LastDartError;
-   uint64_t Vcbar;
-   uint64_t IpcFwBase;
-   uint64_t LastDartFaultAddr;
-   uint64_t FramesEncoded;
-   uint64_t EncodeErrors;
-   uint64_t ColdBoots;
-   uint32_t ActiveSessions;
-   uint32_t Reserved0;
-   char     FwLogTail[256];
-};
 
 /* =========================================================================
  * Standard DXVA / D3D12 Video Decode Profile GUIDs
@@ -143,144 +69,11 @@ guid_equal(const GUID *a, const GUID *b)
 /* =========================================================================
  * Live Non-Fatal \\.\AppleAvd and \\.\AppleAve Probing
  * ========================================================================= */
-static SRWLOCK g_video_dev_lock = SRWLOCK_INIT;
-static HANDLE g_avd_preopen = INVALID_HANDLE_VALUE;
-static HANDLE g_ave_preopen = INVALID_HANDLE_VALUE;
-
-static HANDLE
-open_video_device_readonly(const char *path)
-{
-   HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE,
-                          FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   if (h == INVALID_HANDLE_VALUE) {
-      h = CreateFileA(path, GENERIC_READ,
-                      FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
-                      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-   }
-   return h;
-}
-
 void
 aurora_d3d12_video_preopen_devices(void)
 {
-   AcquireSRWLockExclusive(&g_video_dev_lock);
-   if (g_avd_preopen == INVALID_HANDLE_VALUE) {
-      HANDLE h = open_video_device_readonly(AURORA_D3D12_AVD_PATH);
-      if (h != INVALID_HANDLE_VALUE) {
-         struct aurora_d3d12_avd_caps_out caps;
-         memset(&caps, 0, sizeof(caps));
-         DWORD br = 0;
-         if (DeviceIoControl(h, AURORA_D3D12_IOCTL_AVD_CAPS, NULL, 0,
-                             &caps, sizeof(caps), &br, NULL) &&
-             br >= sizeof(caps)) {
-            g_avd_preopen = h;
-         } else {
-            CloseHandle(h);
-         }
-      }
-   }
-   if (g_ave_preopen == INVALID_HANDLE_VALUE) {
-      HANDLE h = open_video_device_readonly(AURORA_D3D12_AVE_PATH);
-      if (h != INVALID_HANDLE_VALUE) {
-         struct aurora_d3d12_ave_caps_out caps;
-         memset(&caps, 0, sizeof(caps));
-         DWORD br = 0;
-         if (DeviceIoControl(h, AURORA_D3D12_IOCTL_AVE_CAPS, NULL, 0,
-                             &caps, sizeof(caps), &br, NULL) &&
-             br >= sizeof(caps)) {
-            g_ave_preopen = h;
-         } else {
-            CloseHandle(h);
-         }
-      }
-   }
-   ReleaseSRWLockExclusive(&g_video_dev_lock);
-}
-
-static bool
-probe_avd_live(uint32_t *out_caps)
-{
-   if (out_caps)
-      *out_caps = 0u;
-
-   struct aurora_d3d12_avd_caps_out caps;
-   memset(&caps, 0, sizeof(caps));
-   DWORD br = 0;
-
-   HANDLE h = open_video_device_readonly(AURORA_D3D12_AVD_PATH);
-   if (h != INVALID_HANDLE_VALUE) {
-      BOOL ok = DeviceIoControl(h, AURORA_D3D12_IOCTL_AVD_CAPS, NULL, 0,
-                                &caps, sizeof(caps), &br, NULL);
-      CloseHandle(h);
-      if (ok && br >= sizeof(caps) && caps.Ready != 0u && caps.QfwActive != 0u) {
-         if (out_caps)
-            *out_caps = caps.Capabilities;
-         return true;
-      }
-      return false;
-   }
-
-   /* Sandboxed LPAC fallback: issue live IOCTL on preopened handle only on ACCESS_DENIED. */
-   if (GetLastError() == ERROR_ACCESS_DENIED) {
-      bool ready = false;
-      AcquireSRWLockShared(&g_video_dev_lock);
-      if (g_avd_preopen != INVALID_HANDLE_VALUE) {
-         BOOL ok = DeviceIoControl(g_avd_preopen, AURORA_D3D12_IOCTL_AVD_CAPS,
-                                   NULL, 0, &caps, sizeof(caps), &br, NULL);
-         if (ok && br >= sizeof(caps) && caps.Ready != 0u && caps.QfwActive != 0u) {
-            if (out_caps)
-               *out_caps = caps.Capabilities;
-            ready = true;
-         }
-      }
-      ReleaseSRWLockShared(&g_video_dev_lock);
-      return ready;
-   }
-   return false;
-}
-
-static bool
-probe_ave_live(uint32_t *out_caps)
-{
-   if (out_caps)
-      *out_caps = 0u;
-
-   struct aurora_d3d12_ave_caps_out caps;
-   memset(&caps, 0, sizeof(caps));
-   DWORD br = 0;
-
-   HANDLE h = open_video_device_readonly(AURORA_D3D12_AVE_PATH);
-   if (h != INVALID_HANDLE_VALUE) {
-      BOOL ok = DeviceIoControl(h, AURORA_D3D12_IOCTL_AVE_CAPS, NULL, 0,
-                                &caps, sizeof(caps), &br, NULL);
-      CloseHandle(h);
-      if (ok && br >= sizeof(caps) && caps.Ready != 0u &&
-          caps.FwState != AURORA_D3D12_AVE_FW_BROKEN) {
-         if (out_caps)
-            *out_caps = caps.Capabilities;
-         return true;
-      }
-      return false;
-   }
-
-   if (GetLastError() == ERROR_ACCESS_DENIED) {
-      bool ready = false;
-      AcquireSRWLockShared(&g_video_dev_lock);
-      if (g_ave_preopen != INVALID_HANDLE_VALUE) {
-         BOOL ok = DeviceIoControl(g_ave_preopen, AURORA_D3D12_IOCTL_AVE_CAPS,
-                                   NULL, 0, &caps, sizeof(caps), &br, NULL);
-         if (ok && br >= sizeof(caps) && caps.Ready != 0u &&
-             caps.FwState != AURORA_D3D12_AVE_FW_BROKEN) {
-            if (out_caps)
-               *out_caps = caps.Capabilities;
-            ready = true;
-         }
-      }
-      ReleaseSRWLockShared(&g_video_dev_lock);
-      return ready;
-   }
-   return false;
+   /* D3D12 Video execution (DecodeFrame/EncodeFrame) is not yet wired to
+    * AppleAvd/AppleAve; avoid pre-opening unused device handles. */
 }
 
 void
@@ -289,18 +82,17 @@ aurora_d3d12_video_probe_live_caps(bool *out_avd_ready,
                                    bool *out_ave_ready,
                                    uint32_t *out_ave_caps)
 {
-   uint32_t avd_c = 0u, ave_c = 0u;
-   bool avd_r = (out_avd_ready || out_avd_caps) ? probe_avd_live(&avd_c) : false;
-   bool ave_r = (out_ave_ready || out_ave_caps) ? probe_ave_live(&ave_c) : false;
-
+   /* Report D3D12 Video decode/encode unsupported until hardware command-list
+    * execution is implemented, so clients fall back cleanly to D3D11VA / MF
+    * instead of getting silent black or empty frames. */
    if (out_avd_ready)
-      *out_avd_ready = avd_r;
+      *out_avd_ready = false;
    if (out_avd_caps)
-      *out_avd_caps = avd_r ? avd_c : 0u;
+      *out_avd_caps = 0u;
    if (out_ave_ready)
-      *out_ave_ready = ave_r;
+      *out_ave_ready = false;
    if (out_ave_caps)
-      *out_ave_caps = ave_r ? ave_c : 0u;
+      *out_ave_caps = 0u;
 }
 
 /* =========================================================================
@@ -1241,24 +1033,8 @@ aurora_d3d12_CreateVideoDecoder_0072(
    CONST D3D12DDIARG_CREATE_VIDEO_DECODER_0072 *pArgs,
    D3D12DDI_HVIDEODECODER_0020 hDrvVideoDecoder)
 {
-   struct aurora_d3d12_video_decoder *dec =
-      (struct aurora_d3d12_video_decoder *)hDrvVideoDecoder.pDrvPrivate;
-   if (!dec || !pArgs)
-      return E_INVALIDARG;
-
-   bool avd_ready = false;
-   uint32_t avd_caps = 0u;
-   aurora_d3d12_video_probe_live_caps(&avd_ready, &avd_caps, NULL, NULL);
-
-   enum aurora_video_decode_profile_kind kind = AURORA_VDEC_NONE;
-   if (!decode_config_supported(&pArgs->Configuration, avd_ready, avd_caps, &kind))
-      return E_INVALIDARG;
-
-   memset(dec, 0, sizeof(*dec));
-   dec->dev = (struct aurora_d3d12_device *)hDrvDevice.pDrvPrivate;
-   dec->config = pArgs->Configuration;
-   dec->kind = kind;
-   return S_OK;
+   (void)hDrvDevice; (void)pArgs; (void)hDrvVideoDecoder;
+   return E_NOTIMPL;
 }
 
 static VOID APIENTRY
@@ -1288,29 +1064,8 @@ aurora_d3d12_CreateVideoDecoderHeap_0072(
    CONST D3D12DDIARG_CREATE_VIDEO_DECODER_HEAP_0072 *pArgs,
    D3D12DDI_HVIDEODECODERHEAP_0032 hDrvVideoDecoderHeap)
 {
-   struct aurora_d3d12_video_decoder_heap *heap =
-      (struct aurora_d3d12_video_decoder_heap *)hDrvVideoDecoderHeap.pDrvPrivate;
-   if (!heap || !pArgs)
-      return E_INVALIDARG;
-
-   bool avd_ready = false;
-   uint32_t avd_caps = 0u;
-   aurora_d3d12_video_probe_live_caps(&avd_ready, &avd_caps, NULL, NULL);
-
-   enum aurora_video_decode_profile_kind kind = AURORA_VDEC_NONE;
-   if (!decode_config_supported(&pArgs->Configuration, avd_ready, avd_caps, &kind) ||
-       pArgs->Format != decode_profile_output_format(kind) ||
-       !decode_resolution_supported(kind, pArgs->DecodeWidth, pArgs->DecodeHeight))
-      return E_INVALIDARG;
-
-   memset(heap, 0, sizeof(*heap));
-   heap->dev = (struct aurora_d3d12_device *)hDrvDevice.pDrvPrivate;
-   heap->config = pArgs->Configuration;
-   heap->width = pArgs->DecodeWidth;
-   heap->height = pArgs->DecodeHeight;
-   heap->format = pArgs->Format;
-   heap->max_dpb = pArgs->MaxDecodePictureBufferCount;
-   return S_OK;
+   (void)hDrvDevice; (void)pArgs; (void)hDrvVideoDecoderHeap;
+   return E_NOTIMPL;
 }
 
 static VOID APIENTRY
@@ -1463,26 +1218,8 @@ aurora_d3d12_CreateVideoEncoder_0082_0(
    const D3D12DDIARG_CREATE_VIDEO_ENCODER_0082_0 *pCreationArgs,
    D3D12DDI_HVIDEOENCODER_0080 hDrvVideoEncoder)
 {
-   struct aurora_d3d12_video_encoder *enc =
-      (struct aurora_d3d12_video_encoder *)hDrvVideoEncoder.pDrvPrivate;
-   if (!enc || !pCreationArgs)
-      return E_INVALIDARG;
-
-   bool ave_ready = false;
-   uint32_t ave_caps = 0u;
-   aurora_d3d12_video_probe_live_caps(NULL, NULL, &ave_ready, &ave_caps);
-
-   if (!encode_profile_supported(pCreationArgs->EncodeCodec,
-                                 &pCreationArgs->EncodeProfile,
-                                 ave_ready, ave_caps) ||
-       pCreationArgs->InputFormat != DXGI_FORMAT_NV12)
-      return E_INVALIDARG;
-
-   memset(enc, 0, sizeof(*enc));
-   enc->dev = (struct aurora_d3d12_device *)hDrvDevice.pDrvPrivate;
-   enc->codec = pCreationArgs->EncodeCodec;
-   enc->input_format = pCreationArgs->InputFormat;
-   return S_OK;
+   (void)hDrvDevice; (void)pCreationArgs; (void)hDrvVideoEncoder;
+   return E_NOTIMPL;
 }
 
 static VOID APIENTRY
@@ -1512,38 +1249,8 @@ aurora_d3d12_CreateVideoEncoderHeap_0080_2(
    const D3D12DDIARG_CREATE_VIDEO_ENCODER_HEAP_0080_2 *pCreationArgs,
    D3D12DDI_HVIDEOENCODERHEAP_0080 hDrvVideoEncoderHeap)
 {
-   struct aurora_d3d12_video_encoder_heap *heap =
-      (struct aurora_d3d12_video_encoder_heap *)hDrvVideoEncoderHeap.pDrvPrivate;
-   if (!heap || !pCreationArgs)
-      return E_INVALIDARG;
-
-   bool ave_ready = false;
-   uint32_t ave_caps = 0u;
-   aurora_d3d12_video_probe_live_caps(NULL, NULL, &ave_ready, &ave_caps);
-
-   if (!encode_profile_supported(pCreationArgs->EncodeCodec,
-                                 &pCreationArgs->EncodeProfile,
-                                 ave_ready, ave_caps) ||
-       pCreationArgs->ResolutionsListCount == 0u ||
-       !pCreationArgs->pResolutionList)
-      return E_INVALIDARG;
-
-   uint32_t max_w = 0u, max_h = 0u;
-   for (UINT i = 0; i < pCreationArgs->ResolutionsListCount; i++) {
-      uint32_t w = pCreationArgs->pResolutionList[i].Width;
-      uint32_t h = pCreationArgs->pResolutionList[i].Height;
-      if (!encode_resolution_supported(w, h))
-         return E_INVALIDARG;
-      if (w > max_w) max_w = w;
-      if (h > max_h) max_h = h;
-   }
-
-   memset(heap, 0, sizeof(*heap));
-   heap->dev = (struct aurora_d3d12_device *)hDrvDevice.pDrvPrivate;
-   heap->codec = pCreationArgs->EncodeCodec;
-   heap->max_width = max_w;
-   heap->max_height = max_h;
-   return S_OK;
+   (void)hDrvDevice; (void)pCreationArgs; (void)hDrvVideoEncoderHeap;
+   return E_NOTIMPL;
 }
 
 static VOID APIENTRY

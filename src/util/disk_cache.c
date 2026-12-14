@@ -102,14 +102,32 @@ win_create_shared_dir_sd(void)
       (pfn_convert_sddl_t)(void *)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
    if (!conv)
       return NULL;
-   /* Grant SYSTEM, Administrators, Authenticated Users, and ALL APPLICATION
-    * PACKAGES (AppContainer/UWP/WinUI 3) inherited full access so sandboxed
-    * apps share the pre-warmed ProgramData shader cache with DWM. */
+   /* Grant SYSTEM, Administrators, Authenticated Users, ALL APPLICATION
+    * PACKAGES (AC / UWP / WinUI 3), and ALL RESTRICTED APPLICATION PACKAGES
+    * (LPAC / Chromium / Edge GPU sandbox) inherited full access so sandboxed
+    * processes share the ProgramData shader cache with DWM. */
    PSECURITY_DESCRIPTOR sd = NULL;
-   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)",
+   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)(A;OICI;FA;;;S-1-15-2-2)",
              1 /* SDDL_REVISION_1 */, &sd, NULL))
       return NULL;
    return sd;
+}
+
+static void
+win_apply_shared_dir_dacl(const WCHAR *dir, PSECURITY_DESCRIPTOR sd)
+{
+   if (!dir || !sd)
+      return;
+   typedef BOOL (WINAPI *pfn_set_file_sec_t)(LPCWSTR, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR);
+   HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+   if (!adv)
+      adv = LoadLibraryW(L"advapi32.dll");
+   if (!adv)
+      return;
+   pfn_set_file_sec_t set_sec =
+      (pfn_set_file_sec_t)(void *)GetProcAddress(adv, "SetFileSecurityW");
+   if (set_sec)
+      (void)set_sec(dir, DACL_SECURITY_INFORMATION, sd);
 }
 
 static bool
@@ -136,7 +154,13 @@ win_mkdir_recursive_sa(const WCHAR *dir, LPSECURITY_ATTRIBUTES sa)
    DWORD err = GetLastError();
    if (err == ERROR_ALREADY_EXISTS) {
       DWORD attr = GetFileAttributesW(tmp);
-      return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+      if ((attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+         /* Only update the leaf cache directory DACL (never parent system dirs
+          * like C:\ProgramData). */
+         if (sa && sa->lpSecurityDescriptor)
+            win_apply_shared_dir_dacl(tmp, sa->lpSecurityDescriptor);
+         return true;
+      }
    }
    return false;
 }
