@@ -2900,7 +2900,8 @@ d3dkmt_ensure_bo_cache_locked(struct agx_device *dev,
       }
       if ((bo->flags & AGX_BO_NO_CPU_MAP) != 0)
          continue;
-      const bool mapped = bo->_map != NULL;
+      const bool mapped =
+         bo->_map != NULL || (bo->flags & AGX_BO_EXTERNAL_CPU_MAP) != 0;
       const bool shared = (bo->flags & AGX_BO_SHARED) != 0;
       const bool shareable = (bo->flags & AGX_BO_SHAREABLE) != 0;
       if ((bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC |
@@ -3058,9 +3059,17 @@ agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
          bo->flags &= ~AGX_BO_NO_AMBIENT_CPU_READ;
          changed = true;
       }
+      if ((bo->flags & AGX_BO_EXTERNAL_CPU_MAP) == 0) {
+         bo->flags |= AGX_BO_EXTERNAL_CPU_MAP;
+         changed = true;
+      }
    } else {
       if ((bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) == 0) {
          bo->flags |= AGX_BO_NO_AMBIENT_CPU_READ;
+         changed = true;
+      }
+      if ((bo->flags & AGX_BO_EXTERNAL_CPU_MAP) != 0) {
+         bo->flags &= ~AGX_BO_EXTERNAL_CPU_MAP;
          changed = true;
       }
       if (mark_dirty_once && bo->va != NULL && bo->size > 0) {
@@ -3790,7 +3799,8 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                                     AGX_BO_EXPLICIT_CPU_SYNC |
                                     AGX_BO_NO_AMBIENT_CPU_READ)) != 0)
                      continue;
-                  if (bo->_map == NULL && (bo->flags & AGX_BO_SHARED) == 0)
+                  if (bo->_map == NULL &&
+                      (bo->flags & (AGX_BO_SHARED | AGX_BO_EXTERNAL_CPU_MAP)) == 0)
                      continue;
                   const bool is_wb = (bo->flags & AGX_BO_WRITEBACK) != 0;
                   if ((pass == 0) != is_wb)
@@ -4774,7 +4784,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                                     AGX_BO_NO_CONSERVATIVE_WRITE)) != 0)
                      continue;
                   if (bo->_map == NULL &&
-                      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+                      (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                    AGX_BO_EXTERNAL_CPU_MAP)) == 0)
                      continue;
                   if (!agxw_va_layout_range_is_user(&ws->policy.layout,
                                                     bo->va->addr, bo->size))
@@ -4895,7 +4906,8 @@ d3dkmt_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                          (bo->flags & (AGX_BO_PRIMARY | AGX_BO_NO_CPU_MAP)) != 0)
                         continue;
                      if (bo->_map == NULL &&
-                         (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0)
+                         (bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                       AGX_BO_EXTERNAL_CPU_MAP)) == 0)
                         continue;
                      uint64_t bstart = bo->va->addr;
                      uint64_t bend = bstart + bo->size;

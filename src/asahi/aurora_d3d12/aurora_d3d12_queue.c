@@ -77,6 +77,7 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
          (volatile LONG *)&dev->qnext[q->qclass]) - 1u) % cnt;
       q->vk_queue_family = dev->qfam[q->qclass];
       q->vk_queue_slot = slot;
+      q->retire_idx = dev->vk_queue_retire_idx[q->qclass][slot];
       q->vk_queue = dev->vk_queues[q->qclass][slot];
       q->vk_queue_lock = dev->vk_queue_lock_ptrs[q->qclass][slot]
                             ? dev->vk_queue_lock_ptrs[q->qclass][slot]
@@ -509,12 +510,41 @@ async_submit_worker_proc(LPVOID param)
       if (!InterlockedCompareExchange(&q->async_shutdown, 0, 0)) {
          AcquireSRWLockExclusive(item->submit_lock);
          aurora_d3d12_begin_submit_ctx_capture(dev);
+         VkSemaphoreSubmitInfo sig_info = {0};
+         uint64_t next_seq = 0;
+         bool has_sig = false;
+         if (item->retire_idx < dev->retire_timeline_count &&
+             dev->retire_timelines[item->retire_idx].sem) {
+            uint64_t cur = __atomic_load_n(
+               &dev->retire_timelines[item->retire_idx].seq_state,
+               __ATOMIC_RELAXED) >> AURORA_RETIRE_PREP_BITS;
+            next_seq = cur + 1u;
+            sig_info = (VkSemaphoreSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+               .semaphore = dev->retire_timelines[item->retire_idx].sem,
+               .value = next_seq,
+               .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            };
+            has_sig = true;
+         }
          VkSubmitInfo2 si = {
             .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
             .commandBufferInfoCount = item->count,
             .pCommandBufferInfos = item->cbs,
+            .signalSemaphoreInfoCount = has_sig ? 1u : 0u,
+            .pSignalSemaphoreInfos = has_sig ? &sig_info : NULL,
          };
          VkResult vr = dev->vkt->QueueSubmit2(item->submit_vkq, 1, &si, VK_NULL_HANDLE);
+         if (vr == VK_SUCCESS && has_sig) {
+            uint64_t delta = AURORA_RETIRE_SEQ_UNIT;
+            if (item->has_retire_ref) {
+               delta -= 1ULL;
+               item->has_retire_ref = false;
+            }
+            __atomic_add_fetch(
+               &dev->retire_timelines[item->retire_idx].seq_state,
+               delta, __ATOMIC_SEQ_CST);
+         }
          D3DKMT_HANDLE sync_arr[HK_QUEUE_SIBLINGS_MAX + 1];
          UINT64 val_arr[HK_QUEUE_SIBLINGS_MAX + 1];
          uint32_t n_fences = 0;
@@ -568,6 +598,10 @@ async_submit_worker_proc(LPVOID param)
          signal_outbound_from_cpu(dev, q, item->out_val);
       }
 
+      if (item->has_retire_ref && item->retire_idx < dev->retire_timeline_count) {
+         __atomic_sub_fetch(&dev->retire_timelines[item->retire_idx].seq_state,
+                            1ULL, __ATOMIC_SEQ_CST);
+      }
       free(item);
       InterlockedDecrement(&q->async_pending);
    }
@@ -609,6 +643,56 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
     * and always acquire q->exec_lock before submit_lock to prevent inversions. */
    AcquireSRWLockExclusive(&q->exec_lock);
 
+   /* Count the exact number of QueueSubmit2 batches per retire timeline BEFORE
+    * materializing descriptors so concurrent bindless view retirements compute
+    * an airtight upper bound (submitted_seq + preparing) covering every batch
+    * that may observe the previous descriptor slot. */
+   int32_t rem_batches[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   memset(rem_batches, 0, sizeof(rem_batches));
+   {
+      UINT scan = 0;
+      while (scan < Count) {
+         struct aurora_d3d12_cmdlist *first = NULL;
+         while (scan < Count) {
+            struct aurora_d3d12_cmdlist *c =
+               (struct aurora_d3d12_cmdlist *)pCmdLists[scan].pDrvPrivate;
+            if (c && c->vk_cmd && c->has_commands) {
+               first = c;
+               break;
+            }
+            scan++;
+         }
+         if (!first)
+            break;
+         uint32_t tfam = dev->qfam[first->qclass];
+         uint32_t tidx = (tfam != q->vk_queue_family)
+                            ? dev->vk_queue_retire_idx[first->qclass][0]
+                            : q->retire_idx;
+         UINT bn = 0;
+         while (scan < Count && bn < 64) {
+            struct aurora_d3d12_cmdlist *cmd =
+               (struct aurora_d3d12_cmdlist *)pCmdLists[scan].pDrvPrivate;
+            if (!cmd || !cmd->vk_cmd || !cmd->has_commands) {
+               scan++;
+               continue;
+            }
+            if (dev->qfam[cmd->qclass] != tfam)
+               break;
+            bn++;
+            scan++;
+         }
+         if (bn > 0 && tidx < dev->retire_timeline_count &&
+             tidx < ARRAY_SIZE(rem_batches)) {
+            rem_batches[tidx]++;
+         }
+      }
+   }
+   for (uint32_t t = 0; t < dev->retire_timeline_count && t < ARRAY_SIZE(rem_batches); t++) {
+      if (rem_batches[t] > 0)
+         __atomic_add_fetch(&dev->retire_timelines[t].seq_state,
+                            (uint64_t)rem_batches[t], __ATOMIC_SEQ_CST);
+   }
+
    /* Flush dirty 4 KiB pages from MEM_WRITE_WATCH UPLOAD heaps into WC backing
     * and mark only modified UAT ranges for KMD shadow sync before submit. */
    aurora_d3d12_flush_ww_heaps(dev);
@@ -641,11 +725,13 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       uint32_t target_fam = dev->qfam[first->qclass];
       VkQueue submit_vkq = default_vkq;
       SRWLOCK *submit_lock = default_lock;
+      uint32_t batch_retire_idx = q->retire_idx;
       if (target_fam != q->vk_queue_family) {
          submit_vkq = dev->vk_queues[first->qclass][0];
          submit_lock = dev->vk_queue_lock_ptrs[first->qclass][0]
                           ? dev->vk_queue_lock_ptrs[first->qclass][0]
                           : &dev->vk_queue_locks[first->qclass][0];
+         batch_retire_idx = dev->vk_queue_retire_idx[first->qclass][0];
       }
 
       UINT n = 0;
@@ -735,6 +821,14 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
                   if (SUCCEEDED(whr)) {
                      item->submit_vkq = submit_vkq;
                      item->submit_lock = submit_lock;
+                     item->retire_idx = batch_retire_idx;
+                     if (batch_retire_idx < dev->retire_timeline_count &&
+                         batch_retire_idx < ARRAY_SIZE(rem_batches) &&
+                         rem_batches[batch_retire_idx] > 0) {
+                        /* Transfer one pre-accounted preparing slot to item. */
+                        rem_batches[batch_retire_idx]--;
+                        item->has_retire_ref = true;
+                     }
                      item->in_val = sig_val;
                      item->out_val = out_val;
                      item->count = n;
@@ -763,13 +857,48 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       }
 
       AcquireSRWLockExclusive(submit_lock);
+      VkSemaphoreSubmitInfo sig_info = {0};
+      uint64_t next_seq = 0;
+      bool has_sig = false;
+      if (batch_retire_idx < dev->retire_timeline_count &&
+          dev->retire_timelines[batch_retire_idx].sem) {
+         uint64_t cur = __atomic_load_n(
+            &dev->retire_timelines[batch_retire_idx].seq_state,
+            __ATOMIC_RELAXED) >> AURORA_RETIRE_PREP_BITS;
+         next_seq = cur + 1u;
+         sig_info = (VkSemaphoreSubmitInfo){
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = dev->retire_timelines[batch_retire_idx].sem,
+            .value = next_seq,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+         };
+         has_sig = true;
+      }
       VkSubmitInfo2 si = {
          .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
          .commandBufferInfoCount = n,
          .pCommandBufferInfos = cbs,
+         .signalSemaphoreInfoCount = has_sig ? 1u : 0u,
+         .pSignalSemaphoreInfos = has_sig ? &sig_info : NULL,
       };
       VkResult vr = dev->vkt->QueueSubmit2(submit_vkq, 1, &si, VK_NULL_HANDLE);
       if (vr == VK_SUCCESS) {
+         bool dec_prep =
+            batch_retire_idx < dev->retire_timeline_count &&
+            batch_retire_idx < ARRAY_SIZE(rem_batches) &&
+            rem_batches[batch_retire_idx] > 0;
+         if (dec_prep)
+            rem_batches[batch_retire_idx]--;
+         if (has_sig) {
+            uint64_t delta = AURORA_RETIRE_SEQ_UNIT - (dec_prep ? 1ULL : 0ULL);
+            __atomic_add_fetch(
+               &dev->retire_timelines[batch_retire_idx].seq_state,
+               delta, __ATOMIC_SEQ_CST);
+         } else if (dec_prep) {
+            __atomic_sub_fetch(
+               &dev->retire_timelines[batch_retire_idx].seq_state,
+               1ULL, __ATOMIC_SEQ_CST);
+         }
          if (!fence_ddi_live || batch_has_present) {
             sync_vkq_to_wddm_ctx(dev, q, submit_vkq);
             q->pending_sync_vkq = VK_NULL_HANDLE;
@@ -793,6 +922,12 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
          (void)aurora_d3d12_clear_pending_submit_wait();
       if (vr != VK_SUCCESS)
          break;
+   }
+
+   for (uint32_t t = 0; t < dev->retire_timeline_count && t < ARRAY_SIZE(rem_batches); t++) {
+      if (rem_batches[t] > 0)
+         __atomic_sub_fetch(&dev->retire_timelines[t].seq_state,
+                            (uint64_t)rem_batches[t], __ATOMIC_SEQ_CST);
    }
 
    ReleaseSRWLockExclusive(&q->exec_lock);

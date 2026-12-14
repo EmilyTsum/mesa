@@ -1225,6 +1225,7 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
          struct vk_queue *vk_q = vk_queue_from_handle(vkq);
          struct vk_queue *real_q = (vk_q && vk_q->real_queue) ? vk_q->real_queue : vk_q;
          SRWLOCK *shared_lock = NULL;
+         uint32_t shared_tidx = 0;
          for (uint32_t pc = 0; pc <= c && !shared_lock; pc++) {
             uint32_t limit = (pc < c) ? dev->qcount[pc] : q;
             for (uint32_t pq = 0; pq < limit; pq++) {
@@ -1234,15 +1235,32 @@ aurora_d3d12_init_honeykrisp(struct aurora_d3d12_device *dev)
                struct vk_queue *preal_q = (pvk_q && pvk_q->real_queue) ? pvk_q->real_queue : pvk_q;
                if (preal_q == real_q) {
                   shared_lock = dev->vk_queue_lock_ptrs[pc][pq];
+                  shared_tidx = dev->vk_queue_retire_idx[pc][pq];
                   break;
                }
             }
          }
          if (shared_lock) {
             dev->vk_queue_lock_ptrs[c][q] = shared_lock;
+            dev->vk_queue_retire_idx[c][q] = shared_tidx;
          } else {
             InitializeSRWLock(&dev->vk_queue_locks[c][q]);
             dev->vk_queue_lock_ptrs[c][q] = &dev->vk_queue_locks[c][q];
+            uint32_t tidx = dev->retire_timeline_count++;
+            dev->vk_queue_retire_idx[c][q] = tidx;
+            dev->retire_timelines[tidx].seq_state = 0;
+            VkSemaphoreTypeCreateInfo stci = {
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+               .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+               .initialValue = 0,
+            };
+            VkSemaphoreCreateInfo sci = {
+               .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+               .pNext = &stci,
+            };
+            VkSemaphore sem = VK_NULL_HANDLE;
+            if (dev->vkt->CreateSemaphore(dev->vk_device, &sci, NULL, &sem) == VK_SUCCESS)
+               dev->retire_timelines[tidx].sem = sem;
          }
       }
    }
@@ -1595,6 +1613,13 @@ aurora_d3d12_DestroyDevice(D3D12DDI_HDEVICE hDevice)
       if (dev->empty_dsl)
          dev->vkt->DestroyDescriptorSetLayout(dev->vk_device,
                                               dev->empty_dsl, NULL);
+      for (uint32_t t = 0; t < dev->retire_timeline_count; t++) {
+         if (dev->retire_timelines[t].sem) {
+            dev->vkt->DestroySemaphore(dev->vk_device,
+                                       dev->retire_timelines[t].sem, NULL);
+            dev->retire_timelines[t].sem = VK_NULL_HANDLE;
+         }
+      }
       dev->vkt->DestroyDevice(dev->vk_device, NULL);
       dev->vk_device = VK_NULL_HANDLE;
    }

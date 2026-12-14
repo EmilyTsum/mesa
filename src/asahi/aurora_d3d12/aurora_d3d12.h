@@ -390,6 +390,18 @@ struct aurora_d3d12_device {
    VkQueue  vk_queues[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    SRWLOCK  vk_queue_locks[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    SRWLOCK *vk_queue_lock_ptrs[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t vk_queue_retire_idx[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   /* Per unique real VkQueue timeline semaphore for lock-free bindless view
+    * retirement. seq_state packs (submitted_seq << AURORA_RETIRE_PREP_BITS) |
+    * preparing so submitted_seq++ / preparing-- is a single atomic add. */
+#define AURORA_RETIRE_PREP_BITS 20u
+#define AURORA_RETIRE_PREP_MASK ((1ULL << AURORA_RETIRE_PREP_BITS) - 1ULL)
+#define AURORA_RETIRE_SEQ_UNIT  (1ULL << AURORA_RETIRE_PREP_BITS)
+   struct {
+      VkSemaphore sem;
+      uint64_t seq_state;
+   } retire_timelines[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t retire_timeline_count;
 
    uint32_t mem_type_local_import;
    uint32_t mem_type_device;
@@ -465,6 +477,7 @@ struct aurora_d3d12_heap {
    bool track_external_map;
    bool readback_only;
    bool use_write_watch;
+   bool ww_demoted;
    bool in_ww_list;
    bool wc_via_vk;
    bool cpu_via_vk;
@@ -608,7 +621,10 @@ struct aurora_d3d12_desc_heap {
    struct aurora_d3d12_bindless_entry *bindless_entries;
    uint32_t bindless_entry_count;
    uint32_t bindless_entry_cap;
-   struct aurora_d3d12_view_ref **retired_views;
+   struct aurora_d3d12_retired_view {
+      struct aurora_d3d12_view_ref *vr;
+      uint64_t seq[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   } *retired_views;
    uint32_t retired_view_count;
    uint32_t retired_view_cap;
    bool tracked_in_list;
@@ -810,6 +826,8 @@ struct aurora_d3d12_async_submit {
    struct aurora_d3d12_async_submit *next;
    VkQueue submit_vkq;
    SRWLOCK *submit_lock;
+   uint32_t retire_idx;
+   bool has_retire_ref;
    uint64_t in_val;
    uint64_t out_val;
    uint32_t count;
@@ -823,6 +841,7 @@ struct aurora_d3d12_queue {
    enum aurora_d3d12_qclass qclass;
    uint32_t vk_queue_family;
    uint32_t vk_queue_slot;
+   uint32_t retire_idx;
    VkQueue vk_queue;
    SRWLOCK *vk_queue_lock;
    HANDLE wddm_ctx_handle;

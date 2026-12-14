@@ -89,6 +89,12 @@ enum agx_bo_flags {
     * transient upload heaps never enter primary_writes. Never passed to KMD.
     */
    AGX_BO_NO_CONSERVATIVE_WRITE = 1 << 14,
+
+   /* Windows D3DKMT UMD-only: BO is CPU-mapped externally (e.g. via D3D12
+    * pfnLock2Cb) so bo->_map is NULL, yet ambient CPU->GPU and GPU->CPU shadow
+    * tracking must treat it as CPU-mapped. Never passed to KMD.
+    */
+   AGX_BO_EXTERNAL_CPU_MAP = 1 << 15,
 };
 
 enum agx_va_flags {

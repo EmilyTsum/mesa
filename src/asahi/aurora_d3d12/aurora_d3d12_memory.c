@@ -1089,19 +1089,13 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                    (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
                     init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
                                                 is_barrier_layout)));
-               const uint32_t generic_read_state =
-                  (uint32_t)(D3D12DDI_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
-                             D3D12DDI_RESOURCE_STATE_INDEX_BUFFER |
-                             D3D12DDI_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
-                             D3D12DDI_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                             D3D12DDI_RESOURCE_STATE_INDIRECT_ARGUMENT |
-                             D3D12DDI_RESOURCE_STATE_COPY_SOURCE);
                bool upload_shaped =
                   !want_primary && !gpu_writable_tex && hdesc &&
                   hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
-                  rdesc && rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
-                  !is_barrier_layout &&
-                  (uint32_t)rdesc->InitialResourceState == generic_read_state;
+                  (!rdesc ||
+                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+                    !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
+                                             is_barrier_layout)));
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
                if (upload_shaped) {
@@ -2175,15 +2169,20 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
    const ULONG_PTR cap = dev->ww_addrs ? 16384u : 512u;
    bool flushed_any = false;
 
-   /* Loop up to 4 passes (up to 256 MiB of dirty 4 KiB pages) so large
-    * multi-chunk uploads never copy untouched pages. Fall back to full-heap
-    * ResetWriteWatch + memcpy only on watch error or > 256 MiB in one submit. */
-   for (unsigned pass = 0; pass < 4u; pass++) {
+   /* Drain dirty 4 KiB pages in chunks of `cap` until GetWriteWatch returns
+    * fewer than `cap` addresses so large multi-chunk uploads never fall back
+    * to blind full-heap copies. For demoted heaps (GPU-writable after initial
+    * map), never copy untouched pages over GPU writes in heap->wc_ptr. */
+   const unsigned max_passes =
+      (unsigned)(heap->size / ((uint64_t)cap * 4096u)) + 4u;
+   for (unsigned pass = 0; pass < max_passes; pass++) {
       ULONG_PTR count = cap;
       DWORD gran = 0;
       UINT rc = GetWriteWatch(WRITE_WATCH_FLAG_RESET, heap->ww_ptr,
                               (SIZE_T)heap->size, addrs, &count, &gran);
       if (rc != 0) {
+         if (heap->ww_demoted)
+            return flushed_any;
          ResetWriteWatch(heap->ww_ptr, (SIZE_T)heap->size);
          memcpy(heap->wc_ptr, heap->ww_ptr, (size_t)heap->size);
          aurora_d3d12_mark_bo_dirty_chunked(heap->agx_bo, 0, heap->size);
@@ -2272,8 +2271,11 @@ aurora_d3d12_flush_ww_heap_locked(struct aurora_d3d12_device *dev,
          return flushed_any;
    }
 
-   /* Exceeded 4 * cap pages in a single submit: ResetWriteWatch before full
-    * memcpy so any concurrent writes re-arm cleanly for the next submit. */
+   /* Exceeded max_passes in a single submit (concurrent writes outpaced drain):
+    * never clobber GPU writes on a demoted heap; otherwise ResetWriteWatch
+    * before full memcpy so concurrent writes re-arm cleanly. */
+   if (heap->ww_demoted)
+      return flushed_any;
    ResetWriteWatch(heap->ww_ptr, (SIZE_T)heap->size);
    memcpy(heap->wc_ptr, heap->ww_ptr, (size_t)heap->size);
    aurora_d3d12_mark_bo_dirty_chunked(heap->agx_bo, 0, heap->size);
@@ -2354,6 +2356,10 @@ aurora_d3d12_DestroyHeapAndResource(D3D12DDI_HDEVICE hDevice,
       AcquireSRWLockExclusive(&dev->ww_lock);
       AcquireSRWLockExclusive(&heap->map_lock);
       ww_list_remove_locked(dev, heap);
+      if (heap->cpu_ptr && heap->agx_bo && heap->agx_bo->dev) {
+         agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
+                                            false, false);
+      }
       if (heap->wc_ptr) {
          aurora_d3d12_unlock_wc_locked(dev, heap);
       } else if (heap->cpu_ptr && !heap->ww_ptr) {
@@ -2445,13 +2451,17 @@ aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
    AcquireSRWLockExclusive(&heap->map_lock);
    if (heap->use_write_watch) {
       __atomic_store_n(&heap->use_write_watch, false, __ATOMIC_RELEASE);
+      heap->ww_demoted = true;
       heap->track_external_map = true;
       if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
+         /* Flush currently dirty 4 KiB pages into wc_ptr and keep heap in
+          * dev->ww_heaps while the persistent ww_ptr mapping stays live so
+          * future CPU writes are still synced page-by-page without ever
+          * overwriting untouched GPU-written pages (ww_demoted forbids full
+          * fallback memcpy). Once unmapped, subsequent MapHeap calls map
+          * directly to wc_ptr with AGX_BO_EXTERNAL_CPU_MAP. */
          if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
             aurora_d3d12_cpu_dsb();
-         /* Unlink immediately so future aurora_d3d12_flush_ww_heaps() calls
-          * never copy ww_ptr pages over subsequent GPU writes in wc_ptr. */
-         ww_list_remove_locked(dev, heap);
       } else if (heap->ww_ptr) {
          VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
          heap->ww_ptr = NULL;
@@ -2671,7 +2681,7 @@ aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
 
    if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
       bool still_ww = __atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE);
-      bool flushed = still_ww ? aurora_d3d12_flush_ww_heap_locked(dev, heap) : false;
+      bool flushed = aurora_d3d12_flush_ww_heap_locked(dev, heap);
       ww_list_remove_locked(dev, heap);
       aurora_d3d12_unlock_wc_locked(dev, heap);
       heap->cpu_ptr = NULL;
