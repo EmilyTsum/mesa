@@ -26341,27 +26341,35 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          unsigned w;
          unsigned cap;
          bool use_next_remat;
+         bool cap_next_tier;
       } fs_occ_trials[] = {
-         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, false},
-         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER_SAFE, false},
-         {AGX_HOIST_WINDOW / 2, 0, false},
-         {AGX_HOIST_WINDOW / 4, 0, false},
-         {AGX_HOIST_WINDOW / 8, 0, false},
-         {AGX_HOIST_WINDOW / 16, 0, false},
-         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, true},
-         {AGX_HOIST_WINDOW / 16, 0, true},
-         {0, 0, true},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, false, false},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER_SAFE, false, false},
+         {AGX_HOIST_WINDOW, 0, false, true},
+         {AGX_HOIST_WINDOW / 2, 0, false, false},
+         {AGX_HOIST_WINDOW / 4, 0, false, false},
+         {AGX_HOIST_WINDOW / 8, 0, false, false},
+         {AGX_HOIST_WINDOW / 16, 0, false, false},
+         {AGX_HOIST_WINDOW, AGX_HOIST_RA_CAP_TIER, true, false},
+         {AGX_HOIST_WINDOW / 16, 0, true, false},
+         {0, 0, true, false},
       };
       for (unsigned fi = 0; fi < ARRAY_SIZE(fs_occ_trials); ++fi) {
          const unsigned w = fs_occ_trials[fi].w;
-         const unsigned cap = fs_occ_trials[fi].cap;
+         unsigned cap = fs_occ_trials[fi].cap;
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (cur_threads >= max_threads)
             break;
 
          unsigned trial_remat_cap = 0;
-         if (fs_occ_trials[fi].use_next_remat) {
+         if (fs_occ_trials[fi].cap_next_tier) {
+            const unsigned next =
+               agx_max_registers_for_occupancy(cur_threads + 1);
+            if (!next || out->nr_gprs <= next)
+               continue;
+            cap = next;
+         } else if (fs_occ_trials[fi].use_next_remat) {
             const unsigned next =
                agx_max_registers_for_occupancy(cur_threads + 1);
             if (!(out->nr_gprs > next && out->nr_gprs - next <= 24u))
