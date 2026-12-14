@@ -3696,7 +3696,10 @@ agx_compile_variant(struct agx_device *dev,
         ((so->type == MESA_SHADER_VERTEX ||
           so->type == MESA_SHADER_TESS_EVAL) &&
          key_->vs.custom_borders) ||
-        (so->type == MESA_SHADER_COMPUTE && key_->cs.custom_borders))) ||
+        ((so->type == MESA_SHADER_COMPUTE ||
+          so->type == MESA_SHADER_TESS_CTRL) &&
+         key_->cs.custom_borders) ||
+        (so->type == MESA_SHADER_GEOMETRY && key_->gs.custom_borders))) ||
       (agx_chip_g17_m5(dev->chip) &&
        ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
         ((so->type == MESA_SHADER_VERTEX ||
@@ -4208,6 +4211,8 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_count = agx_compile_nir(
          dev, gs_count, debug, so->type, false, true, false, 0, 0, NULL, NULL);
       compiled->gs_count->so = so;
+      compiled->gs_count->g17p_custom_border_emulation =
+         compiled->g17p_custom_border_emulation;
    }
 
    if (pre_gs) {
@@ -4279,6 +4284,8 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_copy->so = so;
       compiled->gs_copy->stage = so->type;
       compiled->gs_copy->uvs = uvs;
+      compiled->gs_copy->g17p_custom_border_emulation =
+         compiled->g17p_custom_border_emulation;
    }
 
    compiled->gs = gs_info;
@@ -4333,7 +4340,8 @@ agx_get_shader_variant(struct agx_screen *screen,
    } else if (so->type == MESA_SHADER_VERTEX ||
               so->type == MESA_SHADER_TESS_EVAL) {
       memcpy(cloned_key, key, sizeof(struct asahi_vs_shader_key));
-   } else if (so->type == MESA_SHADER_COMPUTE) {
+   } else if (so->type == MESA_SHADER_COMPUTE ||
+              so->type == MESA_SHADER_TESS_CTRL) {
       memcpy(cloned_key, key, sizeof(struct asahi_cs_shader_key));
    } else if (so->type == MESA_SHADER_GEOMETRY) {
       memcpy(cloned_key, key, sizeof(struct asahi_gs_shader_key));
@@ -6299,10 +6307,12 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
          ctx->stage[MESA_SHADER_GEOMETRY].shader || ctx->in_tess))
       return false;
 
+   const mesa_shader_stage vs_stage =
+      ctx->in_tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
    struct asahi_vs_shader_key key = {
       .hw = !((ctx->stage[MESA_SHADER_TESS_EVAL].shader && !ctx->in_tess) ||
               ctx->stage[MESA_SHADER_GEOMETRY].shader),
-      .custom_borders = ctx->stage[MESA_SHADER_VERTEX].custom_borders,
+      .custom_borders = ctx->stage[vs_stage].custom_borders,
    };
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    if (g17g && key.hw && fs) {
@@ -6378,14 +6388,11 @@ agx_update_tcs(struct agx_context *ctx, const struct pipe_draw_info *info)
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    agx_shader_wait_ready(tcs);
 
-   struct hash_entry *he = _mesa_hash_table_next_entry(tcs->variants, NULL);
-   if (he) {
-      ctx->tcs = he->data;
-      return true;
-   }
-
-   /* M5 compiles its only variant on first use (agx_create_shader_state). */
-   union asahi_shader_key key = {0};
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   union asahi_shader_key key = {
+      .cs.custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+                           ctx->stage[MESA_SHADER_TESS_CTRL].custom_borders,
+   };
    agx_update_shader(ctx, &ctx->tcs, MESA_SHADER_TESS_CTRL, &key);
    return true;
 }
@@ -6457,7 +6464,10 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {0};
+   struct asahi_gs_shader_key key = {
+      .custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+                        ctx->stage[MESA_SHADER_GEOMETRY].custom_borders,
+   };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -17662,10 +17672,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
 
    /* XXX */
+   ctx->stage[MESA_SHADER_VERTEX].dirty = ~0;
    ctx->stage[MESA_SHADER_TESS_CTRL].dirty = ~0;
    ctx->stage[MESA_SHADER_TESS_EVAL].dirty = ~0;
    agx_update_descriptors(batch, ctx->vs);
    agx_update_descriptors(batch, ctx->tcs);
+   if (batch->native_rejected) {
+      if (unbind_tcs_when_done)
+         ctx->base.bind_tcs_state(&ctx->base, NULL);
+      return;
+   }
 
    batch->uniforms.vertex_outputs = ctx->vs->b.info.outputs;
 
@@ -20778,11 +20794,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (dev->chip == AGX_CHIP_G18G) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
          if (!agx_g18_compute_resources(dev) ||
-             !cs->g17p_texture_resources ||
              !batch->stage_uniforms[stage].texture_base ||
              (!cs->g17p_storage_write &&
                (!batch->samplers[stage] ||
@@ -20931,11 +20947,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (agx_chip_native_agx3(dev->chip)) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
-             !batch->stage_uniforms[stage].texture_base ||
+         if (!batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              (batch->ctx->stage[stage].custom_borders &&
               !cs->g17p_custom_border_emulation))
@@ -21005,11 +21021,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (agx_chip_g17p_or_m5(dev->chip)) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
-             !batch->stage_uniforms[stage].texture_base ||
+         if (!batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              batch->ctx->stage[stage].custom_borders)
             {
