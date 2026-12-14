@@ -1664,7 +1664,13 @@ agx_d3dkmt_bo_import_local_known(struct agx_device *dev,
    }
    record.made_resident = true;
 
-   enum agx_bo_flags flags = AGX_BO_SHARED;
+   enum agx_bo_flags flags = AGX_BO_NO_CACHE;
+   if (kmd_flags & (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                    AGXW_ALLOC_DIRECT_SCANOUT)) {
+      flags |= AGX_BO_SHARED;
+   } else if ((kmd_flags & AGXW_ALLOC_NO_CPU_MAP) == 0) {
+      flags |= AGX_BO_SHARED;
+   }
    if (kmd_flags & AGXW_ALLOC_SHAREABLE)
       flags |= AGX_BO_SHAREABLE;
    if (kmd_flags & AGXW_ALLOC_WRITEBACK)
@@ -1736,7 +1742,13 @@ agx_d3dkmt_bo_import_local(struct agx_device *dev,
    }
    record.made_resident = true;
 
-   enum agx_bo_flags flags = AGX_BO_SHARED;
+   enum agx_bo_flags flags = AGX_BO_NO_CACHE;
+   if (kmd.flags & (AGXW_ALLOC_SHAREABLE | AGXW_ALLOC_PRIMARY |
+                    AGXW_ALLOC_DIRECT_SCANOUT)) {
+      flags |= AGX_BO_SHARED;
+   } else if ((kmd.flags & AGXW_ALLOC_NO_CPU_MAP) == 0) {
+      flags |= AGX_BO_SHARED;
+   }
    if (kmd.flags & AGXW_ALLOC_SHAREABLE)
       flags |= AGX_BO_SHAREABLE;
    if (kmd.flags & AGXW_ALLOC_WRITEBACK)
@@ -4075,9 +4087,14 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size,
 
    if (size <= AGX_D3DKMT_STAGING_SLOT_SIZE) {
       if (ctx->staging_ring == NULL) {
+         /* KMD explicitly syncs [DmaBufferVirtualAddress, +DmaBufferSize) before
+          * reading the ADM1 command header (AgxwSubmitG17Locked) and the GPU
+          * never reads or writes the DMA staging ring, so keep it out of
+          * ambient per-submit v6 read_ranges and conservative write sets. */
          ctx->staging_ring = agx_bo_create(
             dev, (size_t)AGX_D3DKMT_STAGING_RING * AGX_D3DKMT_STAGING_SLOT_SIZE,
-            0, 0, "D3DKMT cmdbuf ring");
+            0, AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE,
+            "D3DKMT cmdbuf ring");
          if (ctx->staging_ring == NULL)
             return NULL;
       }
@@ -4095,8 +4112,13 @@ staging_for(struct agx_device *dev, struct agx_d3dkmt_ctx *ctx, uint32_t size,
       size_t alloc = ALIGN_POT(MAX2((size_t)size, (size_t)AIL_PAGESIZE),
                                AIL_PAGESIZE);
       /* CPU only writes the DMA header + cmdbuf sequentially and never reads
-       * it back; write-combined avoids per-submit D3DKMTInvalidateCache. */
-      bo = agx_bo_create(dev, alloc, 0, 0, "D3DKMT cmdbuf");
+       * it back; write-combined avoids per-submit D3DKMTInvalidateCache.
+       * KMD syncs the active DMA slice directly, so keep out of ambient v6
+       * read_ranges and conservative write sets. */
+      bo = agx_bo_create(
+         dev, alloc, 0,
+         AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE,
+         "D3DKMT cmdbuf");
       if (bo == NULL)
          return NULL;
       ctx->staging[slot] = bo;
@@ -6608,7 +6630,8 @@ out:
        * drains or wraparound fence waits. */
       struct agx_bo *ring = agx_bo_create(
          dev, (size_t)AGX_D3DKMT_STAGING_RING * AGX_D3DKMT_STAGING_SLOT_SIZE,
-         0, 0, "D3DKMT cmdbuf ring");
+         0, AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE,
+         "D3DKMT cmdbuf ring");
       if (ring != NULL) {
          (void)agx_bo_map(ring);
          simple_mtx_lock(&ws->lock);

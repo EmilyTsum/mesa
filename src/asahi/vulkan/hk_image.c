@@ -2532,6 +2532,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      plane->no_cpu_map_private =
+         mem->bo != NULL &&
+         (mem->bo->flags & (AGX_BO_PRIMARY | AGX_BO_SHAREABLE | AGX_BO_SHARED)) == 0 &&
+         (mem->bo->flags & AGX_BO_NO_CPU_MAP) != 0;
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);

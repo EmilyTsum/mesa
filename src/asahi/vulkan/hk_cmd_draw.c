@@ -8354,8 +8354,10 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
                                 dst_image->planes[0].layout.size_B);
    }
    if (dev->dev.primary_write_contract) {
-      if (hk_primary_image_flags_ambiguous(dst_image->vk.create_flags) ||
-          !dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B) {
+      if (hk_image_is_no_cpu_map_private(dst_image)) {
+         /* VM-private GPU-only resolve target: never primary or CPU-visible. */
+      } else if (hk_primary_image_flags_ambiguous(dst_image->vk.create_flags) ||
+                 !dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B) {
          agx_primary_write_refuse(&cs->primary_writes,
                                   AGX_PRIMARY_WRITE_CAUSE_ATTACHMENT);
       } else {

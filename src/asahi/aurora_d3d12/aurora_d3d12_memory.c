@@ -68,10 +68,158 @@ pick_image_vk_format(const D3D12DDIARG_CREATERESOURCE_0003 *d)
    return (f != VK_FORMAT_UNDEFINED) ? f : VK_FORMAT_R8G8B8A8_UNORM;
 }
 
+static bool
+dxgi_format_is_typeless(DXGI_FORMAT fmt)
+{
+   switch (fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+   case DXGI_FORMAT_R32G32B32_TYPELESS:
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+   case DXGI_FORMAT_R32G32_TYPELESS:
+   case DXGI_FORMAT_R32G8X24_TYPELESS:
+   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+   case DXGI_FORMAT_R16G16_TYPELESS:
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+   case DXGI_FORMAT_R8G8_TYPELESS:
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_R8_TYPELESS:
+   case DXGI_FORMAT_BC1_TYPELESS:
+   case DXGI_FORMAT_BC2_TYPELESS:
+   case DXGI_FORMAT_BC3_TYPELESS:
+   case DXGI_FORMAT_BC4_TYPELESS:
+   case DXGI_FORMAT_BC5_TYPELESS:
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+   case DXGI_FORMAT_BC6H_TYPELESS:
+   case DXGI_FORMAT_BC7_TYPELESS:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static uint32_t
+fill_typeless_vk_formats(DXGI_FORMAT fmt, bool is_ds, VkFormat vk_fmt,
+                         VkFormat *out, uint32_t cap)
+{
+   if (!out || cap == 0)
+      return 0;
+   if (is_ds) {
+      /* Depth/stencil VkImages are always viewed with their DS VkFormat. */
+      out[0] = vk_fmt;
+      return 1u;
+   }
+   const VkFormat *src = NULL;
+   uint32_t cnt = 0;
+   static const VkFormat f_r32g32b32a32[] = {
+      VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT,
+      VK_FORMAT_R32G32B32A32_SINT,
+   };
+   static const VkFormat f_r32g32b32[] = {
+      VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT,
+      VK_FORMAT_R32G32B32_SINT,
+   };
+   static const VkFormat f_r16g16b16a16[] = {
+      VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM,
+      VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SNORM,
+      VK_FORMAT_R16G16B16A16_SINT,
+   };
+   static const VkFormat f_r32g32[] = {
+      VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT,
+   };
+   static const VkFormat f_r10g10b10a2[] = {
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+   };
+   static const VkFormat f_r8g8b8a8[] = {
+      VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SNORM,
+      VK_FORMAT_R8G8B8A8_SINT,
+   };
+   static const VkFormat f_b8g8r8a8[] = {
+      VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB,
+   };
+   static const VkFormat f_r16g16[] = {
+      VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_UINT,
+      VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_SINT,
+   };
+   static const VkFormat f_r32[] = {
+      VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
+   };
+   static const VkFormat f_r8g8[] = {
+      VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SNORM,
+      VK_FORMAT_R8G8_SINT,
+   };
+   static const VkFormat f_r16[] = {
+      VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_UINT,
+      VK_FORMAT_R16_SNORM, VK_FORMAT_R16_SINT,
+   };
+   static const VkFormat f_r8[] = {
+      VK_FORMAT_R8_UNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SNORM,
+      VK_FORMAT_R8_SINT,
+   };
+   static const VkFormat f_bc1[] = {
+      VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_FORMAT_BC1_RGBA_SRGB_BLOCK,
+   };
+   static const VkFormat f_bc2[] = {
+      VK_FORMAT_BC2_UNORM_BLOCK, VK_FORMAT_BC2_SRGB_BLOCK,
+   };
+   static const VkFormat f_bc3[] = {
+      VK_FORMAT_BC3_UNORM_BLOCK, VK_FORMAT_BC3_SRGB_BLOCK,
+   };
+   static const VkFormat f_bc4[] = {
+      VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC4_SNORM_BLOCK,
+   };
+   static const VkFormat f_bc5[] = {
+      VK_FORMAT_BC5_UNORM_BLOCK, VK_FORMAT_BC5_SNORM_BLOCK,
+   };
+   static const VkFormat f_bc6h[] = {
+      VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK,
+   };
+   static const VkFormat f_bc7[] = {
+      VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
+   };
+
+   switch (fmt) {
+   case DXGI_FORMAT_R32G32B32A32_TYPELESS: src = f_r32g32b32a32; cnt = ARRAY_SIZE(f_r32g32b32a32); break;
+   case DXGI_FORMAT_R32G32B32_TYPELESS:    src = f_r32g32b32; cnt = ARRAY_SIZE(f_r32g32b32); break;
+   case DXGI_FORMAT_R16G16B16A16_TYPELESS: src = f_r16g16b16a16; cnt = ARRAY_SIZE(f_r16g16b16a16); break;
+   case DXGI_FORMAT_R32G32_TYPELESS:       src = f_r32g32; cnt = ARRAY_SIZE(f_r32g32); break;
+   case DXGI_FORMAT_R10G10B10A2_TYPELESS:  src = f_r10g10b10a2; cnt = ARRAY_SIZE(f_r10g10b10a2); break;
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS:     src = f_r8g8b8a8; cnt = ARRAY_SIZE(f_r8g8b8a8); break;
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+   case DXGI_FORMAT_B8G8R8X8_TYPELESS:     src = f_b8g8r8a8; cnt = ARRAY_SIZE(f_b8g8r8a8); break;
+   case DXGI_FORMAT_R16G16_TYPELESS:       src = f_r16g16; cnt = ARRAY_SIZE(f_r16g16); break;
+   case DXGI_FORMAT_R32_TYPELESS:          src = f_r32; cnt = ARRAY_SIZE(f_r32); break;
+   case DXGI_FORMAT_R8G8_TYPELESS:         src = f_r8g8; cnt = ARRAY_SIZE(f_r8g8); break;
+   case DXGI_FORMAT_R16_TYPELESS:          src = f_r16; cnt = ARRAY_SIZE(f_r16); break;
+   case DXGI_FORMAT_R8_TYPELESS:           src = f_r8; cnt = ARRAY_SIZE(f_r8); break;
+   case DXGI_FORMAT_BC1_TYPELESS:          src = f_bc1; cnt = ARRAY_SIZE(f_bc1); break;
+   case DXGI_FORMAT_BC2_TYPELESS:          src = f_bc2; cnt = ARRAY_SIZE(f_bc2); break;
+   case DXGI_FORMAT_BC3_TYPELESS:          src = f_bc3; cnt = ARRAY_SIZE(f_bc3); break;
+   case DXGI_FORMAT_BC4_TYPELESS:          src = f_bc4; cnt = ARRAY_SIZE(f_bc4); break;
+   case DXGI_FORMAT_BC5_TYPELESS:          src = f_bc5; cnt = ARRAY_SIZE(f_bc5); break;
+   case DXGI_FORMAT_BC6H_TYPELESS:         src = f_bc6h; cnt = ARRAY_SIZE(f_bc6h); break;
+   case DXGI_FORMAT_BC7_TYPELESS:          src = f_bc7; cnt = ARRAY_SIZE(f_bc7); break;
+   default:
+      out[0] = vk_fmt;
+      return 1u;
+   }
+   uint32_t n = cnt < cap ? cnt : cap;
+   memcpy(out, src, n * sizeof(VkFormat));
+   return n;
+}
+
 static void
 build_vk_image_ci(struct aurora_d3d12_device *dev,
                   const D3D12DDIARG_CREATERESOURCE_0003 *d,
                   bool is_primary,
+                  bool is_placed,
                   uint32_t num_castable,
                   const DXGI_FORMAT *castable,
                   VkImageCreateInfo *out_ci,
@@ -93,6 +241,8 @@ build_vk_image_ci(struct aurora_d3d12_device *dev,
 
    bool is_ds = aurora_d3d12_format_is_depth_stencil(d->Format) ||
                 (d->Flags & D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL);
+   bool is_uav = !is_ds &&
+                 ((d->Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS) != 0);
    VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                              VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -101,18 +251,29 @@ build_vk_image_ci(struct aurora_d3d12_device *dev,
    } else {
       if ((d->Flags & D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET) || is_primary)
          usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-      if (d->Flags & D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS)
+      if (is_uav)
          usage |= VK_IMAGE_USAGE_STORAGE_BIT;
    }
 
    bool use_linear = is_primary || (d->Layout == D3D12DDI_TL_ROW_MAJOR);
    uint32_t samples = d->SampleDesc.Count ? d->SampleDesc.Count : 1u;
+   bool is_typeless = dxgi_format_is_typeless(d->Format);
+   /* Concrete non-UAV, non-castable resources never need view format mutation;
+    * omitting MUTABLE_FORMAT_BIT (and giving typeless/castable non-UAV images
+    * a tight VkImageFormatListCreateInfo) enables AGX3 hardware lossless
+    * compression. UAV textures keep unbounded mutability for raw uint clears
+    * (clear_uav_common) and stay plain on Gen9 anyway. Only placed resources
+    * may alias heap memory; omitting ALIAS_BIT on committed images avoids
+    * hk_primary_image_ambiguous() v6 write-set refusals. */
+   bool need_mutable = is_typeless || (num_castable > 0 && castable) || is_uav;
 
    VkImageCreateFlags iflags = 0;
    if (!use_linear) {
-      iflags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-               VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-               VK_IMAGE_CREATE_ALIAS_BIT;
+      iflags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+      if (need_mutable)
+         iflags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      if (is_placed)
+         iflags |= VK_IMAGE_CREATE_ALIAS_BIT;
       if (itype == VK_IMAGE_TYPE_2D && layers >= 6u && samples == 1u)
          iflags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
       if (itype == VK_IMAGE_TYPE_3D) {
@@ -139,20 +300,25 @@ build_vk_image_ci(struct aurora_d3d12_device *dev,
    out_ci->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
    if (out_fmt_list && fmt_scratch && fmt_scratch_cap > 0 &&
-       num_castable > 0 && castable &&
+       need_mutable && !is_uav &&
        dev && dev->vk_caps.ext_image_format_list && !use_linear) {
       uint32_t n = 0;
-      fmt_scratch[n++] = vk_fmt;
-      for (uint32_t i = 0; i < num_castable && n < fmt_scratch_cap; i++) {
-         VkFormat cf = aurora_d3d12_dxgi_to_vk_format(castable[i]);
-         if (cf == VK_FORMAT_UNDEFINED)
-            continue;
-         bool dup = false;
-         for (uint32_t j = 0; j < n; j++) {
-            if (fmt_scratch[j] == cf) { dup = true; break; }
+      if (num_castable > 0 && castable) {
+         fmt_scratch[n++] = vk_fmt;
+         for (uint32_t i = 0; i < num_castable && n < fmt_scratch_cap; i++) {
+            VkFormat cf = aurora_d3d12_dxgi_to_vk_format(castable[i]);
+            if (cf == VK_FORMAT_UNDEFINED)
+               continue;
+            bool dup = false;
+            for (uint32_t j = 0; j < n; j++) {
+               if (fmt_scratch[j] == cf) { dup = true; break; }
+            }
+            if (!dup)
+               fmt_scratch[n++] = cf;
          }
-         if (!dup)
-            fmt_scratch[n++] = cf;
+      } else if (is_typeless) {
+         n = fill_typeless_vk_formats(d->Format, is_ds, vk_fmt,
+                                      fmt_scratch, fmt_scratch_cap);
       }
       if (n > 0) {
          memset(out_fmt_list, 0, sizeof(*out_fmt_list));
@@ -169,6 +335,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
                        const D3D12DDIARG_CREATERESOURCE_0003 *d,
                        bool is_primary,
                        bool is_shareable,
+                       bool is_placed,
                        uint32_t num_castable,
                        const DXGI_FORMAT *castable,
                        VkMemoryRequirements *out_mr)
@@ -180,7 +347,7 @@ query_hk_image_mem_req(struct aurora_d3d12_device *dev,
    VkImageCreateInfo ici;
    VkImageFormatListCreateInfo flist;
    VkFormat fmts[32];
-   build_vk_image_ci(dev, d, is_primary, num_castable, castable,
+   build_vk_image_ci(dev, d, is_primary, is_placed, num_castable, castable,
                      &ici, &flist, fmts, 32);
 
    /* Match aurora_d3d12_bind_resource_vk: shareable optimal images carry the
@@ -215,6 +382,7 @@ calc_resource_layout(struct aurora_d3d12_device *dev,
                      const D3D12DDIARG_CREATERESOURCE_0003 *desc,
                      bool is_primary,
                      bool is_shareable,
+                     bool is_placed,
                      uint32_t num_castable,
                      const DXGI_FORMAT *castable,
                      uint64_t *out_size,
@@ -285,7 +453,7 @@ calc_resource_layout(struct aurora_d3d12_device *dev,
       /* Query Honeykrisp's exact hardware VkMemoryRequirements so BindImageMemory
        * NEVER fails due to underestimation (e.g. D24S8->D32S8, AIL tiling, mips). */
       VkMemoryRequirements mr;
-      if (query_hk_image_mem_req(dev, desc, is_primary, is_shareable,
+      if (query_hk_image_mem_req(dev, desc, is_primary, is_shareable, is_placed,
                                  num_castable, castable, &mr)) {
          uint64_t hk_sz = align_up_u64(mr.size, align);
          if (hk_sz > size || !is_primary)
@@ -603,23 +771,76 @@ aurora_d3d12_find_resource_ref_by_va(struct aurora_d3d12_device *dev,
 /* =========================================================================
  * Helper: create WDDM allocation for a Heap and zero-copy import into HK
  * ========================================================================= */
+static bool
+init_state_is_copy_dest(uint32_t st, bool is_barrier_layout)
+{
+   if (is_barrier_layout) {
+      return st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_COPY_DEST ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_LEGACY_COPY_DEST;
+   }
+   return st == (uint32_t)D3D12DDI_RESOURCE_STATE_COPY_DEST;
+}
+
+static bool
+init_state_is_gpu_write(uint32_t st, bool is_barrier_layout)
+{
+   if (is_barrier_layout) {
+      return st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_RENDER_TARGET ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_UNORDERED_ACCESS ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_RESOLVE_DEST ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS ||
+             init_state_is_copy_dest(st, true);
+   }
+   return (st & (D3D12DDI_RESOURCE_STATE_RENDER_TARGET |
+                 D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS |
+                 D3D12DDI_RESOURCE_STATE_DEPTH_WRITE |
+                 D3D12DDI_RESOURCE_STATE_STREAM_OUT |
+                 D3D12DDI_RESOURCE_STATE_COPY_DEST |
+                 D3D12DDI_RESOURCE_STATE_RESOLVE_DEST)) != 0;
+}
+
+static bool
+init_state_is_readback_safe(uint32_t st, bool is_barrier_layout)
+{
+   if (is_barrier_layout) {
+      return st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_UNDEFINED ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_COMMON ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON ||
+             st == (uint32_t)D3D12DDI_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON ||
+             init_state_is_copy_dest(st, true);
+   }
+   return st == (uint32_t)D3D12DDI_RESOURCE_STATE_COPY_DEST ||
+          st == (uint32_t)D3D12DDI_RESOURCE_STATE_COMMON;
+}
+
 static HRESULT
 aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                                 struct aurora_d3d12_heap *heap,
                                 const D3D12DDIARG_CREATEHEAP_0001 *hdesc,
                                 const D3D12DDIARG_CREATERESOURCE_0003 *rdesc,
+                                bool is_barrier_layout,
                                 uint32_t num_castable,
                                 const DXGI_FORMAT *castable,
                                 D3D12DDI_HRTRESOURCE hRTResource)
 {
    bool want_primary = hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_PRIMARY);
-   bool want_shared =
-      want_primary ||
-      (rdesc && (rdesc->Flags & D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER)) ||
-      (hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE));
    bool cpu_mappable =
       hdesc && (hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
                 hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK);
+   /* D3D12Core sets D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE on ALL CPU-visible
+    * L0 heaps (UPLOAD, READBACK, CUSTOM WC/WB) even when D3D12_HEAP_FLAG_NONE
+    * is passed, while D3D12 forbids D3D12_HEAP_FLAG_SHARED on CPU-visible
+    * heaps (E_INVALIDARG). Only non-CPU-mappable heaps, primaries, and
+    * explicit CROSS_ADAPTER resources are shareable. */
+   bool want_shared =
+      want_primary ||
+      (rdesc && (rdesc->Flags & D3D12DDI_RESOURCE_FLAG_0003_CROSS_ADAPTER)) ||
+      (!cpu_mappable && hdesc &&
+       (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE));
    bool gpu_only = !cpu_mappable;
    /* Keep CPU-mappable heaps uncached write-combined (NO AURORA_AGXW_ALLOC_WRITEBACK)
     * so ARM64 CPU reads/writes to READBACK & persistently mapped UPLOAD heaps
@@ -641,7 +862,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
     * the runtime passed a non-zero initial ByteSize. */
    if (rdesc) {
       uint64_t layout_size = 0;
-      calc_resource_layout(dev, rdesc, want_primary, is_shareable,
+      calc_resource_layout(dev, rdesc, want_primary, is_shareable, false,
                            num_castable, castable,
                            &layout_size, NULL, NULL, NULL);
       if (byte_size == 0 || byte_size >= (UINT64_C(1) << 40) ||
@@ -757,8 +978,7 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
       a12.pAllocationInfo = &ai;
 
       HRESULT hr = dev->rt_callbacks.pfnAllocateCb(dev->rt_device, &a12);
-      if (FAILED(hr) && a12.hResource && !want_primary &&
-          hdesc && (hdesc->Flags & D3D12DDI_HEAP_FLAG_COHERENT_SYSTEMWIDE)) {
+      if (FAILED(hr) && a12.hResource && !want_primary && want_shared) {
          /* KMD CreateAllocation currently rejects CrossAdapter resource flags;
           * retry as a standalone shareable allocation so cross-adapter heap
           * validation tests don't trigger device removal. */
@@ -850,21 +1070,35 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
           * mapped on this device and stay excluded from ambient CPU reads too. */
          if (heap->agx_bo && heap->agx_bo->dev) {
             if (cpu_mappable && !want_shared) {
-               bool gpu_writable_res =
-                  rdesc && (rdesc->Flags &
-                            (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                             D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
-                             D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
+               /* D3D12Core automatically sets SHADER_RESOURCE | UNORDERED_ACCESS
+                * (0x90) on every buffer resource, including UPLOAD and READBACK
+                * buffers created with D3D12_RESOURCE_FLAG_NONE. Check resource
+                * flags only for non-buffers; CUSTOM buffers that are later bound
+                * as UAV or GPU write targets demote dynamically via
+                * aurora_d3d12_heap_disable_write_watch() / promote_cpu_write(). */
+               bool gpu_writable_tex =
+                  rdesc && rdesc->ResourceType != D3D12DDI_RT_BUFFER &&
+                  (rdesc->Flags &
+                   (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                    D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
+                    D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
                bool readback_shaped =
-                  !want_primary && !gpu_writable_res && hdesc &&
+                  !want_primary && !gpu_writable_tex && hdesc &&
                   hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK &&
                   (!rdesc ||
                    (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
-                    rdesc->InitialResourceState == D3D12DDI_RESOURCE_STATE_COPY_DEST));
+                    init_state_is_readback_safe((uint32_t)rdesc->InitialResourceState,
+                                                is_barrier_layout)));
+               bool upload_shaped =
+                  !want_primary && !gpu_writable_tex && hdesc &&
+                  hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE &&
+                  (!rdesc ||
+                   (rdesc->ResourceType == D3D12DDI_RT_BUFFER &&
+                    !init_state_is_gpu_write((uint32_t)rdesc->InitialResourceState,
+                                             is_barrier_layout)));
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
-               if (!want_primary && !gpu_writable_res && hdesc &&
-                   hdesc->CPUPageProperty == D3D12DDI_CPU_PAGE_PROPERTY_WRITE_COMBINE) {
+               if (upload_shaped) {
                   heap->use_write_watch = true;
                   heap->track_external_map = false;
                   agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev,
@@ -873,11 +1107,14 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                   heap->use_write_watch = false;
                   heap->track_external_map = false;
                   heap->readback_only = true;
+                  agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev,
+                                                       heap->agx_bo, false);
                } else {
                   heap->use_write_watch = false;
                   heap->track_external_map = true;
                }
-            } else if (!want_primary && !cpu_mappable) {
+            } else if (!cpu_mappable &&
+                       !(heap->agx_bo->flags & AGX_BO_PRIMARY)) {
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
             }
@@ -991,7 +1228,7 @@ aurora_d3d12_bind_resource_vk(struct aurora_d3d12_device *dev,
       VkImageCreateInfo ici;
       VkImageFormatListCreateInfo flist;
       VkFormat fmts[32];
-      build_vk_image_ci(dev, d, heap->is_primary,
+      build_vk_image_ci(dev, d, heap->is_primary, res->is_placed,
                         res->num_castable_formats, res->castable_formats,
                         &ici, &flist, fmts, 32);
 
@@ -1128,9 +1365,12 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
       return;
 
    memset(pInfo, 0, sizeof(*pInfo));
+   /* Report the non-shareable (potentially compressed) layout size so placed
+    * resources in private heaps always have room for compression metadata, and
+    * plain shareable heaps (which are strictly <= compressed size) also fit. */
    uint64_t size = 0;
    uint32_t align = 65536u;
-   calc_resource_layout(dev, pDesc, false, true, num_castable, castable,
+   calc_resource_layout(dev, pDesc, false, false, true, num_castable, castable,
                         &size, &align, NULL, NULL);
 
    /* NOTE: AlignmentRestriction is an UPPER-bound hint (often UINT32_MAX or 0
@@ -1148,8 +1388,8 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
        AlignmentRestriction >= 65536u && AlignmentRestriction < align &&
        (AlignmentRestriction & (AlignmentRestriction - 1u)) == 0) {
       VkMemoryRequirements mr;
-      if (query_hk_image_mem_req(dev, pDesc, false, true, num_castable, castable,
-                                 &mr) &&
+      if (query_hk_image_mem_req(dev, pDesc, false, false, true,
+                                 num_castable, castable, &mr) &&
           mr.alignment <= AlignmentRestriction)
          align = AlignmentRestriction;
    }
@@ -1177,8 +1417,8 @@ check_res_alloc_common(struct aurora_d3d12_device *dev,
          bw * bh * bd * aurora_d3d12_format_block_bytes(pDesc->Format);
       VkMemoryRequirements mr;
       if (top_mip_B != 0 && top_mip_B <= 65536u &&
-          query_hk_image_mem_req(dev, pDesc, false, true, num_castable, castable,
-                                 &mr) &&
+          query_hk_image_mem_req(dev, pDesc, false, false, true,
+                                 num_castable, castable, &mr) &&
           mr.alignment <= 4096u && mr.size != 0) {
          align = 4096u;
          size = mr.size;
@@ -1433,6 +1673,7 @@ create_heap_and_resource_common(
    D3D12DDI_HHEAP hHeap,
    D3D12DDI_HRTRESOURCE hRTResource,
    CONST D3D12DDIARG_CREATERESOURCE_0003 *pCreateResource,
+   bool is_barrier_layout,
    uint32_t num_castable,
    const DXGI_FORMAT *castable,
    bool is_rt_as,
@@ -1453,8 +1694,8 @@ create_heap_and_resource_common(
       heap->dev = dev;
       heap->desc = *pCreateHeap;
       HRESULT hr = aurora_d3d12_alloc_heap_backing(
-         dev, heap, pCreateHeap, pCreateResource, num_castable, castable,
-         hRTResource);
+         dev, heap, pCreateHeap, pCreateResource, is_barrier_layout,
+         num_castable, castable, hRTResource);
       if (FAILED(hr))
          return hr;
       heap_list_add(dev, heap);
@@ -1530,7 +1771,8 @@ create_heap_and_resource_common(
 
       calc_resource_layout(dev, pCreateResource,
                            res_heap ? res_heap->is_primary : false,
-                           res_heap ? ((res_heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0) : true,
+                           res_heap ? ((res_heap->kmd_flags & AURORA_AGXW_ALLOC_SHAREABLE) != 0) : false,
+                           !pCreateHeap,
                            res->num_castable_formats, res->castable_formats,
                            &res->size, NULL, &res->row_pitch, &res->slice_pitch);
 
@@ -1541,31 +1783,27 @@ create_heap_and_resource_common(
          if (!pCreateHeap) {
             res->is_placed = true;
             res->heap_offset = res_offset;
+            bool placed_gpu_writable_tex =
+               pCreateResource->ResourceType != D3D12DDI_RT_BUFFER &&
+               (pCreateResource->Flags &
+                (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
+                 D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
+                 D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS));
             if (res_heap->readback_only &&
                 (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
-                 pCreateResource->InitialResourceState != D3D12DDI_RESOURCE_STATE_COPY_DEST ||
-                 (pCreateResource->Flags &
-                  (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                   D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
-                   D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS)))) {
+                 placed_gpu_writable_tex ||
+                 !init_state_is_readback_safe(
+                    (uint32_t)pCreateResource->InitialResourceState,
+                    is_barrier_layout))) {
                aurora_d3d12_heap_promote_cpu_write(res_heap);
             }
             if (res_heap->use_write_watch &&
-                (pCreateResource->Flags &
-                 (D3D12DDI_RESOURCE_FLAG_0003_RENDER_TARGET |
-                  D3D12DDI_RESOURCE_FLAG_0003_DEPTH_STENCIL |
-                  D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS))) {
-               AcquireSRWLockExclusive(&res_heap->map_lock);
-               if (!res_heap->cpu_ptr && !res_heap->ww_ptr) {
-                  res_heap->use_write_watch = false;
-                  res_heap->track_external_map = true;
-                  if (res_heap->agx_bo && res_heap->agx_bo->dev) {
-                     agx_d3dkmt_bo_set_conservative_write(res_heap->agx_bo->dev,
-                                                          res_heap->agx_bo,
-                                                          true);
-                  }
-               }
-               ReleaseSRWLockExclusive(&res_heap->map_lock);
+                (pCreateResource->ResourceType != D3D12DDI_RT_BUFFER ||
+                 placed_gpu_writable_tex ||
+                 init_state_is_gpu_write(
+                    (uint32_t)pCreateResource->InitialResourceState,
+                    is_barrier_layout))) {
+               aurora_d3d12_heap_disable_write_watch(res_heap);
             }
          }
          HRESULT hr = aurora_d3d12_bind_resource_vk(dev, res, res_heap);
@@ -1598,7 +1836,7 @@ aurora_d3d12_CreateHeapAndResource_0003(
    (void)pOptimizedClearValue;
    return create_heap_and_resource_common(
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-      pCreateHeap, hHeap, hRTResource, pCreateResource, 0, NULL, false, hResource);
+      pCreateHeap, hHeap, hRTResource, pCreateResource, false, 0, NULL, false, hResource);
 }
 
 static HRESULT APIENTRY
@@ -1615,7 +1853,7 @@ aurora_d3d12_CreateHeapAndResource_0030(
    (void)pOptimizedClearValue; (void)hProtected;
    return create_heap_and_resource_common(
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-      pCreateHeap, hHeap, hRTResource, pCreateResource, 0, NULL, false, hResource);
+      pCreateHeap, hHeap, hRTResource, pCreateResource, false, 0, NULL, false, hResource);
 }
 
 static HRESULT APIENTRY
@@ -1638,7 +1876,7 @@ aurora_d3d12_CreateHeapAndResource_0075(
    }
    return create_heap_and_resource_common(
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-      pCreateHeap, hHeap, hRTResource, pbase, 0, NULL, false, hResource);
+      pCreateHeap, hHeap, hRTResource, pbase, false, 0, NULL, false, hResource);
 }
 
 static HRESULT APIENTRY
@@ -1672,7 +1910,7 @@ aurora_d3d12_CreateHeapAndResource_0088(
    }
    return create_heap_and_resource_common(
       (struct aurora_d3d12_device *)hDevice.pDrvPrivate,
-      pCreateHeap, hHeap, hRTResource, pbase, ncast, cast, is_rt_as, hResource);
+      pCreateHeap, hHeap, hRTResource, pbase, true, ncast, cast, is_rt_as, hResource);
 }
 
 static D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY
@@ -2171,6 +2409,8 @@ aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap)
       __atomic_store_n(&heap->readback_only, false, __ATOMIC_RELEASE);
       heap->track_external_map = true;
       if (heap->agx_bo && heap->agx_bo->dev) {
+         agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev, heap->agx_bo,
+                                              true);
          if (heap->cpu_ptr) {
             agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                true, false);
@@ -2180,6 +2420,35 @@ aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap)
       }
    }
    ReleaseSRWLockExclusive(&heap->map_lock);
+}
+
+void
+aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap)
+{
+   if (!heap || !__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE))
+      return;
+   struct aurora_d3d12_device *dev = heap->dev;
+   if (!dev)
+      return;
+   AcquireSRWLockExclusive(&dev->ww_lock);
+   AcquireSRWLockExclusive(&heap->map_lock);
+   if (heap->use_write_watch) {
+      __atomic_store_n(&heap->use_write_watch, false, __ATOMIC_RELEASE);
+      heap->track_external_map = true;
+      if (heap->ww_ptr && heap->cpu_ptr == heap->ww_ptr) {
+         if (aurora_d3d12_flush_ww_heap_locked(dev, heap))
+            aurora_d3d12_cpu_dsb();
+      } else if (heap->ww_ptr) {
+         VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
+         heap->ww_ptr = NULL;
+      }
+      if (heap->agx_bo && heap->agx_bo->dev) {
+         agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev, heap->agx_bo,
+                                              true);
+      }
+   }
+   ReleaseSRWLockExclusive(&heap->map_lock);
+   ReleaseSRWLockExclusive(&dev->ww_lock);
 }
 
 static HRESULT APIENTRY
@@ -2205,7 +2474,7 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
       ReleaseSRWLockExclusive(&heap->map_lock);
       return S_OK;
    }
-   bool want_ww = heap->use_write_watch;
+   bool want_ww = __atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE);
    ReleaseSRWLockExclusive(&heap->map_lock);
 
    if (want_ww) {
@@ -2219,7 +2488,7 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
          ReleaseSRWLockExclusive(&dev->ww_lock);
          return S_OK;
       }
-      if (!heap->use_write_watch) {
+      if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE)) {
          ReleaseSRWLockExclusive(&heap->map_lock);
          ReleaseSRWLockExclusive(&dev->ww_lock);
          goto direct_map;
@@ -2258,7 +2527,7 @@ aurora_d3d12_MapHeap(D3D12DDI_HDEVICE hDevice,
             MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
          if (!heap->ww_ptr) {
             /* Graceful fallback to direct WC mapping under virtual address exhaustion. */
-            heap->use_write_watch = false;
+            __atomic_store_n(&heap->use_write_watch, false, __ATOMIC_RELEASE);
             heap->track_external_map = true;
             heap->cpu_ptr = heap->wc_ptr;
             heap->wc_ptr = NULL;
@@ -2386,6 +2655,10 @@ aurora_d3d12_UnmapHeap(D3D12DDI_HDEVICE hDevice, D3D12DDI_HHEAP hHeap)
       ww_list_remove_locked(dev, heap);
       aurora_d3d12_unlock_wc_locked(dev, heap);
       heap->cpu_ptr = NULL;
+      if (!__atomic_load_n(&heap->use_write_watch, __ATOMIC_ACQUIRE)) {
+         VirtualFree(heap->ww_ptr, 0, MEM_RELEASE);
+         heap->ww_ptr = NULL;
+      }
       ReleaseSRWLockExclusive(&heap->map_lock);
       ReleaseSRWLockExclusive(&dev->ww_lock);
       if (flushed)

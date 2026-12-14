@@ -1013,6 +1013,10 @@ aurora_d3d12_CreateUnorderedAccessView(
       commit_descriptor_slot(dev, slot, &tmp);
       return;
    }
+   if (res->heap) {
+      aurora_d3d12_heap_disable_write_watch(res->heap);
+      aurora_d3d12_heap_promote_cpu_write(res->heap);
+   }
 
    DXGI_FORMAT fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN
                         ? pDesc->Format : res->desc.Format;
@@ -1033,6 +1037,10 @@ aurora_d3d12_CreateUnorderedAccessView(
       tmp.is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_UAV_FLAG_RAW) != 0;
       struct aurora_d3d12_resource *counter =
          (struct aurora_d3d12_resource *)pDesc->Buffer.hDrvCounterResource.pDrvPrivate;
+      if (counter && counter->heap) {
+         aurora_d3d12_heap_disable_write_watch(counter->heap);
+         aurora_d3d12_heap_promote_cpu_write(counter->heap);
+      }
       tmp.counter_res_ref = counter ? counter->ref : NULL;
       aurora_d3d12_res_ref_add(tmp.counter_res_ref);
       tmp.counter_offset = pDesc->Buffer.CounterOffsetInBytes;

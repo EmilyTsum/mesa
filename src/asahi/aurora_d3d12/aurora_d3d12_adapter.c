@@ -309,6 +309,7 @@ tramp_DestroyPagingQueueCb(HANDLE hDevice, CONST D3DDDI_DESTROYPAGINGQUEUE *pDat
 static _Thread_local struct aurora_d3d12_device *g_tls_wait_dev;
 static _Thread_local D3DKMT_HANDLE g_tls_wait_sync;
 static _Thread_local uint64_t g_tls_wait_val;
+static _Thread_local const volatile uint64_t *g_tls_wait_cpu_va;
 static _Thread_local HANDLE g_tls_wait_last_ctx;
 static _Thread_local bool g_tls_wait_consumed;
 static _Thread_local struct aurora_d3d12_device *g_tls_cap_dev;
@@ -318,11 +319,13 @@ static _Thread_local uint32_t g_tls_cap_count;
 void
 aurora_d3d12_set_pending_submit_wait(struct aurora_d3d12_device *dev,
                                      D3DKMT_HANDLE sync_obj,
-                                     uint64_t value)
+                                     uint64_t value,
+                                     const volatile uint64_t *cpu_va)
 {
    g_tls_wait_dev = dev;
    g_tls_wait_sync = sync_obj;
    g_tls_wait_val = value;
+   g_tls_wait_cpu_va = cpu_va;
    g_tls_wait_last_ctx = NULL;
    g_tls_wait_consumed = false;
 }
@@ -334,6 +337,7 @@ aurora_d3d12_clear_pending_submit_wait(void)
    g_tls_wait_dev = NULL;
    g_tls_wait_sync = 0;
    g_tls_wait_val = 0;
+   g_tls_wait_cpu_va = NULL;
    g_tls_wait_last_ctx = NULL;
    g_tls_wait_consumed = false;
    return consumed;
@@ -372,19 +376,23 @@ tramp_SubmitCommandCb(HANDLE hDevice, CONST D3DDDICB_SUBMITCOMMAND *pData)
    if (g_tls_wait_dev == dev && g_tls_wait_sync != 0 &&
        ctx && ctx != g_tls_wait_last_ctx &&
        dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
-      D3DKMT_HANDLE sync_arr[1] = { g_tls_wait_sync };
-      UINT64 val_arr[1] = { g_tls_wait_val };
-      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
-      memset(&w, 0, sizeof(w));
-      w.hContext = ctx;
-      w.ObjectCount = 1;
-      w.ObjectHandleArray = sync_arr;
-      w.MonitoredFenceValueArray = val_arr;
-      HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
-         dev->rt_device.handle, &w);
-      if (FAILED(whr)) {
-         aurora_d3d12_log("tramp_SubmitCommandCb WaitForSyncFromGpu failed hr=0x%08x",
-                          (unsigned)whr);
+      /* Fast path: if the WDDM queue context already signaled past
+       * g_tls_wait_val, skip the kernel WaitForSyncFromGpu transition. */
+      if (!g_tls_wait_cpu_va || *g_tls_wait_cpu_va < g_tls_wait_val) {
+         D3DKMT_HANDLE sync_arr[1] = { g_tls_wait_sync };
+         UINT64 val_arr[1] = { g_tls_wait_val };
+         D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU w;
+         memset(&w, 0, sizeof(w));
+         w.hContext = ctx;
+         w.ObjectCount = 1;
+         w.ObjectHandleArray = sync_arr;
+         w.MonitoredFenceValueArray = val_arr;
+         HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+            dev->rt_device.handle, &w);
+         if (FAILED(whr)) {
+            aurora_d3d12_log("tramp_SubmitCommandCb WaitForSyncFromGpu failed hr=0x%08x",
+                             (unsigned)whr);
+         }
       }
       g_tls_wait_last_ctx = ctx;
       g_tls_wait_consumed = true;

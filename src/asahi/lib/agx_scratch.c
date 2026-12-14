@@ -174,6 +174,10 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    unsigned flags = 0;
 #ifdef SCRATCH_DEBUG
    flags = AGX_BO_WRITEBACK;
+#else
+   if (scratch->dev->primary_write_contract &&
+       !(scratch->dev->debug & AGX_DBG_SCRATCH))
+      flags = AGX_BO_EXPLICIT_CPU_SYNC;
 #endif
    struct agx_bo *buf = agx_bo_create(scratch->dev, total_alloc,
                                       block_size_bytes, flags, "Scratch");
@@ -250,6 +254,8 @@ agx_scratch_realloc(struct agx_scratch *scratch)
       blocklist_gpu += sizeof(struct agx_helper_block) * scratch->subgroups;
       blocklist_cpu += scratch->subgroups;
    }
+   if (buf->flags & AGX_BO_EXPLICIT_CPU_SYNC)
+      (void)agx_bo_sync_for_device(buf, 0, blocks_off);
    agx_bo_unreference(scratch->dev, scratch->buf);
    scratch->size_dwords = block_dwords * block_count;
    scratch->num_cores = expected_cores;

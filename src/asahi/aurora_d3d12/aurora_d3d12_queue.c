@@ -67,6 +67,7 @@ create_command_queue_common(struct aurora_d3d12_device *dev,
    q->rt_queue = hRTQueue;
    q->flags = queue_flags;
    q->qclass = aurora_d3d12_queue_flags_to_qclass(queue_flags);
+   q->has_pending_wddm_wait = 1;
 
    if (dev->hk_ready) {
       uint32_t cnt = dev->qcount[q->qclass];
@@ -271,6 +272,7 @@ aurora_d3d12_DestroyCommandQueue(D3D12DDI_HDEVICE hDevice,
       CloseHandle(q->async_shutdown_event);
       q->async_shutdown_event = NULL;
    }
+   aurora_d3d12_queue_sync_pending(q);
    if (q->outbound_sync && dev->kt_callbacks.pfnDestroySynchronizationObjectCb) {
       D3DDDICB_DESTROYSYNCHRONIZATIONOBJECT dso;
       memset(&dso, 0, sizeof(dso));
@@ -392,6 +394,38 @@ sync_vkq_to_wddm_ctx(struct aurora_d3d12_device *dev,
    } else {
       dev->vkt->QueueWaitIdle(vkq);
    }
+}
+
+/* Flush any deferred HK queue work onto q->wddm_ctx_handle before D3D12Core
+ * submits a WDDM Fence Signal, Wait, Present, or destroys the queue. */
+static void
+sync_pending_vkq_exec_locked(struct aurora_d3d12_device *dev,
+                             struct aurora_d3d12_queue *q)
+{
+   if (!q->pending_sync_vkq)
+      return;
+   VkQueue vkq = q->pending_sync_vkq;
+   SRWLOCK *lock = q->pending_sync_lock;
+   q->pending_sync_vkq = VK_NULL_HANDLE;
+   q->pending_sync_lock = NULL;
+   InterlockedExchange(&q->pending_sync_dirty, 0);
+   if (lock)
+      AcquireSRWLockExclusive(lock);
+   sync_vkq_to_wddm_ctx(dev, q, vkq);
+   if (lock)
+      ReleaseSRWLockExclusive(lock);
+}
+
+void
+aurora_d3d12_queue_sync_pending(struct aurora_d3d12_queue *q)
+{
+   if (!q || !q->dev || !q->dev->hk_ready)
+      return;
+   if (InterlockedCompareExchange(&q->pending_sync_dirty, 0, 0) == 0)
+      return;
+   AcquireSRWLockExclusive(&q->exec_lock);
+   sync_pending_vkq_exec_locked(q->dev, q);
+   ReleaseSRWLockExclusive(&q->exec_lock);
 }
 
 static void
@@ -615,6 +649,7 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       }
 
       UINT n = 0;
+      bool batch_has_present = false;
       while (idx < Count && n < 64) {
          struct aurora_d3d12_cmdlist *cmd =
             (struct aurora_d3d12_cmdlist *)pCmdLists[idx].pDrvPrivate;
@@ -624,6 +659,8 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
          }
          if (dev->qfam[cmd->qclass] != target_fam)
             break;
+         if (cmd->is_present_cmd)
+            batch_has_present = true;
          memset(&cbs[n], 0, sizeof(cbs[n]));
          cbs[n].sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
          cbs[n].commandBuffer = cmd->vk_cmd;
@@ -633,18 +670,33 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       if (n == 0)
          continue;
 
-      /* Bidirectional WDDM <-> HK queue sync: signal q->inbound_sync from
-       * q->wddm_ctx_handle so Honeykrisp executes strictly after any prior
-       * D3D12Core Queue::Wait on this queue. When q->wddm_ctx_handle is backed
-       * up behind an unsatisfied Wait-Before-Signal (in-flight > 8) or async
-       * items are still draining, spill to q's async worker so we never block
-       * the app thread on AGX_D3DKMT_STAGING_RING (128 slots). */
-      InterlockedExchange(&q->has_pending_wddm_wait, 0);
+      /* Bidirectional WDDM <-> HK queue sync:
+       * Once D3D12Core has proven it invokes pfnSignalFence / pfnWaitForFence
+       * on this device, consecutive ExecuteCommandLists on the same VkQueue
+       * without an intervening Queue::Wait / Present stay pipelined directly
+       * on Honeykrisp without draining through q->wddm_ctx_handle or forcing
+       * per-ECL Wave-C flushes. Until fence DDIs are observed (or when a
+       * WDDM Wait, Present, async overflow, or queue-family switch occurred),
+       * bridge bidirectionally through q->wddm_ctx_handle. */
+      bool fence_ddi_live =
+         (InterlockedCompareExchange(&dev->ddi_fence_ops_observed, 0, 0) != 0);
+      bool family_switched = false;
+      if (q->pending_sync_vkq && q->pending_sync_vkq != submit_vkq) {
+         sync_pending_vkq_exec_locked(dev, q);
+         family_switched = true;
+      }
+      LONG had_wait = InterlockedExchange(&q->has_pending_wddm_wait, 0);
+      bool has_async =
+         (InterlockedCompareExchange(&q->async_pending, 0, 0) != 0);
+      bool need_inbound =
+         !fence_ddi_live || (had_wait != 0) || has_async || family_switched;
       bool armed_wait = false;
       uint64_t sig_val = 0;
-      if (dev->hk_using_rt_bridge &&
+      if (need_inbound && dev->hk_using_rt_bridge &&
           q->has_wddm_ctx && q->wddm_ctx_handle && q->inbound_sync &&
           dev->kt_callbacks.pfnSignalSynchronizationObjectFromGpuCb) {
+         if (q->pending_sync_vkq)
+            sync_pending_vkq_exec_locked(dev, q);
          sig_val = ++q->inbound_val;
          D3DKMT_HANDLE sync_arr[1] = { q->inbound_sync };
          UINT64 val_arr[1] = { sig_val };
@@ -701,7 +753,8 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
                   free(item);
                }
             }
-            aurora_d3d12_set_pending_submit_wait(dev, q->inbound_sync, sig_val);
+            aurora_d3d12_set_pending_submit_wait(dev, q->inbound_sync, sig_val,
+                                                 q->inbound_cpu_va);
             armed_wait = true;
          } else {
             aurora_d3d12_log("ExecuteCommandLists inbound SignalFromGpu failed hr=0x%08x",
@@ -717,7 +770,19 @@ aurora_d3d12_ExecuteCommandLists(D3D12DDI_HCOMMANDQUEUE hQueue,
       };
       VkResult vr = dev->vkt->QueueSubmit2(submit_vkq, 1, &si, VK_NULL_HANDLE);
       if (vr == VK_SUCCESS) {
-         sync_vkq_to_wddm_ctx(dev, q, submit_vkq);
+         if (!fence_ddi_live || batch_has_present) {
+            sync_vkq_to_wddm_ctx(dev, q, submit_vkq);
+            q->pending_sync_vkq = VK_NULL_HANDLE;
+            q->pending_sync_lock = NULL;
+            InterlockedExchange(&q->pending_sync_dirty, 0);
+            if (batch_has_present)
+               InterlockedExchange(&q->has_pending_wddm_wait, 1);
+         } else {
+            q->pending_sync_vkq = submit_vkq;
+            q->pending_sync_lock = submit_lock;
+            q->pending_sync_fam = target_fam;
+            InterlockedExchange(&q->pending_sync_dirty, 1);
+         }
       } else {
          aurora_d3d12_log("ExecuteCommandLists QueueSubmit2 failed vr=%d count=%u",
                           (int)vr, n);
@@ -742,7 +807,12 @@ aurora_d3d12_UpdateTileMappings(
    const UINT *pHeapOffs, const UINT *pCounts,
    D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
-   (void)hQ; (void)hRes; (void)NumRegions; (void)pCoords; (void)pSizes;
+   struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   if (q) {
+      aurora_d3d12_queue_sync_pending(q);
+      InterlockedExchange(&q->has_pending_wddm_wait, 1);
+   }
+   (void)hRes; (void)NumRegions; (void)pCoords; (void)pSizes;
    (void)hHeap; (void)NumRanges; (void)pFlags; (void)pHeapOffs; (void)pCounts;
    (void)Flags;
 }
@@ -754,7 +824,12 @@ aurora_d3d12_CopyTileMappings(
    const D3D12DDI_TILED_RESOURCE_COORDINATE *pSrcC,
    const D3D12DDI_TILE_REGION_SIZE *pSize, D3D12DDI_TILE_MAPPING_FLAGS Flags)
 {
-   (void)hQ; (void)hDst; (void)pDstC; (void)hSrc; (void)pSrcC;
+   struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   if (q) {
+      aurora_d3d12_queue_sync_pending(q);
+      InterlockedExchange(&q->has_pending_wddm_wait, 1);
+   }
+   (void)hDst; (void)pDstC; (void)hSrc; (void)pSrcC;
    (void)pSize; (void)Flags;
 }
 
@@ -762,7 +837,15 @@ static void APIENTRY
 aurora_d3d12_SignalFence(D3D12DDI_HCOMMANDQUEUE hQ,
                          D3D12DDIARG_FENCE_OPERATION *pOp)
 {
-   (void)hQ;
+   struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
+   if (q) {
+      if (q->dev &&
+          InterlockedExchange(&q->dev->ddi_fence_ops_observed, 1) == 0) {
+         aurora_d3d12_log("SignalFence observed on q=%p (deferred WDDM sync active)",
+                          q);
+      }
+      aurora_d3d12_queue_sync_pending(q);
+   }
    if (pOp)
       pOp->PhysicalAdapterMask = 1;
 }
@@ -772,8 +855,15 @@ aurora_d3d12_WaitForFence(D3D12DDI_HCOMMANDQUEUE hQ,
                           D3D12DDIARG_FENCE_OPERATION *pOp)
 {
    struct aurora_d3d12_queue *q = (struct aurora_d3d12_queue *)hQ.pDrvPrivate;
-   if (q)
+   if (q) {
+      if (q->dev &&
+          InterlockedExchange(&q->dev->ddi_fence_ops_observed, 1) == 0) {
+         aurora_d3d12_log("WaitForFence observed on q=%p (deferred WDDM sync active)",
+                          q);
+      }
+      aurora_d3d12_queue_sync_pending(q);
       InterlockedExchange(&q->has_pending_wddm_wait, 1);
+   }
    if (pOp)
       pOp->PhysicalAdapterMask = 1;
 }

@@ -9759,8 +9759,10 @@ hk_xfer_begin_image_with_src(struct hk_cmd_buffer *cmd, VkImage _dst,
       VK_FROM_HANDLE(hk_image, src, _src);
       bloom |= hk_image_att_bloom(&src->vk);
    }
+   const bool priv = hk_image_is_no_cpu_map_private(dst);
    hk_sync_xfer_begin_dst_primary(cmd, lo, hi, false, bloom, true,
-                                  hk_primary_image_ambiguous(dst), false);
+                                  priv ? false : hk_primary_image_ambiguous(dst),
+                                  priv);
 }
 
 static void
@@ -9972,7 +9974,8 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info)
        cmd->state.deferred_clear_count || info->regionCount != 1 ||
        info->pRegions[0].size > HK_COPY_QUEUE_MAX_SIZE ||
        !hk_copy_buffer_has_one_address(src_buffer) ||
-       !hk_copy_buffer_has_one_address(dst_buffer))
+       !hk_copy_buffer_has_one_address(dst_buffer) ||
+       !dst_buffer->primary_private)
       return false;
 
    /* As hk_xfer_begin_buffer() */

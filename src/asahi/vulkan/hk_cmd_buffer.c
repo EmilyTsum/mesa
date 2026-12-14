@@ -2284,9 +2284,11 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
       if (dev->dev.primary_write_contract) {
          uint64_t lo, hi;
          hk_image_va_range(image, &lo, &hi);
+         const bool priv = hk_image_is_no_cpu_map_private(image);
          hk_sync_xfer_begin_dst_primary(
             cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
-            hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+            priv ? false : hk_primary_image_flags_ambiguous(image->vk.create_flags),
+            priv);
       }
       if (storage_clear) {
          const uint32_t zero[4] = {0};
@@ -8864,10 +8866,6 @@ hk_cs_capture_fragment_attachments(const struct hk_device *dev,
 
       struct hk_image *image =
          container_of(view->vk.image, struct hk_image, vk);
-      if (primary && hk_primary_image_flags_ambiguous(image->vk.create_flags)) {
-         set->complete = false;
-         continue;
-      }
       const uint8_t image_plane =
          views[i].aspect == VK_IMAGE_ASPECT_COLOR_BIT
             ? view->planes[0].image_plane
@@ -8878,6 +8876,16 @@ hk_cs_capture_fragment_attachments(const struct hk_device *dev,
       }
 
       const struct hk_image_plane *plane = &image->planes[image_plane];
+      if (primary && plane->no_cpu_map_private &&
+          !(image->vk.create_flags &
+            (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+             VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+             VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+         continue;
+      if (primary && hk_primary_image_flags_ambiguous(image->vk.create_flags)) {
+         set->complete = false;
+         continue;
+      }
       const uint64_t size = plane->layout.size_B;
       if (!plane->addr || !size) {
          set->complete = false;

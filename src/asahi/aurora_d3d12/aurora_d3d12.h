@@ -441,6 +441,11 @@ struct aurora_d3d12_device {
    SRWLOCK ww_lock;
    struct aurora_d3d12_heap *ww_heaps;
    void **ww_addrs;
+
+   /* Set once D3D12Core invokes pfnSignalFence / pfnWaitForFence on this
+    * device, proving single-adapter fence DDIs are live so ExecuteCommandLists
+    * can defer WDDM<->HK queue sync across consecutive submits. */
+   volatile LONG ddi_fence_ops_observed;
 };
 
 /* =========================================================================
@@ -829,6 +834,11 @@ struct aurora_d3d12_queue {
    D3DKMT_HANDLE outbound_sync;
    uint64_t outbound_val;
    volatile LONG has_pending_wddm_wait;
+   /* Deferred HK -> WDDM context sync (protected by exec_lock). */
+   VkQueue pending_sync_vkq;
+   SRWLOCK *pending_sync_lock;
+   uint32_t pending_sync_fam;
+   volatile LONG pending_sync_dirty;
    /* Lazy async overflow worker for deep wait-before-signal chains so
     * ExecuteCommandLists never blocks the CPU thread on staging_ring. */
    SRWLOCK async_lock;
@@ -1060,6 +1070,17 @@ struct aurora_d3d12_bundle_op {
 };
 
 #define AURORA_D3D12_MAX_COPY_ALIASES 8u
+#define AURORA_D3D12_MAX_PENDING_CLEARS 16u
+
+struct aurora_d3d12_pending_clear {
+   bool is_dsv;
+   struct aurora_d3d12_descriptor desc;
+   VkClearColorValue color;
+   bool clear_depth;
+   bool clear_stencil;
+   float depth;
+   uint8_t stencil;
+};
 
 struct aurora_d3d12_copy_alias {
    struct aurora_d3d12_resource *dst;
@@ -1162,6 +1183,20 @@ struct aurora_d3d12_cmdlist {
     * populated via CopyResource/CopyBufferRegion from an UPLOAD buffer). */
    struct aurora_d3d12_copy_alias copy_aliases[AURORA_D3D12_MAX_COPY_ALIASES];
    uint32_t copy_alias_count;
+
+   /* Deferred full-surface unpredicated RTV/DSV clears folded into
+    * LOAD_OP_CLEAR when the next render pass binds the same attachment view. */
+   struct aurora_d3d12_pending_clear pending_clears[AURORA_D3D12_MAX_PENDING_CLEARS];
+   uint32_t num_pending_clears;
+
+   /* Lazy UAV barrier state: narrows compute->compute UAV barriers to
+    * COMPUTE_SHADER -> COMPUTE_SHADER so Honeykrisp keeps dispatches in one
+    * CDM stream while preserving full ordering for later graphics/transfer ops. */
+   VkPipelineStageFlags2 uav_bar_src_for_compute;
+   VkPipelineStageFlags2 uav_bar_src_for_gfx;
+   bool pending_gfx_uav_write;
+   bool pending_compute_uav_write;
+   bool is_present_cmd;
 
 #define AURORA_GFX_DIRTY_PIPE         (1u << 0)
 #define AURORA_GFX_DIRTY_VP           (1u << 1)
@@ -1288,7 +1323,8 @@ void aurora_d3d12_fill_descriptor_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f)
 /* Adapter / TLS queue-sync submit wait & ctx capture helpers (aurora_d3d12_adapter.c) */
 void aurora_d3d12_set_pending_submit_wait(struct aurora_d3d12_device *dev,
                                           D3DKMT_HANDLE sync_obj,
-                                          uint64_t value);
+                                          uint64_t value,
+                                          const volatile uint64_t *cpu_va);
 bool aurora_d3d12_clear_pending_submit_wait(void);
 void aurora_d3d12_begin_submit_ctx_capture(struct aurora_d3d12_device *dev);
 uint32_t aurora_d3d12_end_submit_ctx_capture(HANDLE *out_ctxs, uint32_t max_ctxs);
@@ -1344,6 +1380,7 @@ void aurora_d3d12_fill_queue_device_funcs_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *
 void aurora_d3d12_fill_queue_device_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);
 void aurora_d3d12_fill_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 void aurora_d3d12_fill_video_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f);
+void aurora_d3d12_queue_sync_pending(struct aurora_d3d12_queue *q);
 HRESULT aurora_d3d12_fill_dxgi_table(void *pTable, SIZE_T tableSize,
                                      uint64_t ddi_version);
 
@@ -1386,6 +1423,7 @@ void aurora_d3d12_rt_set_pso1(struct aurora_d3d12_cmdlist *cmd,
 /* Raytracing pipelines and collections (aurora_d3d12_rt_pipeline.c) */
 void aurora_d3d12_flush_ww_heaps(struct aurora_d3d12_device *dev);
 void aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap);
+void aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap);
 void aurora_d3d12_rt_pipeline_fill_device_0054(D3D12DDI_DEVICE_FUNCS_CORE_0054 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);

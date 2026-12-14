@@ -704,7 +704,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * exact equality: its BO size is this very call's rounded request,
        * so any difference there is a caller bug, not granularity. */
       const unsigned required_flags =
-         local_allocation ? (flags & ~AGX_BO_SHAREABLE) : flags;
+         local_allocation ? (flags & ~(AGX_BO_SHARED | AGX_BO_SHAREABLE)) : flags;
       if (mem->bo == NULL || mem->bo->size < aligned_size ||
           (local_allocation && mem->bo->size != aligned_size) ||
           (required_flags & ~mem->bo->flags)) {
