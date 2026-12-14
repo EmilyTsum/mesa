@@ -121,7 +121,8 @@ heap_retire_bindless_view_locked(struct aurora_d3d12_desc_heap *h,
                                  struct aurora_d3d12_view_ref ***drain_arr_out,
                                  uint32_t *drain_cnt_out)
 {
-   if (!h || !old_vr || h->bindless_entry_count == 0u)
+   if (!h || !old_vr ||
+       __atomic_load_n(&h->bindless_entry_count, __ATOMIC_ACQUIRE) == 0u)
       return false;
    if (h->retired_view_count == h->retired_view_cap) {
       uint32_t ncap = h->retired_view_cap ? h->retired_view_cap * 2u : 64u;
@@ -151,8 +152,51 @@ drain_retired_bindless_views(struct aurora_d3d12_device *dev,
 {
    if (!arr)
       return;
-   if (dev && dev->hk_ready && dev->vkt && dev->vk_device)
-      dev->vkt->DeviceWaitIdle(dev->vk_device);
+   if (dev && dev->hk_ready && dev->vkt && dev->vk_device) {
+      /* Wait for every distinct Vulkan queue under its serialized queue lock
+       * in deterministic (c, q) order instead of calling unsynchronized
+       * vkDeviceWaitIdle() concurrently with ExecuteCommandLists(). */
+      VkQueue  seen_queues[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      SRWLOCK *seen_locks[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      uint32_t seen_count = 0;
+
+      for (uint32_t c = 0; c < AURORA_QCLASS_COUNT; c++) {
+         uint32_t cnt = dev->qcount[c];
+         if (cnt > AURORA_D3D12_MAX_QUEUES_PER_FAM)
+            cnt = AURORA_D3D12_MAX_QUEUES_PER_FAM;
+         for (uint32_t q = 0; q < cnt; q++) {
+            VkQueue vkq = dev->vk_queues[c][q];
+            if (!vkq)
+               continue;
+            bool dup = false;
+            for (uint32_t k = 0; k < seen_count; k++) {
+               if (seen_queues[k] == vkq) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (dup)
+               continue;
+            SRWLOCK *lk = dev->vk_queue_lock_ptrs[c][q]
+                             ? dev->vk_queue_lock_ptrs[c][q]
+                             : &dev->queue_lock;
+            seen_queues[seen_count] = vkq;
+            seen_locks[seen_count] = lk;
+            seen_count++;
+         }
+      }
+      if (seen_count > 0) {
+         for (uint32_t i = 0; i < seen_count; i++) {
+            AcquireSRWLockExclusive(seen_locks[i]);
+            dev->vkt->QueueWaitIdle(seen_queues[i]);
+            ReleaseSRWLockExclusive(seen_locks[i]);
+         }
+      } else if (dev->vk_queue) {
+         AcquireSRWLockExclusive(&dev->queue_lock);
+         dev->vkt->QueueWaitIdle(dev->vk_queue);
+         ReleaseSRWLockExclusive(&dev->queue_lock);
+      }
+   }
    for (uint32_t i = 0; i < count; i++)
       aurora_d3d12_view_ref_release(arr[i]);
    free(arr);
@@ -790,7 +834,7 @@ aurora_d3d12_DestroyDescriptorHeap(D3D12DDI_HDEVICE hDevice,
    heap->bindless_pool_cap = 0;
    free(heap->bindless_entries);
    heap->bindless_entries = NULL;
-   heap->bindless_entry_count = 0;
+   __atomic_store_n(&heap->bindless_entry_count, 0u, __ATOMIC_RELEASE);
    heap->bindless_entry_cap = 0;
    if (heap->retired_views) {
       for (uint32_t i = 0; i < heap->retired_view_count; i++)

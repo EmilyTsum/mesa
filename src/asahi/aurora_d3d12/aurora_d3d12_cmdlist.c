@@ -2730,7 +2730,7 @@ get_or_create_bindless_dset(struct aurora_d3d12_cmdlist *cmd,
       heap->bindless_entries = arr;
       heap->bindless_entry_cap = ncap;
    }
-   uint32_t idx = heap->bindless_entry_count++;
+   uint32_t idx = heap->bindless_entry_count;
    heap->bindless_entries[idx] = (struct aurora_d3d12_bindless_entry){
       .heap = heap,
       .table_gpu_va = table_gpu_va,
@@ -2745,6 +2745,7 @@ get_or_create_bindless_dset(struct aurora_d3d12_cmdlist *cmd,
       .materialized_gen = 0,
       .materialized_cnt = 0,
    };
+   __atomic_store_n(&heap->bindless_entry_count, idx + 1u, __ATOMIC_RELEASE);
    ReleaseSRWLockExclusive(&heap->bindless_lock);
    cmd_record_used_bindless(cmd, heap, idx);
    return dset;

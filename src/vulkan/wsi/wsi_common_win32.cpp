@@ -1073,8 +1073,10 @@ wsi_win32_image_init(VkDevice device_h,
    if (result != VK_SUCCESS)
       return result;
 
-   VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
-   chain->wnd = win32_surface->hwnd;
+   if (!chain->wnd) {
+      VkIcdSurfaceWin32 *win32_surface = (VkIcdSurfaceWin32 *)create_info->surface;
+      chain->wnd = win32_surface->hwnd;
+   }
    image->chain = chain;
 
    if (chain->dxgi || chain->d3d11.active)
@@ -1736,7 +1738,9 @@ wsi_win32_d3d11_stop_present_thread(struct wsi_win32_swapchain *chain)
       u_cnd_monotonic_broadcast(&chain->d3d11.present_wait_cond);
    mtx_unlock(&chain->d3d11.present_mutex);
    thrd_join(chain->d3d11.present_thread, NULL);
+   AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
    chain->d3d11.present_thread_active = false;
+   ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
    if (chain->d3d11.present_wait_cond_init) {
       u_cnd_monotonic_destroy(&chain->d3d11.present_wait_cond);
       chain->d3d11.present_wait_cond_init = false;
@@ -1991,36 +1995,47 @@ wsi_win32_surface_create_swapchain_d3d11(
    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    scd.Flags = chain->d3d11.allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 
-   /* Drain oldSwapchain's async present thread BEFORE acquiring locks. */
+   /* Drain oldSwapchain's async present thread and any OTHER swapchain bound
+    * to this HWND across all VkInstances in this process before touching
+    * IDXGISwapChain1 ownership. Route old_chain and every matching swapchain
+    * through the same present_stopping / global_pins protocol under
+    * g_wsi_d3d11_global_lock so concurrent swapchain creators or destroys
+    * never stop the same thread in parallel or free it while stopping. */
    struct wsi_win32_swapchain *old_chain = NULL;
    if (create_info->oldSwapchain != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(wsi_swapchain, old_base, create_info->oldSwapchain);
       old_chain = (struct wsi_win32_swapchain *)old_base;
-      wsi_win32_d3d11_stop_present_thread(old_chain);
    }
 
-   /* Also drain any OTHER swapchain bound to this HWND across all VkInstances
-    * in this process before touching IDXGISwapChain1 ownership. Pin the
-    * target under g_wsi_d3d11_global_lock across the lock drop so a concurrent
-    * wsi_win32_swapchain_destroy() cannot free it while we stop its thread. */
-   if (hwnd) {
+   if (old_chain || hwnd) {
       for (;;) {
          struct wsi_win32_swapchain *to_stop = NULL;
          bool wait_other_stopper = false;
          AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
-         for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
-              it = it->d3d11.next_global) {
-            if (it == chain || it->wnd != hwnd || it->d3d11.destroying)
-               continue;
-            if (it->d3d11.present_stopping) {
+         if (old_chain && old_chain != chain && !old_chain->d3d11.destroying) {
+            if (old_chain->d3d11.present_stopping) {
                wait_other_stopper = true;
-               break;
+            } else if (old_chain->d3d11.present_thread_active) {
+               old_chain->d3d11.present_stopping = true;
+               old_chain->d3d11.global_pins++;
+               to_stop = old_chain;
             }
-            if (it->d3d11.present_thread_active) {
-               it->d3d11.present_stopping = true;
-               it->d3d11.global_pins++;
-               to_stop = it;
-               break;
+         }
+         if (!to_stop && !wait_other_stopper && hwnd) {
+            for (struct wsi_win32_swapchain *it = g_wsi_d3d11_swapchains; it;
+                 it = it->d3d11.next_global) {
+               if (it == chain || it->wnd != hwnd || it->d3d11.destroying)
+                  continue;
+               if (it->d3d11.present_stopping) {
+                  wait_other_stopper = true;
+                  break;
+               }
+               if (it->d3d11.present_thread_active) {
+                  it->d3d11.present_stopping = true;
+                  it->d3d11.global_pins++;
+                  to_stop = it;
+                  break;
+               }
             }
          }
          if (wait_other_stopper) {
@@ -2332,6 +2347,7 @@ wsi_win32_surface_create_swapchain(
    chain->status = VK_SUCCESS;
 
    chain->surface = surface;
+   chain->wnd = surface->base.hwnd;
 
    if (supports_dxgi) {
       result = wsi_win32_surface_create_swapchain_dxgi(surface, device, wsi, create_info, chain);
@@ -2363,7 +2379,9 @@ wsi_win32_surface_create_swapchain(
             if (thrd_create(&chain->d3d11.present_thread,
                             wsi_win32_d3d11_present_thread_main,
                             chain) == thrd_success) {
+               AcquireSRWLockExclusive(&g_wsi_d3d11_global_lock);
                chain->d3d11.present_thread_active = true;
+               ReleaseSRWLockExclusive(&g_wsi_d3d11_global_lock);
             } else {
                if (chain->d3d11.present_wait_cond_init) {
                   u_cnd_monotonic_destroy(&chain->d3d11.present_wait_cond);
