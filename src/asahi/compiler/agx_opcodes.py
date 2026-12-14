@@ -702,9 +702,12 @@ op("unpack_rgb10a2_agx3", _, dests=1, srcs=1, agx3_mnemonic="unpack")
 # Pure SSA producers can be CSE'd before each sample publishes its own COPY.
 op("pack_sampler_lod_agx3", _, dests=1, srcs=1, agx3_mnemonic="pack_smpir")
 # G17P's native coverage word is prepared before RA, from SR2 at one sample.
-# Keep the general sample-mask target explicit while selecting its native zero
-# no-op.
-op("get_coverage_1x_agx3", _, dests = 1, schedule_class = "coverage")
+# SR2 is mutated by sample_mask_agx3, so keep coverage reads ordered across
+# coverage updates (matching get_sr_coverage) rather than allowing CSE across
+# them. Keep the general sample-mask target explicit while selecting its
+# native zero no-op.
+op("get_coverage_1x_agx3", _, dests = 1, schedule_class = "coverage",
+   can_reorder = False)
 op("sample_mask_agx3", _, dests = 0, srcs = 2, imms = [IMM],
    can_eliminate = False, schedule_class = "coverage")
 # G17P depthf consumes the coverage dword, carrying any stencil reference in

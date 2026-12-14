@@ -1252,7 +1252,7 @@ bool
 agx_nir_lower_sample_mask_one_update(nir_shader *shader)
 {
    assert(!shader->info.fs.early_fragment_tests);
-   return lower_sample_mask_deferred(shader, false, false, NULL, true, true);
+   return lower_sample_mask_deferred(shader, true, false, NULL, true, true);
 }
 
 /* M5: the same, with M5's uniformly selected final update. */
@@ -1270,12 +1270,16 @@ agx_nir_lower_sample_mask_deferred(nir_shader *shader)
 }
 
 /* Native AGX3: the final coverage update right after the last demote on each
- * path. With a2c_in_main the shader's last demote is alpha-to-coverage's, and
- * *a2c_in_main returns whether it stayed in the shader. */
+ * path. Select the testing vs kill-only form on the uniform tests_zs flag so
+ * that when a later shader part owns the depth/stencil tests (e.g. an epilog
+ * with alpha-to-coverage or deferred API sample mask), the main shader skips
+ * the testing update instead of running a second testing MOVMSK in the same
+ * SIMD group. With a2c_in_main the shader's last demote is alpha-to-coverage's,
+ * and *a2c_in_main returns whether it stayed in the shader. */
 bool
 agx_nir_lower_sample_mask_deferred_g17p(nir_shader *shader, bool *a2c_in_main)
 {
-   return lower_sample_mask_deferred(shader, false, true, a2c_in_main, false,
+   return lower_sample_mask_deferred(shader, true, true, a2c_in_main, false,
                                      false);
 }
 

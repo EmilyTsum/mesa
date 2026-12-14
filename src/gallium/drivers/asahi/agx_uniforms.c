@@ -446,11 +446,13 @@ agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage)
    }
 
    /* st/mesa binds constant buffer 0 whenever the program reads it, unless
-    * uploading it ran out of memory. The unbound slot points at the batch's
-    * 32-byte zero sink, which the default uniform block reads past, so drop
-    * the batch (agx_batch_alloc_failed).
+    * uploading it ran out of memory. Without robust access, the unbound slot
+    * points at the batch's 32-byte zero sink, which the default uniform block
+    * could read past, so drop the batch (agx_batch_alloc_failed). With robust
+    * access (e.g. D3D11), unbound cb0 reads are clamped to offset 0 of the
+    * 32-byte zero sink and safely return zero.
     */
-   if (st->shader && st->shader->info.reads_cb0 &&
+   if (!batch->ctx->robust && st->shader && st->shader->info.reads_cb0 &&
        !(st->cb_mask & BITFIELD_BIT(0))) {
       batch->pool.failed = true;
    }

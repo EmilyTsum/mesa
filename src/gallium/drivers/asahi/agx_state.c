@@ -3999,6 +3999,7 @@ agx_compile_variant(struct agx_device *dev,
             export_halves;
       }
 
+      bool sample_mask_lowered = false;
       if (unrolled_samples) {
          if (dev->chip == AGX_CHIP_G18G) {
             /* Keep memory side effects and coverage predicates in each
@@ -4011,6 +4012,7 @@ agx_compile_variant(struct agx_device *dev,
          } else {
             NIR_PASS(_, nir, agx_nir_lower_monolithic_msaa, key->nr_samples);
          }
+         sample_mask_lowered = true;
 
          /* Nothing is left for the linker to wrap. */
          nir->info.fs.uses_sample_shading = false;
@@ -4051,6 +4053,7 @@ agx_compile_variant(struct agx_device *dev,
          NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
                   key->nr_samples, &layout);
          nir->info.fs.uses_sample_shading = false;
+         sample_mask_lowered = true;
       } else if (g17g_unroll) {
          NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
          NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
@@ -4102,8 +4105,9 @@ agx_compile_variant(struct agx_device *dev,
             if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory)
                NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
             else
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
          }
+         sample_mask_lowered = true;
       } else if (nir->info.fs.uses_sample_shading) {
          /* Ensure the sample ID is preserved in register */
          nir_builder b =
@@ -4128,24 +4132,32 @@ agx_compile_variant(struct agx_device *dev,
 
       /* Defer only discards: gl_SampleMask writes and per-sample fragments
        * reach this pass as demotes too and keep their ordinary lowering,
-       * except M5's unrolled copies (below). */
-      const uint64_t m5_zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
-                             BITFIELD64_BIT(FRAG_RESULT_STENCIL);
-      if (agx_chip_g17_m5(dev->chip) && !g17g_samples_unrolled &&
-          !nir->info.fs.uses_sample_shading &&
-          !writes_sample_mask)
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, false);
-      else if (g17g_samples_unrolled && key->nr_samples > 1 &&
-               !nir->info.fs.early_fragment_tests &&
-               !(nir->info.outputs_written & m5_zs) &&
-               !nir->info.writes_memory)
-         /* The unrolled copies' kills go into the one testing update, as on
-          * G17P, in M5's uniformly selected form (the draw's test selector
-          * is a uniform here): a kill-only update of part of a multisampled
-          * pixel loses the killed samples' previous contents. */
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
-      else
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+       * except M5's unrolled copies (below). Already-lowered sample-shaded
+       * mains must not re-run sample-mask lowering (which would duplicate
+       * forced-early tests or deferred coverage updates). */
+      if (!sample_mask_lowered) {
+         const uint64_t m5_zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+         if (agx_chip_g17_m5(dev->chip) && !g17g_samples_unrolled &&
+             !nir->info.fs.uses_sample_shading &&
+             !writes_sample_mask)
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, false);
+         else if (g17g_samples_unrolled && key->nr_samples > 1 &&
+                  !nir->info.fs.early_fragment_tests &&
+                  !(nir->info.outputs_written & m5_zs) &&
+                  !nir->info.writes_memory)
+            /* The unrolled copies' kills go into the one testing update, as on
+             * G17P, in M5's uniformly selected form (the draw's test selector
+             * is a uniform here): a kill-only update of part of a multisampled
+             * pixel loses the killed samples' previous contents. */
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
+         else if (agx_chip_native_agx3(dev->chip) &&
+                  !nir->info.fs.uses_sample_shading)
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+         else
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+      }
+      NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, dev->chip);
       if (dev->chip == AGX_CHIP_G18G &&
           (key->nr_samples == 2 || key->nr_samples == 4) &&
           !nir->info.fs.early_fragment_tests) {
@@ -6640,7 +6652,11 @@ agx_update_fs(struct agx_batch *batch)
 
       .prolog.fs.api_sample_mask =
          (msaa && nr_samples > 1 && sample_mask != BITFIELD_MASK(nr_samples) &&
-          !defer_api_sample_mask)
+          !defer_api_sample_mask &&
+          (!(agx_chip_native_agx3(dev->chip) ||
+             (agx_chip_hal300_path(dev->chip) &&
+              !ctx->fs->epilog_key.sample_shading)) ||
+           !nontrivial_force_early))
             ? sample_mask
             : 0xff,
 
@@ -6717,13 +6733,16 @@ agx_update_fs(struct agx_batch *batch)
        ctx->fs->so && !ctx->fs->so->info.writes_memory)
       link_key.nr_samples_shaded = 0;
 
-   /* A depth-only sample-shaded G18 main already contains its statically
-    * unrolled depth stores. Keep write_z in the compiled shader's state
-    * metadata for PPP, but do not link another store from unused exports. */
-   if (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4) &&
+   /* A depth-only sample-shaded native AGX3 or G18 main already contains its
+    * statically unrolled depth/stencil stores. Keep write_z/write_s in the
+    * compiled shader's state metadata for PPP, but do not link another store
+    * from unused exports. */
+   if (((agx_chip_native_agx3(dev->chip) && nr_samples > 1) ||
+        (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4))) &&
        ctx->fs->so && ctx->fs->so->info.uses_sample_shading &&
        !ctx->fs->epilog_key.sample_shading &&
-       ctx->fs->b.info.writes_sample_mask && ctx->fs->epilog_key.write_z) {
+       ctx->fs->b.info.writes_sample_mask &&
+       (ctx->fs->epilog_key.write_z || ctx->fs->epilog_key.write_s)) {
       link_key.epilog.fs.link.write_z = false;
       link_key.epilog.fs.link.write_s = false;
       link_key.epilog.fs.link.already_ran_zs = true;
