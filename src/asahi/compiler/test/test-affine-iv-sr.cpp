@@ -1361,3 +1361,114 @@ TEST(AffineIvSr, Step5DerivedIvPrioritizesHigherTapOps)
    ralloc_free(b.shader);
 }
 
+/* Inside a loop versioned for uniform-guardable IV A, a second IV C whose
+ * runtime scale is NOT guarded (here a Z-bias IV full-replaced in Step 3 whose
+ * resulting IV u_z is then re-analyzed with divergent scale_c and full-replaced
+ * in Step 4 via candidate_can_full_replace_uncond) must NOT trigger frcp-based
+ * step recovery for u_z's divergent step. */
+TEST(AffineIvSr, StepRecoverySkipsUnguardedIvInVersionedLoop)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "unguarded_step_rec");
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *init_a = nir_u2f32(&b, nir_channel(&b, lid, 0));
+   nir_def *init_c = nir_u2f32(&b, nir_channel(&b, lid, 1));
+   nir_def *da = nir_fadd(&b, init_a, nir_imm_float(&b, 0.25f));
+   nir_def *dc = nir_fadd(&b, init_c, nir_imm_float(&b, 0.5f));
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *scale_a = nir_load_preamble(&b, 1, 32, .base = 4);
+   /* Divergent runtime scale for C's second stage: not Z-bias, not proven pos,
+    * not uniform. */
+   nir_def *scale_c = nir_u2f32(&b, nir_channel(&b, lid, 2));
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *header = nir_loop_first_block(loop);
+
+   nir_phi_instr *a_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&a_phi->instr, &a_phi->def, 1, 32);
+   nir_phi_instr_add_src(a_phi, pre, init_a);
+   nir_def *a = &a_phi->def;
+
+   nir_phi_instr *c_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&c_phi->instr, &c_phi->def, 1, 32);
+   nir_phi_instr_add_src(c_phi, pre, init_c);
+   nir_def *c = &c_phi->def;
+
+   /* 4 taps on A (uniform guardable scale -> creates version_if in Step 4). */
+   nir_def *ua0 = nir_fmul(&b, a, scale_a);
+   nir_def *ua1 = nir_fmul(&b, nir_fadd(&b, a, da), scale_a);
+   nir_def *ua2 = nir_fmul(&b, nir_ffma(&b, da, nir_imm_float(&b, 2.0f), a), scale_a);
+   nir_def *ua3 = nir_fmul(&b, nir_ffma(&b, da, nir_imm_float(&b, 3.0f), a), scale_a);
+
+   /* Z-bias taps on C (full-replaced in Step 3 into u_z with step du_z = -dc),
+    * then scaled by divergent unguarded scale_c (re-analyzed for Step 4). */
+   nir_def *zb0 = nir_fadd(&b, nir_imm_float(&b, 1.0f), nir_fneg(&b, c));
+   nir_def *zb1 = nir_fadd(&b, nir_imm_float(&b, 1.0f),
+                           nir_fneg(&b, nir_fadd(&b, c, dc)));
+   nir_def *zb2 = nir_fadd(&b, nir_imm_float(&b, 1.0f),
+                           nir_fneg(&b, nir_ffma(&b, dc, nir_imm_float(&b, 2.0f), c)));
+   nir_def *zb3 = nir_fadd(&b, nir_imm_float(&b, 1.0f),
+                           nir_fneg(&b, nir_ffma(&b, dc, nir_imm_float(&b, 3.0f), c)));
+   nir_def *uc0 = nir_fmul(&b, zb0, scale_c);
+   nir_def *uc1 = nir_fmul(&b, zb1, scale_c);
+   nir_def *uc2 = nir_fmul(&b, zb2, scale_c);
+   nir_def *uc3 = nir_fmul(&b, zb3, scale_c);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, ua0, ua1), nir_fadd(&b, ua2, ua3));
+   sum = nir_fadd(&b, sum, nir_fadd(&b, nir_fadd(&b, uc0, uc1), nir_fadd(&b, uc2, uc3)));
+   nir_store_global(&b, sum, ptr, .align_mul = 4);
+
+   nir_def *a_next = nir_ffma(&b, da, nir_imm_float(&b, 4.0f), a);
+   nir_def *c_next = nir_ffma(&b, dc, nir_imm_float(&b, 4.0f), c);
+
+   nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 16.0f), sum));
+   nir_store_global(&b, a, ptr, .align_mul = 4);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr_add_src(a_phi, latch, a_next);
+   nir_phi_instr_add_src(c_phi, latch, c_next);
+   nir_instr_insert(nir_before_block(header), &a_phi->instr);
+   nir_instr_insert(nir_before_block(header), &c_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   /* Post-loop use of dc: Step 3 rewrites this to fneg(du_z), giving u_z's
+    * divergent step du_z a post-loop use when Step 4 transforms u_z. */
+   nir_store_global(&b, dc, ptr, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before unguarded step recovery");
+   EXPECT_TRUE(agx_nir_opt_affine_iv_sr(b.shader));
+   clean_nir(b.shader);
+
+   nir_if *ver = find_first_if(b.shader);
+   ASSERT_NE(ver, nullptr);
+
+   nir_loop *fast_loop = find_first_loop_in_list(&ver->then_list);
+   ASSERT_NE(fast_loop, nullptr);
+   /* Both A and re-analyzed u_z are full-replaced inside the versioned loop
+    * (only 1 fmul remains inside fast_loop: break-block recovery of A). */
+   EXPECT_EQ(count_loop_alu(fast_loop, nir_op_fmul), 1u);
+
+   /* frcp must only be emitted for guarded scale_a, never for unguarded scale_c. */
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   unsigned frcp_on_scale_c = 0;
+   unsigned frcp_total = 0;
+   nir_foreach_block(blk, impl) {
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_alu &&
+             nir_instr_as_alu(instr)->op == nir_op_frcp) {
+            frcp_total++;
+            if (nir_instr_as_alu(instr)->src[0].src.ssa == scale_c)
+               frcp_on_scale_c++;
+         }
+      }
+   }
+   EXPECT_EQ(frcp_on_scale_c, 0u);
+   EXPECT_EQ(frcp_total, 1u);
+
+   ralloc_free(b.shader);
+}
+

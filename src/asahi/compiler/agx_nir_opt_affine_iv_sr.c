@@ -1780,10 +1780,12 @@ apply_iv_transform(nir_builder *b, const struct iv_candidate *c, nir_loop *loop,
       /* Recover original divergent step `dz = du * inv_scale` at loop exit(s)
        * when `dz` is no longer needed in the loop body, killing `dz` across
        * the loop. Only safe when `scale` is invertible (Z-bias, statically
-       * proven positive, or dynamically guarded by `version_if`). */
+       * proven positive, or this candidate's scale is dynamically guarded by
+       * `version_if`). */
       bool step_has_post_use = false;
       bool step_has_break_use = false;
-      if ((c->is_z_bias || c->scale_proven_pos || version_if != NULL) &&
+      if ((c->is_z_bias || c->scale_proven_pos ||
+           (version_if != NULL && c->scale_uniform_guardable)) &&
           can_recover_step_after_loop(c->dz.def, loop, pre, header, succ,
                                       version_if, after_if, &step_has_post_use,
                                       &step_has_break_use)) {
