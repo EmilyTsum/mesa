@@ -48,21 +48,6 @@ hk_enumerate_physical_devices_win(struct vk_instance *_instance)
    struct vk_physical_device *pdevice;
    VkResult result;
 
-   /*
-    * The g18win render node first. Where it opens it is the GPU, and the
-    * WDDM adapter of the same machine is not an AGX D3DKMT adapter, so the
-    * walk below is skipped.
-    */
-   if (path == NULL) {
-      result = hk_create_g18_physical_device(_instance, &pdevice);
-      if (result == VK_SUCCESS) {
-         list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
-         return VK_SUCCESS;
-      }
-      if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
-         return result;
-   }
-
    if (path != NULL) {
       /*
        * Legacy private-ioctl backend, for patch 0009's user-mode shim only,
@@ -83,23 +68,38 @@ hk_enumerate_physical_devices_win(struct vk_instance *_instance)
       return VK_SUCCESS;
    }
 
+   /*
+    * Prefer unified WDDM D3DKMT adapters (AppleAgxWddm.sys across G13-G18G)
+    * first so unified G18G wins automatically once installed. Only fall back
+    * to the legacy out-of-tree \\.\G18Win0 render node when D3DKMT enumerates
+    * no AGX physical devices (e.g. legacy g18wddm.sys / g18win.sys sessions).
+    */
    struct agx_kmt_luid luids[HK_MAX_D3DKMT_ADAPTERS];
    uint32_t count = 0;
 
-   if (!agx_d3dkmt_enumerate_adapters(luids, ARRAY_SIZE(luids), &count))
-      return VK_SUCCESS; /* no D3DKMT at all: no devices, not an error */
+   if (agx_d3dkmt_enumerate_adapters(luids, ARRAY_SIZE(luids), &count)) {
+      count = MIN2(count, (uint32_t)ARRAY_SIZE(luids));
 
-   count = MIN2(count, (uint32_t)ARRAY_SIZE(luids));
+      for (uint32_t i = 0; i < count; ++i) {
+         result = hk_create_win_physical_device(_instance, NULL, &luids[i],
+                                                &pdevice);
+         if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
+            continue;
+         if (result != VK_SUCCESS)
+            return result;
 
-   for (uint32_t i = 0; i < count; ++i) {
-      result = hk_create_win_physical_device(_instance, NULL, &luids[i],
-                                             &pdevice);
-      if (result == VK_ERROR_INCOMPATIBLE_DRIVER)
-         continue;
-      if (result != VK_SUCCESS)
+         list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
+      }
+   }
+
+   if (list_is_empty(&instance->vk.physical_devices.list)) {
+      result = hk_create_g18_physical_device(_instance, &pdevice);
+      if (result == VK_SUCCESS) {
+         list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
+         return VK_SUCCESS;
+      }
+      if (result != VK_ERROR_INCOMPATIBLE_DRIVER)
          return result;
-
-      list_addtail(&pdevice->link, &instance->vk.physical_devices.list);
    }
 
    return VK_SUCCESS;

@@ -1502,7 +1502,12 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    if (dev->chip == AGX_CHIP_G15G &&
-       !agx_params_native_kernel_abi_supported(&dev->params)) {
+       !agx_params_native_kernel_abi_supported(&dev->params) &&
+       !(dev->is_d3dkmt &&
+         (dev->params.features & (DRM_ASAHI_FEATURE_VM_STATUS |
+                                  DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS)) ==
+            (DRM_ASAHI_FEATURE_VM_STATUS |
+             DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS))) {
       fprintf(stderr,
               "Incompatible native AGX3 kernel contract (features %#llx); "
               "use the kernel matched to this Mesa build; see its "
