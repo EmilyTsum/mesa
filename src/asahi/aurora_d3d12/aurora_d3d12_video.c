@@ -9,7 +9,6 @@
 
 #include "aurora_d3d12.h"
 
-#include <winioctl.h>
 #include <stdlib.h>
 #include <string.h>
 

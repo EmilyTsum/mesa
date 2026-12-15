@@ -2021,8 +2021,7 @@ aurora_d3d12_GetSupportedExtendedFeatureVersions(
    D3D12DDI_HDEVICE hDevice, D3D12DDI_FEATURE_0020 Feature,
    UINT32 *puVersions, UINT32 *pVersions)
 {
-   struct aurora_d3d12_device *dev =
-      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
+   (void)hDevice;
    if (!puVersions)
       return E_INVALIDARG;
    if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS) {
@@ -2059,7 +2058,7 @@ aurora_d3d12_EnableExtendedFeature(
       if (Feature == D3D12DDI_FEATURE_0043_RENDER_PASS)
          dev->adapter->enabled_render_pass_version = Version;
       else if (Feature == D3D12DDI_FEATURE_0020_VIDEO)
-         dev->adapter->enabled_video_version = Version;
+         return E_NOTIMPL;
    }
    return S_OK;
 }
