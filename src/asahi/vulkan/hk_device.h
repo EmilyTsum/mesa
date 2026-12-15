@@ -532,6 +532,11 @@ struct hk_device {
    uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
    simple_mtx_t heap_lock;
 
+   /* Leaf lock protecting submission-time compression metadata initialization
+    * tracking on hk_image (meta_init_queue / meta_init_point / pending mips). */
+   simple_mtx_t meta_init_lock;
+   bool meta_init_lock_init;
+
    struct {
       struct agx_scratch vs, fs, cs;
       simple_mtx_t lock;

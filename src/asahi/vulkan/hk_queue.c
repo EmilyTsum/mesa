@@ -3971,6 +3971,13 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
    const uint32_t cpu_read_count = util_dynarray_num_elements(
       &explicit_reads, struct agx_cpu_read_range);
 
+   const uint64_t final_point = first_chunk_point + point_count - 1;
+   for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+      hk_cmd_buffer_note_meta_init_submit(
+         dev, (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+         final_point);
+   }
+
    struct agx_primary_write_set single_writes;
    const bool single_fits =
       command_count <= max_commands_per_submit(dev) &&
@@ -4023,7 +4030,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
-               first_chunk_point + point_count - 1);
+               final_point);
+            hk_cmd_buffer_forget_meta_init_submit(
+               dev, (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+               final_point);
          }
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query

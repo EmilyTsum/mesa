@@ -46,6 +46,7 @@
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "hk_queue.h"
+#include "hk_syncobj.h"
 #include "libagx_shaders.h"
 
 #include "c11/threads.h"
@@ -490,6 +491,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
       _mesa_set_destroy(cmd->m5_pushed_images, NULL);
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->oq_ends);
+   util_dynarray_fini(&cmd->meta_inits);
    hk_release_oq_segments(cmd);
    util_dynarray_fini(&cmd->oq_segments);
    util_dynarray_fini(&cmd->oq_merges);
@@ -531,6 +533,7 @@ hk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->alias_sites = UTIL_DYNARRAY_INIT;
    cmd->sparse_sites = UTIL_DYNARRAY_INIT;
    cmd->meta_push_saves = UTIL_DYNARRAY_INIT;
+   cmd->meta_inits = UTIL_DYNARRAY_INIT;
    list_inithead(&cmd->alias_link);
 
    cmd->vk.dynamic_graphics_state.vi = &cmd->state.gfx._dynamic_vi;
@@ -646,6 +649,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (cmd->m5_pushed_images)
       _mesa_set_clear(cmd->m5_pushed_images, NULL);
    util_dynarray_clear(&cmd->oq_ends);
+   util_dynarray_clear(&cmd->meta_inits);
    util_dynarray_clear(&cmd->soft_stamps);
    hk_release_oq_segments(cmd);
 
@@ -2141,6 +2145,245 @@ hk_image_range_has_compressed_level(const struct hk_image *image,
  *     instead of forcing every ZERO_INITIALIZED_EXT image uncompressed.
  *
  * Of an ownership transfer, only the acquire initializes (*acquire). */
+static inline uint32_t
+hk_image_range_mip_mask(const struct hk_image *image,
+                        const VkImageSubresourceRange *range)
+{
+   const uint32_t level_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   if (level_count == 0u || range->baseMipLevel >= 32u ||
+       level_count > 32u - range->baseMipLevel)
+      return 0u;
+   uint32_t mask = 0;
+   for (uint32_t l = 0; l < level_count; ++l)
+      mask |= (1u << (range->baseMipLevel + l));
+   return mask;
+}
+
+static bool
+hk_image_meta_init_is_covered(const struct hk_cmd_buffer *cmd,
+                              struct hk_image *image,
+                              const VkImageSubresourceRange *range)
+{
+   if ((image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+       image->vk.external_handle_types != 0)
+      return false;
+
+   const uint32_t mip_mask = hk_image_range_mip_mask(image, range);
+   if (mip_mask == 0u)
+      return false;
+
+   unsigned first_plane, last_plane;
+   hk_image_range_planes(image, range, &first_plane, &last_plane);
+
+   uint32_t cb_mips[3] = {0, 0, 0};
+   if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      util_dynarray_foreach(&cmd->meta_inits, struct hk_cmd_meta_init, e) {
+         if (e->image == image) {
+            cb_mips[0] = e->mips[0];
+            cb_mips[1] = e->mips[1];
+            cb_mips[2] = e->mips[2];
+            break;
+         }
+      }
+   }
+
+   bool all_covered = true;
+   for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+      if (!image->planes[plane].layout.compressed)
+         continue;
+      const uint32_t done =
+         __atomic_load_n(&image->meta_init_done_mips[plane], __ATOMIC_ACQUIRE);
+      if (((done | cb_mips[plane]) & mip_mask) != mip_mask) {
+         all_covered = false;
+         break;
+      }
+   }
+   if (all_covered)
+      return true;
+
+   struct hk_device *dev = hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
+   if (!dev->meta_init_lock_init)
+      return false;
+
+   /* If an earlier submission initialized this image's metadata, check
+    * non-blockingly whether that queue timeline point has completed on the GPU
+    * and promote it into meta_init_done_mips. */
+   struct hk_queue *pending_q = NULL;
+   uint64_t pending_pt = 0;
+   simple_mtx_lock(&dev->meta_init_lock);
+   pending_q = image->meta_init_queue;
+   pending_pt = image->meta_init_point;
+   simple_mtx_unlock(&dev->meta_init_lock);
+
+   if (!pending_q || pending_pt == 0u)
+      return false;
+
+   uint64_t reached = p_atomic_read(&pending_q->drm.signalled_value);
+   if (reached < pending_pt && pending_q->drm.syncobj) {
+      uint64_t queried = 0;
+      if (hk_syncobj_query(dev, &pending_q->drm.syncobj, &queried, 1,
+                           HK_SYNCOBJ_QUERY_NO_FLUSH) == 0 &&
+          queried > reached) {
+         hk_queue_note_signalled(pending_q, queried);
+         reached = queried;
+      }
+   }
+   if (reached < pending_pt)
+      return false;
+
+   simple_mtx_lock(&dev->meta_init_lock);
+   if (image->meta_init_queue == pending_q &&
+       image->meta_init_point == pending_pt) {
+      for (unsigned p = 0; p < 3; ++p) {
+         if (image->meta_init_pending_mips[p]) {
+            __atomic_fetch_or(&image->meta_init_done_mips[p],
+                              image->meta_init_pending_mips[p],
+                              __ATOMIC_RELEASE);
+            image->meta_init_pending_mips[p] = 0;
+         }
+      }
+      image->meta_init_queue = NULL;
+      image->meta_init_point = 0;
+   }
+   simple_mtx_unlock(&dev->meta_init_lock);
+
+   for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+      if (!image->planes[plane].layout.compressed)
+         continue;
+      const uint32_t done =
+         __atomic_load_n(&image->meta_init_done_mips[plane], __ATOMIC_ACQUIRE);
+      if (((done | cb_mips[plane]) & mip_mask) != mip_mask)
+         return false;
+   }
+   return true;
+}
+
+static void
+hk_cmd_buffer_record_meta_init(struct hk_cmd_buffer *cmd,
+                               struct hk_image *image,
+                               const VkImageSubresourceRange *range)
+{
+   if (!hk_cmd_buffer_device(cmd)->meta_init_lock_init ||
+       cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+       image->vk.external_handle_types != 0 ||
+       range->baseArrayLayer != 0u ||
+       vk_image_subresource_layer_count(&image->vk, range) <
+          image->vk.array_layers)
+      return;
+
+   const uint32_t mip_mask = hk_image_range_mip_mask(image, range);
+   if (mip_mask == 0u)
+      return;
+
+   unsigned first_plane, last_plane;
+   hk_image_range_planes(image, range, &first_plane, &last_plane);
+
+   uint32_t add_mips[3] = {0, 0, 0};
+   bool any = false;
+   for (unsigned plane = first_plane; plane <= last_plane; ++plane) {
+      if (!image->planes[plane].layout.compressed)
+         continue;
+      add_mips[plane] = mip_mask;
+      any = true;
+   }
+   if (!any)
+      return;
+
+   util_dynarray_foreach(&cmd->meta_inits, struct hk_cmd_meta_init, e) {
+      if (e->image == image) {
+         e->mips[0] |= add_mips[0];
+         e->mips[1] |= add_mips[1];
+         e->mips[2] |= add_mips[2];
+         return;
+      }
+   }
+
+   struct hk_cmd_meta_init *slot =
+      util_dynarray_grow(&cmd->meta_inits, struct hk_cmd_meta_init, 1);
+   if (slot) {
+      slot->image = image;
+      slot->mips[0] = add_mips[0];
+      slot->mips[1] = add_mips[1];
+      slot->mips[2] = add_mips[2];
+   }
+}
+
+void
+hk_cmd_buffer_note_meta_init_submit(struct hk_device *dev,
+                                    struct hk_cmd_buffer *cmd,
+                                    struct hk_queue *queue, uint64_t point)
+{
+   if (!dev->meta_init_lock_init || !queue || point == 0u ||
+       !util_dynarray_num_elements(&cmd->meta_inits, struct hk_cmd_meta_init))
+      return;
+
+   const uint64_t q_reached = p_atomic_read(&queue->drm.signalled_value);
+   simple_mtx_lock(&dev->meta_init_lock);
+   util_dynarray_foreach(&cmd->meta_inits, struct hk_cmd_meta_init, e) {
+      struct hk_image *image = e->image;
+      if (image->meta_init_queue != NULL && image->meta_init_point != 0u) {
+         const uint64_t reached =
+            image->meta_init_queue == queue
+               ? q_reached
+               : p_atomic_read(&image->meta_init_queue->drm.signalled_value);
+         if (reached >= image->meta_init_point) {
+            for (unsigned p = 0; p < 3; ++p) {
+               if (image->meta_init_pending_mips[p]) {
+                  __atomic_fetch_or(&image->meta_init_done_mips[p],
+                                    image->meta_init_pending_mips[p],
+                                    __ATOMIC_RELEASE);
+                  image->meta_init_pending_mips[p] = 0;
+               }
+            }
+            image->meta_init_queue = NULL;
+            image->meta_init_point = 0;
+         }
+      }
+      if (image->meta_init_queue == NULL) {
+         uint32_t newly_pending[3] = {0, 0, 0};
+         bool any_new = false;
+         for (unsigned p = 0; p < 3; ++p) {
+            const uint32_t done = __atomic_load_n(
+               &image->meta_init_done_mips[p], __ATOMIC_RELAXED);
+            newly_pending[p] = e->mips[p] & ~done;
+            if (newly_pending[p])
+               any_new = true;
+         }
+         if (any_new) {
+            image->meta_init_queue = queue;
+            image->meta_init_point = point;
+            for (unsigned p = 0; p < 3; ++p)
+               image->meta_init_pending_mips[p] = newly_pending[p];
+         }
+      }
+   }
+   simple_mtx_unlock(&dev->meta_init_lock);
+}
+
+void
+hk_cmd_buffer_forget_meta_init_submit(struct hk_device *dev,
+                                      struct hk_cmd_buffer *cmd,
+                                      struct hk_queue *queue, uint64_t point)
+{
+   if (!dev->meta_init_lock_init || !queue || point == 0u ||
+       !util_dynarray_num_elements(&cmd->meta_inits, struct hk_cmd_meta_init))
+      return;
+
+   simple_mtx_lock(&dev->meta_init_lock);
+   util_dynarray_foreach(&cmd->meta_inits, struct hk_cmd_meta_init, e) {
+      struct hk_image *image = e->image;
+      if (image->meta_init_queue == queue && image->meta_init_point == point) {
+         image->meta_init_queue = NULL;
+         image->meta_init_point = 0;
+         for (unsigned p = 0; p < 3; ++p)
+            image->meta_init_pending_mips[p] = 0;
+      }
+   }
+   simple_mtx_unlock(&dev->meta_init_lock);
+}
+
 static bool
 brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
                                 const VkImageMemoryBarrier2 *bar,
@@ -2161,12 +2404,16 @@ brl_barrier_needs_metadata_init(const struct hk_cmd_buffer *cmd,
          needs_init = true;
       } else if (!hk_chip_zeroed_compression_reads_zero(chip) &&
                  hk_image_range_has_compressed_level(image,
-                                                     &bar->subresourceRange)) {
+                                                     &bar->subresourceRange) &&
+                 !hk_image_meta_init_is_covered(cmd, image,
+                                                &bar->subresourceRange)) {
          /* On Gen9/HAL200 (e.g. G15S M3 Pro) and AGX2, zeroed or recycled BO
           * compression metadata bytes (0x00 or stale) do NOT decode as solid
           * zero or uncompressed; partial/scissored draws and texture atlas
           * uploads after UNDEFINED -> * transitions read corrupted tiles
-          * unless compressed metadata is initialized to valid solid-zero state. */
+          * unless compressed metadata has been initialized to valid state and
+          * that initialization has completed on the GPU (or earlier in this
+          * primary command buffer). */
          needs_init = true;
       }
    } else if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT &&
@@ -2287,6 +2534,7 @@ brl_discard_init_record(struct hk_cmd_buffer *cmd,
                         &bar->subresourceRange, true);
       } else {
          hk_init_zero_compressed_image(cmd, image, &bar->subresourceRange);
+         hk_cmd_buffer_record_meta_init(cmd, image, &bar->subresourceRange);
       }
       if (dev->dev.primary_write_contract)
          hk_sync_xfer_end(cmd);

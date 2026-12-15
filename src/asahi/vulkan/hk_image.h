@@ -112,6 +112,8 @@ struct hk_image_capture {
    uint64_t sparse_map_va[3];
 };
 
+struct hk_queue;
+
 struct hk_image {
    struct vk_image vk;
 
@@ -135,6 +137,15 @@ struct hk_image {
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
    struct agx_bo *ax03_shadow;
+
+   /* Per-plane bitmask of mip levels whose compression metadata initialization
+    * has completed on the GPU (published only after the initializing queue's
+    * timeline reaches meta_init_point, never at command-buffer record time). */
+   uint32_t meta_init_done_mips[3];
+   /* Submission-time pending init state protected by dev->meta_init_lock. */
+   struct hk_queue *meta_init_queue;
+   uint64_t meta_init_point;
+   uint32_t meta_init_pending_mips[3];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

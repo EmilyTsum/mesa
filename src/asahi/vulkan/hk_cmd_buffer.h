@@ -3658,6 +3658,12 @@ struct hk_cmd_buffer {
    /* struct hk_oq_end for every occlusion query this command buffer ends. */
    struct util_dynarray oq_ends;
 
+   /* struct hk_cmd_meta_init for every non-aliased full-layer compressed
+    * image whose metadata this primary command buffer initialized. Published
+    * to hk_image only at queue submit time (and skipped only after GPU
+    * completion), never at record time. */
+   struct util_dynarray meta_inits;
+
    /* Segment counters this command buffer owns (uint16_t), and the additions
     * not yet recorded (uint32_t, destination | source << 16). */
    struct util_dynarray oq_segments;
@@ -6241,6 +6247,20 @@ VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                                  uint64_t size_B,
                                  VkAddressCommandFlagsKHR flags,
                                  uint64_t *offset_B);
+
+struct hk_cmd_meta_init {
+   struct hk_image *image;
+   uint32_t mips[3];
+};
+
+void hk_cmd_buffer_note_meta_init_submit(struct hk_device *dev,
+                                         struct hk_cmd_buffer *cmd,
+                                         struct hk_queue *queue,
+                                         uint64_t point);
+void hk_cmd_buffer_forget_meta_init_submit(struct hk_device *dev,
+                                           struct hk_cmd_buffer *cmd,
+                                           struct hk_queue *queue,
+                                           uint64_t point);
 
 /* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
  * hk_cmd_buffer.c. */

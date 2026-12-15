@@ -414,6 +414,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
+   /* Aurora runtime resources (D3D12) perform incremental subresource uploads
+    * and scissored draws on WDDM ALLOWNOTZEROED memory without UNDEFINED
+    * layout transitions; keep them plain tiled across both AGX2 and AGX3. */
+   vk_foreach_struct_const(sType, ext, pNext) {
+      if (sType == HK_AURORA_RUNTIME_RESOURCE_STYPE) {
+         perf_debug_dev(dev, "No compression: Aurora runtime resource");
+         return false;
+      }
+   }
+
    /* A compute-only device has no graphics queue and the kernel refuses
     * render commands. On AGX3, compressed layouts fall back to graphics meta
     * render passes for image copies and unsupported buffer uploads, and

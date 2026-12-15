@@ -2536,29 +2536,6 @@ d3dkmt_v6_cpu_read_pages(const struct agx_cpu_read_range *r, uint32_t n)
 }
 
 static bool
-d3dkmt_try_add_nonprimary_read(const struct agxw_va_layout *layout,
-                               struct agxw_submit_read_range *ranges,
-                               uint32_t *count, uint64_t *read_pages,
-                               uint64_t gpu_va, uint64_t length)
-{
-   if (length == 0 || gpu_va > UINT64_MAX - length ||
-       !agxw_va_layout_range_is_user(layout, gpu_va, length))
-      return false;
-   const uint64_t rpages = d3dkmt_range_pages(gpu_va, length);
-   if (*read_pages + rpages > AGXW_MAX_PRIMARY_WRITE_PAGES)
-      return false;
-   const uint64_t before_pages = *read_pages;
-   if (agx_d3dkmt_read_range_add_layout(
-          layout, ranges, count, AGXW_MAX_READ_RANGES_PER_SUBMIT,
-          gpu_va, length) != AGX_D3DKMT_OK)
-      return false;
-   *read_pages = d3dkmt_v6_pages(ranges, *count);
-   if (*read_pages < before_pages)
-      *read_pages = before_pages;
-   return true;
-}
-
-static bool
 d3dkmt_tracked_read_insert(const struct agxw_va_layout *layout,
                            struct agxw_submit_read_range *ranges,
                            struct d3dkmt_read_bo_bounds *range_bo,
@@ -3746,10 +3723,13 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      continue;
                   wb_tracked = true;
                }
-               if (d3dkmt_try_add_nonprimary_read(
-                      &ws->policy.layout, ranges, &count, &read_pages,
+               if (d3dkmt_tracked_read_add(
+                      &ws->policy.layout, ranges, range_bo, &count, &read_pages,
                       ws->cached_mappable_wb[i].gpu_va,
-                      ws->cached_mappable_wb[i].length)) {
+                      ws->cached_mappable_wb[i].length,
+                      ws->cached_mappable_wb[i].gpu_va,
+                      ws->cached_mappable_wb[i].gpu_va +
+                         ws->cached_mappable_wb[i].length)) {
                   if (wb_tracked && wb_syncs != NULL && wb_sync_count != NULL &&
                       *wb_sync_count < wb_sync_cap) {
                      wb_syncs[*wb_sync_count].handle = handle;
@@ -3768,10 +3748,13 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                wc_total_pages += d3dkmt_range_pages(
                   ws->cached_mappable_wc[i].gpu_va,
                   ws->cached_mappable_wc[i].length);
-               if (d3dkmt_try_add_nonprimary_read(
-                      &ws->policy.layout, ranges, &count, &read_pages,
+               if (d3dkmt_tracked_read_add(
+                      &ws->policy.layout, ranges, range_bo, &count, &read_pages,
                       ws->cached_mappable_wc[i].gpu_va,
-                      ws->cached_mappable_wc[i].length))
+                      ws->cached_mappable_wc[i].length,
+                      ws->cached_mappable_wc[i].gpu_va,
+                      ws->cached_mappable_wc[i].gpu_va +
+                         ws->cached_mappable_wc[i].length))
                   named++;
                else
                   dropped_wc++;
@@ -3806,9 +3789,10 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
                      wc_total_count++;
                      wc_total_pages += d3dkmt_range_pages(bo->va->addr, bo->size);
                   }
-                  if (d3dkmt_try_add_nonprimary_read(
-                         &ws->policy.layout, ranges, &count, &read_pages,
-                         bo->va->addr, bo->size)) {
+                  if (d3dkmt_tracked_read_add(
+                         &ws->policy.layout, ranges, range_bo, &count,
+                         &read_pages, bo->va->addr, bo->size, bo->va->addr,
+                         bo->va->addr + bo->size)) {
                      if (wb_tracked && wb_syncs != NULL &&
                          wb_sync_count != NULL && *wb_sync_count < wb_sync_cap) {
                         wb_syncs[*wb_sync_count].handle = handle;

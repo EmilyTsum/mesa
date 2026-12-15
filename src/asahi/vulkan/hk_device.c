@@ -1628,6 +1628,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
    simple_mtx_init(&dev->heap_lock, mtx_plain);
+   simple_mtx_init(&dev->meta_init_lock, mtx_plain);
+   dev->meta_init_lock_init = true;
    u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
@@ -1810,6 +1812,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
    simple_mtx_destroy(&dev->heap_lock);
+   if (dev->meta_init_lock_init) {
+      simple_mtx_destroy(&dev->meta_init_lock);
+      dev->meta_init_lock_init = false;
+   }
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    hk_finish_vm_status_mirror(dev);
