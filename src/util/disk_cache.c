@@ -102,14 +102,108 @@ win_create_shared_dir_sd(void)
       (pfn_convert_sddl_t)(void *)GetProcAddress(adv, "ConvertStringSecurityDescriptorToSecurityDescriptorW");
    if (!conv)
       return NULL;
-   /* Grant SYSTEM, Administrators, Authenticated Users, and ALL APPLICATION
-    * PACKAGES (AppContainer/UWP/WinUI 3) inherited full access so sandboxed
-    * apps share the pre-warmed ProgramData shader cache with DWM. */
+   /* Grant SYSTEM, Administrators, Authenticated Users, ALL APPLICATION
+    * PACKAGES (AC / UWP / WinUI 3), and ALL RESTRICTED APPLICATION PACKAGES
+    * (LPAC / Chromium / Edge GPU sandbox) inherited full access so sandboxed
+    * processes share the ProgramData shader cache with DWM. */
    PSECURITY_DESCRIPTOR sd = NULL;
-   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)",
+   if (!conv(L"D:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;AU)(A;OICI;FA;;;AC)(A;OICI;FA;;;S-1-15-2-2)",
              1 /* SDDL_REVISION_1 */, &sd, NULL))
       return NULL;
    return sd;
+}
+
+static void
+win_apply_shared_dir_dacl(const WCHAR *dir, PSECURITY_DESCRIPTOR sd)
+{
+   if (!dir || !sd)
+      return;
+   typedef BOOL (WINAPI *pfn_get_sd_dacl_t)(PSECURITY_DESCRIPTOR, LPBOOL, PACL *, LPBOOL);
+   typedef BOOL (WINAPI *pfn_str_to_sid_t)(LPCWSTR, PSID *);
+   typedef DWORD (WINAPI *pfn_get_named_sec_t)(LPCWSTR, DWORD, SECURITY_INFORMATION, PSID *, PSID *, PACL *, PACL *, PSECURITY_DESCRIPTOR *);
+   typedef DWORD (WINAPI *pfn_set_named_sec_t)(LPWSTR, DWORD, SECURITY_INFORMATION, PSID, PSID, PACL, PACL);
+   typedef BOOL (WINAPI *pfn_get_acl_info_t)(PACL, LPVOID, DWORD, ACL_INFORMATION_CLASS);
+   typedef BOOL (WINAPI *pfn_get_ace_t)(PACL, DWORD, LPVOID *);
+   typedef BOOL (WINAPI *pfn_equal_sid_t)(PSID, PSID);
+
+   HMODULE adv = GetModuleHandleW(L"advapi32.dll");
+   if (!adv)
+      adv = LoadLibraryW(L"advapi32.dll");
+   if (!adv)
+      return;
+
+   pfn_get_sd_dacl_t get_sd_dacl =
+      (pfn_get_sd_dacl_t)(void *)GetProcAddress(adv, "GetSecurityDescriptorDacl");
+   pfn_set_named_sec_t set_named =
+      (pfn_set_named_sec_t)(void *)GetProcAddress(adv, "SetNamedSecurityInfoW");
+   if (!get_sd_dacl || !set_named)
+      return;
+
+   /* Avoid re-walking the cache tree on every launch when the leaf directory's
+    * DACL already carries an inheritable LPAC (S-1-15-2-2) allow ACE. */
+   pfn_get_named_sec_t get_named =
+      (pfn_get_named_sec_t)(void *)GetProcAddress(adv, "GetNamedSecurityInfoW");
+   pfn_str_to_sid_t str_to_sid =
+      (pfn_str_to_sid_t)(void *)GetProcAddress(adv, "ConvertStringSidToSidW");
+   pfn_get_acl_info_t get_acl_info =
+      (pfn_get_acl_info_t)(void *)GetProcAddress(adv, "GetAclInformation");
+   pfn_get_ace_t get_ace =
+      (pfn_get_ace_t)(void *)GetProcAddress(adv, "GetAce");
+   pfn_equal_sid_t equal_sid =
+      (pfn_equal_sid_t)(void *)GetProcAddress(adv, "EqualSid");
+
+   if (get_named && str_to_sid && get_acl_info && get_ace && equal_sid) {
+      PSID lpac_sid = NULL;
+      if (str_to_sid(L"S-1-15-2-2", &lpac_sid) && lpac_sid) {
+         PACL cur_dacl = NULL;
+         PSECURITY_DESCRIPTOR cur_sd = NULL;
+         bool has_lpac = false;
+         if (get_named(dir, 1 /* SE_FILE_OBJECT */, DACL_SECURITY_INFORMATION,
+                       NULL, NULL, &cur_dacl, NULL, &cur_sd) == ERROR_SUCCESS &&
+             cur_dacl) {
+            ACL_SIZE_INFORMATION info;
+            if (get_acl_info(cur_dacl, &info, sizeof(info), AclSizeInformation)) {
+               for (DWORD i = 0; i < info.AceCount; ++i) {
+                  LPVOID ace = NULL;
+                  if (!get_ace(cur_dacl, i, &ace) || !ace)
+                     continue;
+                  ACE_HEADER *hdr = (ACE_HEADER *)ace;
+                  if (hdr->AceType == ACCESS_ALLOWED_ACE_TYPE &&
+                      (hdr->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) ==
+                         (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) {
+                     ACCESS_ALLOWED_ACE *allow = (ACCESS_ALLOWED_ACE *)ace;
+                     if (equal_sid((PSID)&allow->SidStart, lpac_sid)) {
+                        has_lpac = true;
+                        break;
+                     }
+                  }
+               }
+            }
+         }
+         if (cur_sd)
+            LocalFree(cur_sd);
+         LocalFree(lpac_sid);
+         if (has_lpac)
+            return;
+      }
+   }
+
+   BOOL dacl_present = FALSE;
+   BOOL dacl_defaulted = FALSE;
+   PACL new_dacl = NULL;
+   if (!get_sd_dacl(sd, &dacl_present, &new_dacl, &dacl_defaulted) ||
+       !dacl_present || !new_dacl)
+      return;
+
+   WCHAR mut_dir[MAX_PATH];
+   size_t len = wcslen(dir);
+   if (len == 0 || len >= MAX_PATH)
+      return;
+   memcpy(mut_dir, dir, (len + 1) * sizeof(WCHAR));
+   /* SetNamedSecurityInfoW propagates inheritable (OICI) ACEs to existing
+    * child 00..ff bucket directories and cache files on upgraded installs. */
+   (void)set_named(mut_dir, 1 /* SE_FILE_OBJECT */, DACL_SECURITY_INFORMATION,
+                   NULL, NULL, new_dacl, NULL);
 }
 
 static bool
@@ -136,7 +230,13 @@ win_mkdir_recursive_sa(const WCHAR *dir, LPSECURITY_ATTRIBUTES sa)
    DWORD err = GetLastError();
    if (err == ERROR_ALREADY_EXISTS) {
       DWORD attr = GetFileAttributesW(tmp);
-      return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+      if ((attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+         /* Only update the leaf cache directory DACL (never parent system dirs
+          * like C:\ProgramData). */
+         if (sa && sa->lpSecurityDescriptor)
+            win_apply_shared_dir_dacl(tmp, sa->lpSecurityDescriptor);
+         return true;
+      }
    }
    return false;
 }
