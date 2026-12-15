@@ -1160,7 +1160,7 @@ static inline bool
 agx_chip_sparse_unmapped_alias_measured(enum agx_chip chip)
 {
    return agx_chip_g17p_or_m5(chip) || chip == AGX_CHIP_G16G ||
-          chip == AGX_CHIP_G15S;
+          chip == AGX_CHIP_G15S || chip == AGX_CHIP_G15C;
 }
 
 /* Whether this chip is admitted by any driver command path (AGX2, native AGX3,
