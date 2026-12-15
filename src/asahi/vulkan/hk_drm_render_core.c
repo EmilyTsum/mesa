@@ -269,24 +269,51 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       return false;
    }
 
-   struct hk_drm_attachment_set staged = {0};
-   hk_drm_attachment_set_copy(&staged, set);
-
    uint64_t start = pointer;
    uint64_t end = pointer + size;
 
-   /* Coalesce duplicate, overlapping, and adjacent image spans. Vulkan may
-    * bind depth/stencil planes or several image views into the same memory
-    * allocation, and the UAPI has a finite attachment count. */
-   for (uint32_t i = 0; i < staged.count;) {
-      const uint64_t current_start = staged.list[i].pointer;
-      const uint64_t current_size = staged.list[i].size;
+   /* Validate all existing entries up front so a corrupted entry fails
+    * atomically without mutating set->list or set->count. Also fast-exit if
+    * [start, end] is already subsumed by an existing entry and count overlaps
+    * to guarantee capacity before mutating in-place. */
+   bool subsumed = false;
+   uint32_t overlaps = 0;
+   for (uint32_t i = 0; i < set->count; ++i) {
+      const uint64_t current_start = set->list[i].pointer;
+      const uint64_t current_size = set->list[i].size;
       if (!hk_drm_attachment_span_valid(current_start, current_size)) {
          set->complete = false;
          return false;
       }
 
       const uint64_t current_end = current_start + current_size;
+      if (current_start <= start && end <= current_end) {
+         subsumed = true;
+      } else if (!(end < current_start || current_end < start)) {
+         overlaps++;
+      }
+   }
+
+   if (subsumed)
+      return true;
+
+   if (overlaps == 0) {
+      if (set->count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
+         set->complete = false;
+         return false;
+      }
+      set->list[set->count++] = (struct drm_asahi_attachment){
+         .pointer = start,
+         .size = end - start,
+      };
+      return true;
+   }
+
+   /* Coalesce duplicate, overlapping, and adjacent image spans in-place.
+    * Since overlaps >= 1, final count <= set->count <= limit is guaranteed. */
+   for (uint32_t i = 0; i < set->count;) {
+      const uint64_t current_start = set->list[i].pointer;
+      const uint64_t current_end = current_start + set->list[i].size;
       if (end < current_start || current_end < start) {
          i++;
          continue;
@@ -294,19 +321,13 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
 
       start = start < current_start ? start : current_start;
       end = end > current_end ? end : current_end;
-      staged.list[i] = staged.list[--staged.count];
+      set->list[i] = set->list[--set->count];
    }
 
-   if (staged.count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
-      set->complete = false;
-      return false;
-   }
-
-   staged.list[staged.count++] = (struct drm_asahi_attachment){
+   set->list[set->count++] = (struct drm_asahi_attachment){
       .pointer = start,
       .size = end - start,
    };
-   hk_drm_attachment_set_copy(set, &staged);
    return true;
 }
 

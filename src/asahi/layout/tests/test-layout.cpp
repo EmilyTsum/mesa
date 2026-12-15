@@ -703,6 +703,23 @@ TEST(LargeImages, ElementAndBlockOffsets64)
    const uint64_t linear_layer_base = UINT64_C(20) * linear.layer_stride_B;
    EXPECT_EQ(ail_get_linear_pixel_B(&linear, 0, 5, 7, 20),
              linear_layer_base + 7ULL * linear.linear_stride_B + 5ULL * 16);
+
+   /* Planar linear aliases (e.g. NV12 UV plane) carry a non-zero base offset
+    * in level_offsets_B[0]; ail_get_linear_pixel_B must preserve it. */
+   struct ail_layout uv_plane = {
+      .width_px = 960,
+      .height_px = 540,
+      .depth_px = 1,
+      .sample_count_sa = 1,
+      .levels = 1,
+      .tiling = AIL_TILING_LINEAR,
+      .format = PIPE_FORMAT_R8G8_UNORM,
+      .linear_stride_B = 1920,
+      .level_offsets_B = { 1920ULL * 1080ULL },
+   };
+   ail_make_miptree(&uv_plane);
+   EXPECT_EQ(ail_get_linear_pixel_B(&uv_plane, 0, 10, 3, 0),
+             1920ULL * 1080ULL + 3ULL * 1920ULL + 10ULL * 2ULL);
 }
 
 TEST(LargeImages, SparseTableSize64)

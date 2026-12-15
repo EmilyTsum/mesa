@@ -133,6 +133,7 @@ hk_cmd_buffer_release_bos(struct hk_cmd_buffer *cmd, struct agx_device *dev)
          agx_bo_unreference(dev, *bo);
       util_dynarray_clear(&cmd->large_bos);
    }
+   util_dynarray_clear(&cmd->written_large_bos);
    cmd->retained_inline_count = 0;
    if (cmd->retained_set_count) {
       memset(cmd->recent_retained_bos, 0, sizeof(cmd->recent_retained_bos));

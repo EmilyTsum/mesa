@@ -233,4 +233,20 @@ void agx_d3dkmt_bo_set_cpu_producer(struct agx_device *dev, struct agx_bo *bo,
 void agx_d3dkmt_bo_flush_cpu_producer(struct agx_device *dev,
                                       struct agx_bo *bo);
 
+/* Toggle ambient per-submit CPU->GPU read-set inclusion on an externally
+ * mapped local-import BO (e.g. D3D12 MapHeap/UnmapHeap via pfnLock2Cb).
+ * When disabling after a CPU write, pass mark_dirty_once=true to schedule a
+ * single non-explicit dirty-range sync on the next GPU submit. */
+void agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev,
+                                        struct agx_bo *bo,
+                                        bool enable,
+                                        bool mark_dirty_once);
+
+/* Toggle inclusion of a local-import BO in conservative_primaries GPU write
+ * tracking (ws->cached_writable_cpu). Pass enable=false for CPU-upload-only
+ * heaps (e.g. D3D12 UPLOAD) that are never written by the GPU. */
+void agx_d3dkmt_bo_set_conservative_write(struct agx_device *dev,
+                                          struct agx_bo *bo,
+                                          bool enable);
+
 extern const agx_device_ops_t agx_device_d3dkmt_ops;

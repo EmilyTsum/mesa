@@ -10746,6 +10746,127 @@ lower_scaled_storage(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+static nir_def *
+d3d12_clamp_r11g11b10_vec(nir_builder *b, nir_def *val)
+{
+   const unsigned bit_size = val->bit_size;
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, bit_size);
+   nir_def *inf = nir_imm_floatN_t(b, INFINITY, bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; ++c) {
+      nir_def *ch = nir_channel(b, val, c);
+      if (c < 3) {
+         nir_def *max_v =
+            nir_imm_floatN_t(b, c < 2 ? 65024.0 : 64512.0, bit_size);
+         nir_def *clamped = nir_fmin(b, nir_fmax(b, ch, zero), max_v);
+         comps[c] = nir_bcsel(b, nir_flt(b, ch, inf), clamped, ch);
+      } else {
+         comps[c] = ch;
+      }
+   }
+
+   b->fp_math_ctrl = saved_ctrl;
+   return nir_vec(b, comps, val->num_components);
+}
+
+static nir_def *
+d3d12_clamp_f16_vec(nir_builder *b, nir_def *val)
+{
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *neg_max = nir_imm_float(b, -65504.0f);
+   nir_def *pos_max = nir_imm_float(b, 65504.0f);
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
+   nir_def *res =
+      nir_bcsel(b, nir_flt(b, nir_fabs(b, val), inf), clamped, val);
+
+   b->fp_math_ctrl = saved_ctrl;
+   return res;
+}
+
+/* Direct3D 12 Spec §3.2.3.4 / §3.2.3.5 & Vulkan 1.4 §3.9.2 / §3.9.3: finite
+ * float values written to typed R11G11B10_FLOAT or R16*_FLOAT storage images
+ * clamp to max finite rather than overflowing to +Inf (while preserving
+ * genuine +Inf / -Inf / NaN; negative values to unsigned R11G11B10_FLOAT clamp
+ * to 0). Formatless float stores inspect PBE descriptor header word0 (identical
+ * Type/Channels bit positions on AGX2 and AGX3). */
+static bool
+lower_d3d12_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   const struct hk_device *dev = data;
+   if (!dev || !dev->d3d12_finite_float_clamp || b->shader->info.internal)
+      return false;
+
+   if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+      return false;
+
+   nir_def *val = intr->src[3].ssa;
+   const unsigned bit_size = val->bit_size;
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], d3d12_clamp_r11g11b10_vec(b, val));
+      return true;
+   }
+
+   if (fmt == PIPE_FORMAT_R16_FLOAT || fmt == PIPE_FORMAT_R16G16_FLOAT ||
+       fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      if (bit_size != 32)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], d3d12_clamp_f16_vec(b, val));
+      return true;
+   }
+
+   if (fmt != PIPE_FORMAT_NONE)
+      return false;
+
+   if (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+       nir_type_float)
+      return false;
+
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+   if (!handle || handle->intrinsic != nir_intrinsic_bindless_image_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *address = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
+   nir_def *header =
+      nir_load_global_constant(b, 1, 32, address, .align_mul = 4);
+   nir_def *type = nir_iand_imm(b, nir_ushr_imm(b, header, 13), 7);
+   nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, header, 6), 127);
+
+   nir_def *is_float = nir_ieq_imm(b, type, AGX_TEXTURE_TYPE_FLOAT);
+   nir_def *is_r11 =
+      nir_iand(b, is_float, nir_ieq_imm(b, channels, AGX_CHANNELS_R11G11B10));
+   nir_def *val_r11 = d3d12_clamp_r11g11b10_vec(b, val);
+
+   nir_def *res;
+   if (bit_size == 32) {
+      nir_def *is_16 = nir_ior(
+         b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
+         nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16),
+                 nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)));
+      nir_def *is_f16 = nir_iand(b, is_float, is_16);
+      nir_def *val_f16 = d3d12_clamp_f16_vec(b, val);
+      res = nir_bcsel(b, is_r11, val_r11, nir_bcsel(b, is_f16, val_f16, val));
+   } else {
+      res = nir_bcsel(b, is_r11, val_r11, val);
+   }
+
+   nir_src_rewrite(&intr->src[3], res);
+   return true;
+}
+
 /* Driver-internal shaders branch around the scaled-view texel conversion. */
 static bool
 hk_scaled_sample_guard(const nir_shader *nir)
@@ -11860,6 +11981,11 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
       !native_robust_images &&
       !hw_txf_bounds &&
       rs->images != VK_PIPELINE_ROBUSTNESS_IMAGE_BEHAVIOR_DISABLED_EXT;
+
+   if (dev->d3d12_finite_float_clamp && !nir->info.internal) {
+      NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
+               lower_d3d12_float_image_store, nir_metadata_control_flow, dev);
+   }
 
    if (agx_chip_descriptor_generation(dev->dev.chip) == 9) {
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
@@ -16681,6 +16807,8 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
    _mesa_blake3_init(&ctx);
    static const char tag[] = "hk fs sample variant v2";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   const uint8_t d3d12_clamp = dev->d3d12_finite_float_clamp ? 1u : 0u;
+   _mesa_blake3_update(&ctx, &d3d12_clamp, sizeof(d3d12_clamp));
    _mesa_blake3_update(&ctx, &samples, sizeof(samples));
    _mesa_blake3_update(&ctx, &src->key, sizeof(src->key));
    _mesa_blake3_update(&ctx, &src->flags, sizeof(src->flags));
@@ -19459,6 +19587,7 @@ hk_emulation_twin_cache_key(struct hk_device *dev,
           ? (1u << 7) : 0u);
    const uint8_t flags2 =
       (obj->mesh_source != NULL ? (1u << 0) : 0u) |
+      (dev->d3d12_finite_float_clamp ? (1u << 1) : 0u) |
       (dev->vk.enabled_features.meshShader ? (1u << 2) : 0u) |
       (dev->vk.enabled_features.depthClipControl ? (1u << 3) : 0u) |
       (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 4) : 0u) |

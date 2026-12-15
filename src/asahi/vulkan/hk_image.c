@@ -414,6 +414,16 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
    if (dev->debug & AGX_DBG_NOCOMPRESS)
       return false;
 
+   /* Aurora runtime resources (D3D12) perform incremental subresource uploads
+    * and scissored draws on WDDM ALLOWNOTZEROED memory without UNDEFINED
+    * layout transitions; keep them plain tiled across both AGX2 and AGX3. */
+   vk_foreach_struct_const(sType, ext, pNext) {
+      if (sType == HK_AURORA_RUNTIME_RESOURCE_STYPE) {
+         perf_debug_dev(dev, "No compression: Aurora runtime resource");
+         return false;
+      }
+   }
+
    /* A compute-only device has no graphics queue and the kernel refuses
     * render commands. On AGX3, compressed layouts fall back to graphics meta
     * render passes for image copies and unsupported buffer uploads, and
@@ -2532,6 +2542,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       plane->mem = mem;
       plane->bo_offset_B = bo_offset_B;
       plane->rem = mem_size_B - bo_offset_B;
+      plane->no_cpu_map_private =
+         mem->bo != NULL &&
+         (mem->bo->flags & (AGX_BO_PRIMARY | AGX_BO_SHAREABLE | AGX_BO_SHARED)) == 0 &&
+         (mem->bo->flags & AGX_BO_NO_CPU_MAP) != 0;
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2689,6 +2703,18 @@ hk_copy_memory_to_image(struct hk_device *device, struct hk_image *dst_image,
       } else {
          ail_tile(dst, (void *)src, layout, level, (size_t)src_pitch,
                   offset.x, offset.y, extent.width, extent.height);
+      }
+   }
+
+   if (layers > 0 && dst_image->planes[plane].mem &&
+       dst_image->planes[plane].mem->bo) {
+      struct agx_bo *bo = dst_image->planes[plane].mem->bo;
+      const uint64_t bo_off = dst_image->planes[plane].bo_offset_B + image_offset;
+      const uint64_t written_size =
+         (uint64_t)(layers - 1) * dst_layer_stride + level_size;
+      if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, bo_off, written_size);
+         agx_bo_mark_cpu_written(bo, bo_off, written_size);
       }
    }
 
@@ -2971,6 +2997,21 @@ hk_copy_image_to_image_cpu(struct hk_device *device, struct hk_image *src_image,
          }
 
          free(temp_tile);
+      }
+   }
+
+   if (layers_to_copy > 0 && dst_image->planes[dst_plane].mem &&
+       dst_image->planes[dst_plane].mem->bo) {
+      struct agx_bo *bo = dst_image->planes[dst_plane].mem->bo;
+      const uint64_t dst_level_size =
+         ail_get_level_size_B(dst_layout, info->dstSubresource.mipLevel);
+      const uint64_t bo_off =
+         dst_image->planes[dst_plane].bo_offset_B + dst_image_offset;
+      const uint64_t written_size =
+         (uint64_t)(layers_to_copy - 1) * dst_layer_stride + dst_level_size;
+      if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, bo_off, written_size);
+         agx_bo_mark_cpu_written(bo, bo_off, written_size);
       }
    }
 

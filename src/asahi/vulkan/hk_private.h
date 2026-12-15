@@ -77,6 +77,7 @@ enum hk_cmd_slab_class {
    HK_CMD_SLAB_VDM,
    HK_CMD_SLAB_MAIN,
    HK_CMD_SLAB_USC,
+   HK_CMD_SLAB_RO,
    HK_CMD_SLAB_IOTO,
    /* Unmapped, non-writeback slabs for GPU-written indirect command streams,
     * Ioto vertex programs, and draw-ID tables. Keeping GPU-written spans out of

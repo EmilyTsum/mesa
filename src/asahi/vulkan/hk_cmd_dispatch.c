@@ -2073,8 +2073,18 @@ hk_g17p_get_precomp_program(struct hk_cmd_buffer *cmd,
    }
 
    /* G17P Ioto resource loads operate on whole dwords. Packed argument
-    * structs may end in a 16-bit member, so zero the unused padding half. */
-   struct agx_ptr uploaded = hk_pool_alloc(cmd, uploaded_size, 4);
+    * structs may end in a 16-bit member, so zero the unused padding half.
+    * On Windows (no cache ops), HK_CMD_BO_ROOT is WC + AGX_BO_READONLY so KMD
+    * marks any Aperture-shadowed pages cpu_authoritative and always syncs them
+    * without contending for the 256-range / 256 MiB read_ranges cap. */
+   struct agx_ptr uploaded =
+#ifdef _WIN32
+      (!util_has_cache_ops() && agx_chip_is_agx3_single_die(dev->dev.chip))
+         ? hk_pool_alloc_from(cmd, &cmd->uploader.root, uploaded_size, 4,
+                              HK_CMD_BO_ROOT)
+         :
+#endif
+         hk_pool_alloc(cmd, uploaded_size, 4);
    if (!uploaded.cpu) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return false;

@@ -299,3 +299,17 @@ agx_bridge_vma_winsys_healthy(const struct agx_d3dkmt_winsys *ws)
    (void)ws;
    return false;
 }
+
+void
+agx_d3dkmt_bo_set_ambient_cpu_read(struct agx_device *dev, struct agx_bo *bo,
+                                   bool enable, bool mark_dirty_once)
+{
+   (void)dev, (void)bo, (void)enable, (void)mark_dirty_once;
+}
+
+void
+agx_d3dkmt_bo_set_conservative_write(struct agx_device *dev, struct agx_bo *bo,
+                                     bool enable)
+{
+   (void)dev, (void)bo, (void)enable;
+}

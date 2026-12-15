@@ -4773,6 +4773,13 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
                   agx_g18_sample_mask_word(b, affected, keep, no_tests),
                   (!no_tests ? 2 : 0) | (force_early ? 1 : 0));
             }
+            /* MOVMSK may only remove samples from current coverage. A prior
+             * kill (such as a main-shader discard ahead of an alpha-to-coverage
+             * epilog) has already cleared SR2; mask keep with SR2 so a later
+             * testing update cannot set a live bit on a dead lane, matching
+             * the multisample path below. */
+            if (!no_tests)
+               keep = agx_and(b, keep, t16);
             mid = agx_iadd(b, t16, t16, 4);
          } else {
             /* At two and four samples Apple reads SR39, whose low byte holds

@@ -11,6 +11,7 @@
 #include "asahi/compiler/agx_nir.h"
 #include "util/bitscan.h"
 #include "util/bitset.h"
+#include "util/cache_ops.h"
 #include "util/hash_table.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
@@ -598,6 +599,11 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
                                    AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
          if (ok) {
             memcpy(entry, tex, sizeof(*tex));
+#ifdef _WIN32
+            util_post_flush_fence();
+#endif
+            hk_descriptor_table_mark_dirty(&dev->dev, &dev->sampled_images,
+                                           *index, sizeof(*tex));
             BITSET_SET(w->written, first);
          }
       }
@@ -631,6 +637,11 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
                                       AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
             if (ok) {
                memcpy(entry, tex, sizeof(*tex));
+#ifdef _WIN32
+               util_post_flush_fence();
+#endif
+               hk_descriptor_table_mark_dirty(&dev->dev, &dev->sampled_images,
+                                              *index, sizeof(*tex));
                BITSET_SET(w->written, slot);
             }
          }

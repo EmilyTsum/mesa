@@ -209,7 +209,12 @@ build_pipe_template(const D3D11DDIARG_CREATERESOURCE *args,
       templ->bind |= PIPE_BIND_CONSTANT_BUFFER;
    if (args->BindFlags & D3D10_DDI_BIND_STREAM_OUTPUT)
       templ->bind |= PIPE_BIND_STREAM_OUTPUT;
-   if (args->BindFlags & D3D10_DDI_BIND_PRESENT)
+   /* Asahi cannot lay out multisampled or mipmapped surfaces linearly, and
+    * agx_twiddled_allowed() refuses PIPE_BIND_DISPLAY_TARGET. Only single-mip
+    * 1x presentable textures can be direct display targets; MSAA swapchain
+    * backbuffers are resolved via GPU blit during Present/Blt. */
+   if ((args->BindFlags & D3D10_DDI_BIND_PRESENT) &&
+       templ->nr_samples <= 1u && templ->last_level == 0u)
       templ->bind |= PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET;
 
    /* Asahi only allows PIPE_BIND_LINEAR on single-mip, single-slice, 1x,
@@ -1013,19 +1018,21 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       (pArgs->MiscFlags & D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE) != 0u;
    bool is_primary = (pArgs->pPrimaryDesc != NULL);
    bool direct_scanout = is_direct_scanout_candidate(pArgs, r->width, r->height);
+   /* Only native-mode BGRA 1x surfaces can be handed to KMD/DCP as hardware
+    * scanout primaries. Other pPrimaryDesc requests (e.g. R8G8B8A8_UNORM,
+    * R10G10B10A2_UNORM, R16G16B16A16_FLOAT, non-native dimensions, or MSAA
+    * swapchain backbuffers) report NO_SCANOUT per WDDM DXGI DDI and back
+    * onto a standard shareable/composed surface so DXGI composites or blits
+    * them cleanly instead of removing the device. */
+   bool km_primary = direct_scanout;
    uint32_t d3d_fmt = aurora_dxgi_to_d3dddi_format(pArgs->Format);
 
-   aurora_lock(dev);
-
-   if (is_primary && !direct_scanout) {
-      aurora_unlock(dev);
-      aurora_log_err("CreateResource: primary refused (not direct-scanout) %ux%u fmt=%u bind=0x%08x misc=0x%08x",
-                     (unsigned)r->width, (unsigned)r->height,
-                     (unsigned)r->dxgi_format, (unsigned)pArgs->BindFlags,
-                     (unsigned)pArgs->MiscFlags);
-      aurora_set_error(dev, DXGI_ERROR_UNSUPPORTED);
-      return;
+   if (is_primary) {
+      pArgs->pPrimaryDesc->DriverFlags =
+         direct_scanout ? 0u : DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
    }
+
+   aurora_lock(dev);
 
    if ((is_primary || is_shared || is_presentable) &&
        r->dim == D3D10DDIRESOURCE_TEXTURE2D &&
@@ -1041,8 +1048,6 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
          alloc_flags |= AURORA_AGXW_ALLOC_PRIMARY |
                         AURORA_AGXW_ALLOC_DIRECT_SCANOUT |
                         AURORA_AGXW_ALLOC_NO_CPU_MAP;
-      } else if (is_primary) {
-         alloc_flags |= AURORA_AGXW_ALLOC_PRIMARY;
       } else if (((r->width * bpp) & 15u) != 0u) {
          /* AGX linear texture strides must be 16-byte aligned (ail_initialize_linear). */
          alloc_flags |= AURORA_AGXW_ALLOC_PITCH_ALIGN128;
@@ -1057,16 +1062,14 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
       if ((row_bytes & 15u) == 0u &&
           aurora_agxw_standard_desc_pack(r->width, r->height, d3d_fmt, &std_desc) == 0) {
          D3DKMT_HANDLE km_res = 0u, km_alloc = 0u;
-         UINT vidpn = is_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u;
-         if (is_primary)
-            pArgs->pPrimaryDesc->DriverFlags = 0u;
+         UINT vidpn = km_primary ? pArgs->pPrimaryDesc->VidPnSourceId : 0u;
          HRESULT hr = allocate_runtime_surface(
             dev, hRTResource, alloc_size, alloc_flags, std_desc,
-            is_primary, vidpn, &km_res, &km_alloc);
+            km_primary, vidpn, &km_res, &km_alloc);
          if (SUCCEEDED(hr) && km_alloc != 0u) {
             r->prsrc = agx_resource_from_d3dkmt_allocation_known(
                dev->screen, &templ, km_alloc, (size_t)alloc_size,
-               row_bytes, true /* linear */, is_primary, alloc_flags);
+               row_bytes, true /* linear */, km_primary, alloc_flags);
             if (!r->prsrc) {
                D3DDDICB_DEALLOCATE dealloc;
                memset(&dealloc, 0, sizeof(dealloc));
@@ -1082,13 +1085,13 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
             r->hKMAllocation = km_alloc;
             r->alloc_size = alloc_size;
             r->row_pitch = row_bytes;
-            r->is_primary = is_primary;
+            r->is_primary = km_primary;
             r->is_direct_scanout = direct_scanout;
             r->is_shared = is_shared || is_primary || is_presentable;
             r->owns_km_resource = true;
             aurora_log("CreateResource: %s %ux%u fmt=%u alloc=%u pitch=%u size=%llu",
                        direct_scanout ? "DIRECT-PRIMARY"
-                                      : (is_primary ? "PRIMARY"
+                                      : (is_primary ? "COMPOSED-PRIMARY"
                                                     : (is_shared ? "SHARED" : "PRESENT")),
                        (unsigned)r->width, (unsigned)r->height,
                        (unsigned)r->dxgi_format, (unsigned)km_alloc,
@@ -1097,13 +1100,13 @@ aurora_CreateResource(D3D10DDI_HDEVICE hDevice,
             aurora_unlock(dev);
             aurora_log_err("CreateResource: runtime AllocateCb FAILED hr=0x%08lx %ux%u primary=%u direct=%u flags=0x%x fmt=%u",
                            (unsigned long)hr, (unsigned)r->width, (unsigned)r->height,
-                           is_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
+                           km_primary ? 1u : 0u, direct_scanout ? 1u : 0u,
                            (unsigned)alloc_flags, (unsigned)r->dxgi_format);
             aurora_set_error(dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
             return;
          }
       }
-   } else if (is_shared || is_presentable) {
+   } else if (is_shared || (is_presentable && r->sample_count <= 1u)) {
       static volatile LONG fallthrough_log_count = 0;
       if (InterlockedIncrement(&fallthrough_log_count) <= 8) {
          aurora_log_err("CreateResource: SHARED fallthrough (no AllocateCb) dim=%u %ux%u fmt=%u mips=%u arr=%u smp=%u misc=0x%x bind=0x%x usage=%u hRT=%p",
@@ -1259,7 +1262,11 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
       r->yuv_slice_pitch = cpu_pitch * (height + uv_h);
       r->yuv_gpu_dirty = true;
       r->is_shared = true;
-      r->owns_km_resource = false;
+      /* WDDM D3D10/11 contract: OpenResource receives a per-device kernel
+       * resource handle bound to hRTResource; DestroyResource MUST call
+       * pfnDeallocateCb(hResource = hRTResource) to close this process's
+       * opened kernel resource and release its VidMm mappings. */
+      r->owns_km_resource = (hRTResource.handle != NULL);
       r->num_subresources = 1u;
       aurora_log("OpenResource: OK-YUV alloc=%u %ux%u fmt=%u",
                  (unsigned)oi->hAllocation, (unsigned)width, (unsigned)height,
@@ -1326,7 +1333,11 @@ aurora_OpenResource(D3D10DDI_HDEVICE hDevice,
    r->is_primary = is_primary;
    r->is_direct_scanout = is_direct;
    r->is_shared = true;
-   r->owns_km_resource = false;
+   /* WDDM D3D10/11 contract: OpenResource receives a per-device kernel
+    * resource handle bound to hRTResource; DestroyResource MUST call
+    * pfnDeallocateCb(hResource = hRTResource) to close this process's
+    * opened kernel resource and release its VidMm mappings. */
+   r->owns_km_resource = (hRTResource.handle != NULL);
    r->num_subresources = 1u;
 
    aurora_log("OpenResource: OK alloc=%u %ux%u fmt=%u primary=%u direct=%u",
@@ -1464,9 +1475,17 @@ aurora_DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource)
          dealloc.NumAllocations = 1u;
          dealloc.HandleList = &r->hKMAllocation;
       }
-      dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
-      AGX_PERF_INC(runtime_dealloc);
+      if (dealloc.hResource || dealloc.NumAllocations) {
+         HRESULT dhr = dev->kt_callbacks.pfnDeallocateCb(dev->hRTDevice.handle, &dealloc);
+         if (FAILED(dhr)) {
+            aurora_log_err("DestroyResource: DeallocateCb FAILED hr=0x%08lx hRT=%p alloc=%u",
+                           (unsigned long)dhr, r->hRTResource.handle,
+                           (unsigned)r->hKMAllocation);
+         }
+         AGX_PERF_INC(runtime_dealloc);
+      }
       r->owns_km_resource = false;
+      r->hRTResource.handle = NULL;
       r->hKMAllocation = 0u;
       r->hKMResource = 0u;
    }
@@ -2612,8 +2631,38 @@ aurora_ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    aurora_flush_pending_clears_for_res_locked(dev, dst);
    if (should_gpu_blit_copy(dev, dst, src, dst_lvl, src_lvl, dst_lyr,
                             (UINT)box.z, (UINT)box.depth)) {
-      gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
-                         src->prsrc, src_lvl, &box);
+      const bool same_subresource =
+         dst->prsrc == src->prsrc && dst_lvl == src_lvl &&
+         dst_lyr < (UINT)box.z + (UINT)box.depth &&
+         (UINT)box.z < dst_lyr + (UINT)box.depth;
+      struct pipe_resource *tmp = NULL;
+      if (same_subresource && dev->screen && box.width > 0 && box.height > 0 &&
+          box.depth > 0) {
+         struct pipe_resource tmpl;
+         memset(&tmpl, 0, sizeof(tmpl));
+         tmpl.target = (box.depth > 1) ? PIPE_TEXTURE_2D_ARRAY : PIPE_TEXTURE_2D;
+         tmpl.format = dst->prsrc->format;
+         tmpl.width0 = (unsigned)box.width;
+         tmpl.height0 = (unsigned)box.height;
+         tmpl.depth0 = 1u;
+         tmpl.array_size = (unsigned)box.depth;
+         tmpl.usage = PIPE_USAGE_DEFAULT;
+         tmpl.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW;
+         tmp = dev->screen->resource_create(dev->screen, &tmpl);
+      }
+      if (tmp) {
+         struct pipe_box tmp_box = {
+            .x = 0, .y = 0, .z = 0,
+            .width = box.width, .height = box.height, .depth = box.depth,
+         };
+         gpu_blit_2d_locked(dev, tmp, 0, 0, 0, 0, src->prsrc, src_lvl, &box);
+         gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
+                            tmp, 0, &tmp_box);
+         pipe_resource_reference(&tmp, NULL);
+      } else {
+         gpu_blit_2d_locked(dev, dst->prsrc, dst_lvl, DstX, DstY, dst_lyr,
+                            src->prsrc, src_lvl, &box);
+      }
    } else {
       dev->pctx->resource_copy_region(dev->pctx, dst->prsrc, dst_lvl,
                                       DstX, DstY, dst_lyr,
@@ -2715,6 +2764,17 @@ aurora_ResourceConvertRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
    AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
    aurora_ResourceCopyRegion(hDevice, hDst, DstSubresource, DstX, DstY, DstZ,
                              hSrc, SrcSubresource, pSrcBox);
+}
+
+void APIENTRY
+aurora_ResourceConvertRegion_11_1(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDst,
+                                  UINT DstSubresource, UINT DstX, UINT DstY, UINT DstZ,
+                                  D3D10DDI_HRESOURCE hSrc, UINT SrcSubresource,
+                                  const D3D10_DDI_BOX *pSrcBox, UINT CopyFlags)
+{
+   AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_COPY);
+   aurora_ResourceCopyRegion_11_1(hDevice, hDst, DstSubresource, DstX, DstY, DstZ,
+                                  hSrc, SrcSubresource, pSrcBox, CopyFlags);
 }
 
 void APIENTRY

@@ -1327,7 +1327,14 @@ rt_build_layout(struct aurora_d3d12_state_object *so)
    VkDescriptorBindingFlags bflags[AURORA_D3D12_MAX_PSO_BINDINGS];
    bool use_uab = dev->vk_caps.descriptor_indexing;
 
+   pso->set0_binding_count = pso->num_bindings;
+   pso->set0_root_param_mask = UINT64_MAX;
+   pso->set0_uses_cbv_heap = true;
+   pso->set0_uses_sampler_heap = true;
+   pso->num_bindless_sets = 0;
+
    for (uint32_t i = 0; i < pso->num_bindings; i++) {
+      pso->bindings[i].vk_set = 0;
       vkb[i].binding = pso->bindings[i].vk_binding;
       vkb[i].descriptorType = pso->bindings[i].vk_type;
       vkb[i].descriptorCount = pso->bindings[i].count;

@@ -70,6 +70,31 @@ enum agx_bo_flags {
     * (AGXW_ALLOC_NO_CPU_MAP), so CPU maps/subdata must stage via GPU blit.
     */
    AGX_BO_NO_CPU_MAP = 1 << 11,
+
+   /* Windows D3DKMT only: VM-private command-memory BO whose CPU writes are
+    * explicitly declared in submit v6 read_ranges (AGXW_ALLOC_EXPLICIT_CPU_SYNC)
+    * so KMD does not resync idle pooled command BOs on every submit.
+    */
+   AGX_BO_EXPLICIT_CPU_SYNC = 1 << 12,
+
+   /* Windows D3DKMT UMD-only: shared/imported BO that this device only
+    * GPU-writes (e.g. WSI blit destination) and never reads after external CPU
+    * writes. Excluded from ambient per-submit v6 read_ranges while remaining in
+    * GPU write-back tracking. Never passed to KMD.
+    */
+   AGX_BO_NO_AMBIENT_CPU_READ = 1 << 13,
+
+   /* Windows D3DKMT UMD-only: BO that is never GPU-written (e.g. D3D12 UPLOAD
+    * heap). Excluded from conservative_primaries cached_writable_cpu so
+    * transient upload heaps never enter primary_writes. Never passed to KMD.
+    */
+   AGX_BO_NO_CONSERVATIVE_WRITE = 1 << 14,
+
+   /* Windows D3DKMT UMD-only: BO is CPU-mapped externally (e.g. via D3D12
+    * pfnLock2Cb) so bo->_map is NULL, yet ambient CPU->GPU and GPU->CPU shadow
+    * tracking must treat it as CPU-mapped. Never passed to KMD.
+    */
+   AGX_BO_EXTERNAL_CPU_MAP = 1 << 15,
 };
 
 enum agx_va_flags {
@@ -135,6 +160,10 @@ struct agx_bo {
 
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
+
+   /* True if this BO handle was fetched from dev->bo_cache rather than freshly
+    * allocated from the kernel/OS (whose pages are guaranteed zeroed). */
+   bool reused;
 
    /* Creation attributes */
    enum agx_bo_flags flags;

@@ -63,6 +63,7 @@ aurora_d3d12_view_ref_release(struct aurora_d3d12_view_ref *vr)
          if (vr->vk_sampler)
             dev->vkt->DestroySampler(dev->vk_device, vr->vk_sampler, NULL);
       }
+      aurora_d3d12_res_ref_release(vr->alt_res_ref);
       free(vr);
    }
 }
@@ -76,9 +77,328 @@ release_slot_views(struct aurora_d3d12_descriptor *slot)
       aurora_d3d12_view_ref_release(slot->view_ref);
       slot->view_ref = NULL;
    }
+   if (slot->res_ref) {
+      aurora_d3d12_res_ref_release(slot->res_ref);
+      slot->res_ref = NULL;
+   }
+   if (slot->counter_res_ref) {
+      aurora_d3d12_res_ref_release(slot->counter_res_ref);
+      slot->counter_res_ref = NULL;
+   }
    slot->vk_image_view = VK_NULL_HANDLE;
    slot->vk_buffer_view = VK_NULL_HANDLE;
    slot->vk_sampler = VK_NULL_HANDLE;
+}
+
+static inline struct aurora_d3d12_desc_heap *
+note_heap_slot_written_locked(struct aurora_d3d12_device *dev,
+                              const struct aurora_d3d12_descriptor *slot)
+{
+   if (!dev || !slot)
+      return NULL;
+   for (struct aurora_d3d12_desc_heap *h = dev->desc_heap_list; h; h = h->next) {
+      if (h->slots && slot >= h->slots && slot < h->slots + h->num_descriptors) {
+         uint32_t idx = (uint32_t)(slot - h->slots);
+         uint32_t end = idx + 1u;
+         if (end > h->max_written_plus1)
+            h->max_written_plus1 = end;
+         uint64_t gen = ++h->write_gen;
+         if (h->chunk_gens)
+            h->chunk_gens[idx >> AURORA_DESC_CHUNK_SHIFT] = gen;
+         return h;
+      }
+   }
+   return NULL;
+}
+
+/* Retain a displaced view_ref on a descriptor heap that owns persistent
+ * bindless VkDescriptorSets so command lists recorded on other allocators
+ * cannot race with premature VkImageView/VkBufferView destruction. Each entry
+ * records per-timeline submit watermarks and is reclaimed non-blockingly via
+ * GetSemaphoreCounterValue(), falling back to serialized QueueWaitIdle() only
+ * if uncompleted retirements exceed 16,384 entries. */
+static inline bool
+heap_retire_bindless_view_locked(struct aurora_d3d12_device *dev,
+                                 struct aurora_d3d12_desc_heap *h,
+                                 struct aurora_d3d12_view_ref *old_vr,
+                                 bool *try_reclaim_out)
+{
+   if (!dev || !h || !old_vr ||
+       __atomic_load_n(&h->bindless_entry_count, __ATOMIC_ACQUIRE) == 0u)
+      return false;
+   if (h->retired_view_count == h->retired_view_cap) {
+      uint32_t ncap = h->retired_view_cap ? h->retired_view_cap * 2u : 64u;
+      struct aurora_d3d12_retired_view *arr =
+         (struct aurora_d3d12_retired_view *)realloc(h->retired_views,
+                                                     ncap * sizeof(*arr));
+      if (!arr)
+         return false;
+      h->retired_views = arr;
+      h->retired_view_cap = ncap;
+   }
+   struct aurora_d3d12_retired_view *ent = &h->retired_views[h->retired_view_count++];
+   memset(ent, 0, sizeof(*ent));
+   ent->vr = old_vr;
+   uint32_t tl_cnt = dev->retire_timeline_count;
+   if (tl_cnt > ARRAY_SIZE(ent->seq))
+      tl_cnt = ARRAY_SIZE(ent->seq);
+   for (uint32_t t = 0; t < tl_cnt; t++) {
+      struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+      AcquireSRWLockExclusive(&tl->prep_lock);
+      if (tl->active_prep_count == 0u && tl->oom_active_preps == 0u) {
+         ent->seq[t] = tl->submitted_seq;
+         ent->wait_prep_id[t] = 0u;
+      } else {
+         ent->seq[t] = 0u;
+         ent->wait_prep_id[t] = tl->next_prep_id;
+      }
+      ReleaseSRWLockExclusive(&tl->prep_lock);
+   }
+   if (h->retired_view_count >= 256u && (h->retired_view_count & 255u) == 0u)
+      *try_reclaim_out = true;
+   return true;
+}
+
+static inline void
+wait_all_queues_idle_serialized(struct aurora_d3d12_device *dev)
+{
+   if (!dev || !dev->hk_ready || !dev->vkt || !dev->vk_device)
+      return;
+   VkQueue  seen_queues[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   SRWLOCK *seen_locks[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t seen_count = 0;
+
+   for (uint32_t c = 0; c < AURORA_QCLASS_COUNT; c++) {
+      uint32_t cnt = dev->qcount[c];
+      if (cnt > AURORA_D3D12_MAX_QUEUES_PER_FAM)
+         cnt = AURORA_D3D12_MAX_QUEUES_PER_FAM;
+      for (uint32_t q = 0; q < cnt; q++) {
+         VkQueue vkq = dev->vk_queues[c][q];
+         if (!vkq)
+            continue;
+         bool dup = false;
+         for (uint32_t k = 0; k < seen_count; k++) {
+            if (seen_queues[k] == vkq) {
+               dup = true;
+               break;
+            }
+         }
+         if (dup)
+            continue;
+         SRWLOCK *lk = dev->vk_queue_lock_ptrs[c][q]
+                          ? dev->vk_queue_lock_ptrs[c][q]
+                          : &dev->queue_lock;
+         seen_queues[seen_count] = vkq;
+         seen_locks[seen_count] = lk;
+         seen_count++;
+      }
+   }
+   if (seen_count > 0) {
+      for (uint32_t i = 0; i < seen_count; i++) {
+         AcquireSRWLockExclusive(seen_locks[i]);
+         dev->vkt->QueueWaitIdle(seen_queues[i]);
+         ReleaseSRWLockExclusive(seen_locks[i]);
+      }
+   } else if (dev->vk_queue) {
+      AcquireSRWLockExclusive(&dev->queue_lock);
+      dev->vkt->QueueWaitIdle(dev->vk_queue);
+      ReleaseSRWLockExclusive(&dev->queue_lock);
+   }
+}
+
+static inline void
+reclaim_retired_bindless_views(struct aurora_d3d12_device *dev,
+                               struct aurora_d3d12_desc_heap *h)
+{
+   if (!dev || !h || !dev->hk_ready || !dev->vkt || !dev->vk_device)
+      return;
+
+   uint64_t done[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t tl_cnt = dev->retire_timeline_count;
+   if (tl_cnt > ARRAY_SIZE(done))
+      tl_cnt = ARRAY_SIZE(done);
+   bool have_sems = (tl_cnt > 0);
+   for (uint32_t t = 0; t < tl_cnt; t++) {
+      done[t] = 0;
+      if (!dev->retire_timelines[t].sem ||
+          dev->vkt->GetSemaphoreCounterValue(
+             dev->vk_device, dev->retire_timelines[t].sem, &done[t]) != VK_SUCCESS) {
+         have_sems = false;
+      }
+   }
+
+   struct aurora_d3d12_view_ref **ready = NULL;
+   uint32_t ready_cnt = 0;
+   struct aurora_d3d12_retired_view *fallback_arr = NULL;
+   uint32_t fallback_cnt = 0;
+
+   AcquireSRWLockExclusive(&dev->desc_lock);
+   bool alive = false;
+   for (struct aurora_d3d12_desc_heap *it = dev->desc_heap_list; it; it = it->next) {
+      if (it == h) {
+         alive = true;
+         break;
+      }
+   }
+   if (alive && h->retired_view_count > 0) {
+      uint64_t cur_submitted[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      uint64_t min_active[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      for (uint32_t t = 0; t < tl_cnt; t++) {
+         struct aurora_d3d12_retire_timeline *tl = &dev->retire_timelines[t];
+         AcquireSRWLockExclusive(&tl->prep_lock);
+         cur_submitted[t] = tl->submitted_seq;
+         if (tl->oom_active_preps > 0u) {
+            min_active[t] = 0u;
+         } else if (tl->active_prep_count == 0u) {
+            min_active[t] = UINT64_MAX;
+         } else {
+            uint64_t m = tl->active_preps[0];
+            for (uint32_t k = 1u; k < tl->active_prep_count; k++) {
+               if (tl->active_preps[k] < m)
+                  m = tl->active_preps[k];
+            }
+            min_active[t] = m;
+         }
+         ReleaseSRWLockExclusive(&tl->prep_lock);
+      }
+
+      if (have_sems) {
+         uint32_t ready_cap = 0;
+         uint32_t kept = 0;
+         for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            struct aurora_d3d12_retired_view *ent = &h->retired_views[i];
+            bool finished = true;
+            for (uint32_t t = 0; t < tl_cnt; t++) {
+               if (ent->wait_prep_id[t] != 0u) {
+                  if (min_active[t] > ent->wait_prep_id[t]) {
+                     ent->seq[t] = cur_submitted[t];
+                     ent->wait_prep_id[t] = 0u;
+                  } else {
+                     finished = false;
+                  }
+               }
+               if (ent->wait_prep_id[t] == 0u && ent->seq[t] > done[t])
+                  finished = false;
+            }
+            if (finished) {
+               if (ready_cnt == ready_cap) {
+                  uint32_t ncap = ready_cap ? ready_cap * 2u : 256u;
+                  struct aurora_d3d12_view_ref **nr =
+                     (struct aurora_d3d12_view_ref **)realloc(ready,
+                                                              ncap * sizeof(*nr));
+                  if (!nr) {
+                     /* Out of host memory: retain entry and stop sweeping. */
+                     if (kept != i)
+                        h->retired_views[kept] = h->retired_views[i];
+                     kept++;
+                     continue;
+                  }
+                  ready = nr;
+                  ready_cap = ncap;
+               }
+               ready[ready_cnt++] = ent->vr;
+            } else {
+               if (kept != i)
+                  h->retired_views[kept] = h->retired_views[i];
+               kept++;
+            }
+         }
+         h->retired_view_count = kept;
+      } else {
+         /* Even without timeline semaphores, resolve wait_prep_id barriers so
+          * only entries whose preparers have already submitted enter the
+          * QueueWaitIdle fallback below. */
+         for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            struct aurora_d3d12_retired_view *ent = &h->retired_views[i];
+            for (uint32_t t = 0; t < tl_cnt; t++) {
+               if (ent->wait_prep_id[t] != 0u &&
+                   min_active[t] > ent->wait_prep_id[t]) {
+                  ent->seq[t] = cur_submitted[t];
+                  ent->wait_prep_id[t] = 0u;
+               }
+            }
+         }
+      }
+      /* Pathological overflow cap (or timeline semaphore unavailable):
+       * detach only entries whose preparing batches have all submitted for a
+       * serialized QueueWaitIdle drain; keep still-preparing entries deferred
+       * so an unsubmitted preparer can never observe a destroyed view. */
+      if ((!have_sems && h->retired_view_count >= 1024u) ||
+          h->retired_view_count >= 16384u) {
+         uint32_t detach_cnt = 0;
+         for (uint32_t i = 0; i < h->retired_view_count; i++) {
+            bool all_submitted = true;
+            for (uint32_t t = 0; t < tl_cnt; t++) {
+               if (h->retired_views[i].wait_prep_id[t] != 0u) {
+                  all_submitted = false;
+                  break;
+               }
+            }
+            if (all_submitted)
+               detach_cnt++;
+         }
+         if (detach_cnt > 0u) {
+            fallback_arr = (struct aurora_d3d12_retired_view *)malloc(
+               detach_cnt * sizeof(*fallback_arr));
+            if (fallback_arr) {
+               uint32_t kept = 0;
+               for (uint32_t i = 0; i < h->retired_view_count; i++) {
+                  bool all_submitted = true;
+                  for (uint32_t t = 0; t < tl_cnt; t++) {
+                     if (h->retired_views[i].wait_prep_id[t] != 0u) {
+                        all_submitted = false;
+                        break;
+                     }
+                  }
+                  if (all_submitted) {
+                     fallback_arr[fallback_cnt++] = h->retired_views[i];
+                  } else {
+                     if (kept != i)
+                        h->retired_views[kept] = h->retired_views[i];
+                     kept++;
+                  }
+               }
+               h->retired_view_count = kept;
+            }
+         }
+      }
+   }
+   ReleaseSRWLockExclusive(&dev->desc_lock);
+
+   for (uint32_t i = 0; i < ready_cnt; i++)
+      aurora_d3d12_view_ref_release(ready[i]);
+   free(ready);
+
+   if (fallback_arr) {
+      wait_all_queues_idle_serialized(dev);
+      for (uint32_t i = 0; i < fallback_cnt; i++)
+         aurora_d3d12_view_ref_release(fallback_arr[i].vr);
+      free(fallback_arr);
+   }
+}
+
+static inline void
+commit_descriptor_slot(struct aurora_d3d12_device *dev,
+                       struct aurora_d3d12_descriptor *slot,
+                       const struct aurora_d3d12_descriptor *tmp)
+{
+   bool try_reclaim = false;
+   if (dev)
+      AcquireSRWLockExclusive(&dev->desc_lock);
+   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
+   struct aurora_d3d12_res_ref *old_rr = slot->res_ref;
+   struct aurora_d3d12_res_ref *old_cr = slot->counter_res_ref;
+   *slot = *tmp;
+   struct aurora_d3d12_desc_heap *h = note_heap_slot_written_locked(dev, slot);
+   if (old_vr && heap_retire_bindless_view_locked(dev, h, old_vr, &try_reclaim))
+      old_vr = NULL;
+   if (dev)
+      ReleaseSRWLockExclusive(&dev->desc_lock);
+   aurora_d3d12_view_ref_release(old_vr);
+   aurora_d3d12_res_ref_release(old_rr);
+   aurora_d3d12_res_ref_release(old_cr);
+   if (try_reclaim)
+      reclaim_retired_bindless_views(dev, h);
 }
 
 /* =========================================================================
@@ -500,7 +820,8 @@ view_ref_set_alt(struct aurora_d3d12_view_ref *vr, VkImageViewType primary_type,
    } else {
       return;
    }
-   vr->alt_res = res;
+   vr->alt_res_ref = res ? res->ref : NULL;
+   aurora_d3d12_res_ref_add(vr->alt_res_ref);
    vr->alt_format = fmt;
    vr->alt_base_mip = base_mip;
    vr->alt_mip_count = mip_count;
@@ -527,7 +848,12 @@ aurora_d3d12_view_ref_image_view(struct aurora_d3d12_view_ref *vr,
    if (alt)
       return alt;
 
-   alt = create_image_view_ex(vr->dev, vr->alt_res, vr->alt_format, vr->alt_type,
+   struct aurora_d3d12_resource *alt_res =
+      aurora_d3d12_res_ref_live(vr->alt_res_ref);
+   if (!alt_res)
+      return plain;
+
+   alt = create_image_view_ex(vr->dev, alt_res, vr->alt_format, vr->alt_type,
                               vr->alt_base_mip, vr->alt_mip_count,
                               vr->alt_base_layer, 1, vr->alt_plane,
                               vr->alt_mapping, vr->alt_is_srv, false,
@@ -616,14 +942,34 @@ aurora_d3d12_CreateDescriptorHeap(
    heap->type = pDesc->Type;
    heap->flags = pDesc->Flags;
    heap->num_descriptors = pDesc->NumDescriptors ? pDesc->NumDescriptors : 1u;
+   InitializeSRWLock(&heap->bindless_lock);
+   InitializeSRWLock(&heap->bindless_mat_lock);
 
    heap->slots = (struct aurora_d3d12_descriptor *)calloc(
       heap->num_descriptors, sizeof(struct aurora_d3d12_descriptor));
    if (!heap->slots)
       return E_OUTOFMEMORY;
 
+   heap->num_chunks =
+      (heap->num_descriptors + AURORA_DESC_CHUNK_SIZE - 1u) >> AURORA_DESC_CHUNK_SHIFT;
+   heap->chunk_gens = (uint64_t *)calloc(heap->num_chunks, sizeof(uint64_t));
+   if (!heap->chunk_gens) {
+      free(heap->slots);
+      heap->slots = NULL;
+      return E_OUTOFMEMORY;
+   }
+
    LONG64 id = InterlockedIncrement64(&g_gpu_heap_counter);
    heap->gpu_base = AURORA_D3D12_GPU_DESC_BASE | ((uint64_t)id << 32);
+
+   if (pDesc->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+       pDesc->Type == D3D12DDI_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+      AcquireSRWLockExclusive(&dev->desc_lock);
+      heap->next = dev->desc_heap_list;
+      dev->desc_heap_list = heap;
+      heap->tracked_in_list = true;
+      ReleaseSRWLockExclusive(&dev->desc_lock);
+   }
    return S_OK;
 }
 
@@ -631,17 +977,57 @@ static VOID APIENTRY
 aurora_d3d12_DestroyDescriptorHeap(D3D12DDI_HDEVICE hDevice,
                                    D3D12DDI_HDESCRIPTORHEAP hHeap)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    struct aurora_d3d12_desc_heap *heap =
       (struct aurora_d3d12_desc_heap *)hHeap.pDrvPrivate;
    if (!heap)
       return;
+   if (heap->tracked_in_list && dev) {
+      AcquireSRWLockExclusive(&dev->desc_lock);
+      struct aurora_d3d12_desc_heap **pp = &dev->desc_heap_list;
+      while (*pp) {
+         if (*pp == heap) {
+            *pp = heap->next;
+            heap->next = NULL;
+            break;
+         }
+         pp = &(*pp)->next;
+      }
+      heap->tracked_in_list = false;
+      ReleaseSRWLockExclusive(&dev->desc_lock);
+   }
+   if (dev && dev->hk_ready && dev->vkt) {
+      for (uint32_t i = 0; i < heap->bindless_pool_count; i++) {
+         if (heap->bindless_pools[i])
+            dev->vkt->DestroyDescriptorPool(dev->vk_device, heap->bindless_pools[i], NULL);
+      }
+   }
+   free(heap->bindless_pools);
+   heap->bindless_pools = NULL;
+   heap->bindless_pool_count = 0;
+   heap->bindless_pool_cap = 0;
+   free(heap->bindless_entries);
+   heap->bindless_entries = NULL;
+   __atomic_store_n(&heap->bindless_entry_count, 0u, __ATOMIC_RELEASE);
+   heap->bindless_entry_cap = 0;
+   if (heap->retired_views) {
+      for (uint32_t i = 0; i < heap->retired_view_count; i++)
+         aurora_d3d12_view_ref_release(heap->retired_views[i].vr);
+      free(heap->retired_views);
+      heap->retired_views = NULL;
+      heap->retired_view_count = 0;
+      heap->retired_view_cap = 0;
+   }
    if (heap->slots) {
       for (uint32_t i = 0; i < heap->num_descriptors; i++)
          release_slot_views(&heap->slots[i]);
       free(heap->slots);
       heap->slots = NULL;
    }
+   free(heap->chunk_gens);
+   heap->chunk_gens = NULL;
+   heap->num_chunks = 0;
 }
 
 static UINT APIENTRY
@@ -695,18 +1081,18 @@ aurora_d3d12_CreateConstantBufferView(
    if (!slot)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
-   slot->kind = AURORA_DESC_CBV;
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   tmp.kind = AURORA_DESC_CBV;
    if (pDesc) {
-      slot->gpu_va = pDesc->BufferLocation;
-      slot->byte_size = pDesc->SizeInBytes;
+      tmp.gpu_va = pDesc->BufferLocation;
+      tmp.byte_size = pDesc->SizeInBytes;
       if (pDesc->BufferLocation) {
-         slot->res = aurora_d3d12_find_resource_by_va(dev, pDesc->BufferLocation,
-                                                      &slot->byte_offset);
+         tmp.res_ref = aurora_d3d12_find_resource_ref_by_va(
+            dev, pDesc->BufferLocation, &tmp.byte_offset);
       }
    }
-   aurora_d3d12_view_ref_release(old_vr);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static VOID APIENTRY
@@ -721,34 +1107,35 @@ aurora_d3d12_CreateShaderResourceView(
    if (!slot || !pDesc)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
 
    struct aurora_d3d12_resource *res =
       (struct aurora_d3d12_resource *)pDesc->hDrvResource.pDrvPrivate;
-   slot->kind = AURORA_DESC_SRV;
-   slot->format = (uint32_t)pDesc->Format;
-   slot->res = res;
-   slot->dimension = (uint32_t)pDesc->ResourceDimension;
-   slot->comp_mapping = pDesc->Shader4ComponentMapping;
+   tmp.kind = AURORA_DESC_SRV;
+   tmp.format = (uint32_t)pDesc->Format;
+   tmp.res_ref = res ? res->ref : NULL;
+   aurora_d3d12_res_ref_add(tmp.res_ref);
+   tmp.dimension = (uint32_t)pDesc->ResourceDimension;
+   tmp.comp_mapping = pDesc->Shader4ComponentMapping;
 
    /* Raytracing acceleration structure SRVs have hDrvResource == NULL and store
     * the GPU VA directly in pDesc->RaytracingAccelerationStructure.Location. */
    if (pDesc->ResourceDimension ==
        D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042) {
-      slot->gpu_va = pDesc->RaytracingAccelerationStructure.Location;
-      aurora_d3d12_view_ref_release(old_vr);
+      tmp.gpu_va = pDesc->RaytracingAccelerationStructure.Location;
+      commit_descriptor_slot(dev, slot, &tmp);
       return;
    }
 
    if (!res) {
-      aurora_d3d12_view_ref_release(old_vr);
+      commit_descriptor_slot(dev, slot, &tmp);
       return;
    }
 
    DXGI_FORMAT fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN
                         ? pDesc->Format : res->desc.Format;
-   slot->format = (uint32_t)fmt;
+   tmp.format = (uint32_t)fmt;
 
    if (pDesc->ResourceDimension == D3D12DDI_RD_BUFFER) {
       uint32_t elem_size = pDesc->Buffer.StructureByteStride;
@@ -758,35 +1145,35 @@ aurora_d3d12_CreateShaderResourceView(
                         : aurora_d3d12_format_bpp(fmt);
       if (elem_size == 0)
          elem_size = 4u;
-      slot->stride = elem_size;
-      slot->byte_offset = pDesc->Buffer.FirstElement * (uint64_t)elem_size;
-      slot->byte_size = (uint64_t)pDesc->Buffer.NumElements * (uint64_t)elem_size;
-      slot->gpu_va = res->gpu_va + slot->byte_offset;
-      slot->is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_SRV_FLAG_RAW) != 0;
+      tmp.stride = elem_size;
+      tmp.byte_offset = pDesc->Buffer.FirstElement * (uint64_t)elem_size;
+      tmp.byte_size = (uint64_t)pDesc->Buffer.NumElements * (uint64_t)elem_size;
+      tmp.gpu_va = res->gpu_va + tmp.byte_offset;
+      tmp.is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_SRV_FLAG_RAW) != 0;
 
-      if (!slot->is_raw && pDesc->Buffer.StructureByteStride == 0 &&
+      if (!tmp.is_raw && pDesc->Buffer.StructureByteStride == 0 &&
           fmt != DXGI_FORMAT_UNKNOWN && res->vk_buffer &&
           dev && dev->hk_ready) {
          VkFormat vkf = aurora_d3d12_dxgi_to_vk_format(fmt);
          if (vkf != VK_FORMAT_UNDEFINED) {
-            uint64_t range = slot->byte_size ? slot->byte_size : VK_WHOLE_SIZE;
-            if (range != VK_WHOLE_SIZE && res->vk_buffer_size > slot->byte_offset &&
-                slot->byte_offset + range > res->vk_buffer_size) {
-               range = res->vk_buffer_size - slot->byte_offset;
+            uint64_t range = tmp.byte_size ? tmp.byte_size : VK_WHOLE_SIZE;
+            if (range != VK_WHOLE_SIZE && res->vk_buffer_size > tmp.byte_offset &&
+                tmp.byte_offset + range > res->vk_buffer_size) {
+               range = res->vk_buffer_size - tmp.byte_offset;
             }
             VkBufferViewCreateInfo bvci = {
                .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
                .buffer = res->vk_buffer,
                .format = vkf,
-               .offset = slot->byte_offset,
+               .offset = tmp.byte_offset,
                .range = range,
             };
             VkBufferView bv = VK_NULL_HANDLE;
             if (dev->vkt->CreateBufferView(dev->vk_device, &bvci, NULL, &bv) ==
                 VK_SUCCESS) {
-               slot->vk_buffer_view = bv;
-               slot->view_ref = create_view_ref(dev, VK_NULL_HANDLE, bv,
-                                                VK_NULL_HANDLE);
+               tmp.vk_buffer_view = bv;
+               tmp.view_ref = create_view_ref(dev, VK_NULL_HANDLE, bv,
+                                              VK_NULL_HANDLE);
             }
          }
       }
@@ -795,10 +1182,10 @@ aurora_d3d12_CreateShaderResourceView(
                                         pDesc->Tex2D.ArraySize);
       VkImageViewType vt = (arr > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
                                      : VK_IMAGE_VIEW_TYPE_2D;
-      slot->mip_slice = pDesc->Tex2D.MostDetailedMip;
-      slot->first_array_slice = pDesc->Tex2D.FirstArraySlice;
-      slot->array_size = arr;
-      slot->plane_slice = pDesc->Tex2D.PlaneSlice;
+      tmp.mip_slice = pDesc->Tex2D.MostDetailedMip;
+      tmp.first_array_slice = pDesc->Tex2D.FirstArraySlice;
+      tmp.array_size = arr;
+      tmp.plane_slice = pDesc->Tex2D.PlaneSlice;
       VkImageView iv = create_image_view_ex(
          dev, res, fmt, vt,
          pDesc->Tex2D.MostDetailedMip, pDesc->Tex2D.MipLevels,
@@ -806,9 +1193,9 @@ aurora_d3d12_CreateShaderResourceView(
          pDesc->Tex2D.PlaneSlice,
          pDesc->Shader4ComponentMapping, true, false,
          pDesc->Tex2D.ResourceMinLODClamp);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
-      view_ref_set_alt(slot->view_ref, vt, res, fmt,
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      view_ref_set_alt(tmp.view_ref, vt, res, fmt,
                        pDesc->Tex2D.MostDetailedMip, pDesc->Tex2D.MipLevels,
                        pDesc->Tex2D.FirstArraySlice, pDesc->Tex2D.PlaneSlice,
                        pDesc->Shader4ComponentMapping, true,
@@ -818,34 +1205,34 @@ aurora_d3d12_CreateShaderResourceView(
                                         pDesc->Tex1D.ArraySize);
       VkImageViewType vt = (arr > 1) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
                                      : VK_IMAGE_VIEW_TYPE_1D;
-      slot->mip_slice = pDesc->Tex1D.MostDetailedMip;
-      slot->first_array_slice = pDesc->Tex1D.FirstArraySlice;
-      slot->array_size = arr;
+      tmp.mip_slice = pDesc->Tex1D.MostDetailedMip;
+      tmp.first_array_slice = pDesc->Tex1D.FirstArraySlice;
+      tmp.array_size = arr;
       VkImageView iv = create_image_view_ex(
          dev, res, fmt, vt,
          pDesc->Tex1D.MostDetailedMip, pDesc->Tex1D.MipLevels,
          pDesc->Tex1D.FirstArraySlice, arr, 0,
          pDesc->Shader4ComponentMapping, true, false,
          pDesc->Tex1D.ResourceMinLODClamp);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
-      view_ref_set_alt(slot->view_ref, vt, res, fmt,
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      view_ref_set_alt(tmp.view_ref, vt, res, fmt,
                        pDesc->Tex1D.MostDetailedMip, pDesc->Tex1D.MipLevels,
                        pDesc->Tex1D.FirstArraySlice, 0,
                        pDesc->Shader4ComponentMapping, true,
                        pDesc->Tex1D.ResourceMinLODClamp);
    } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE3D) {
-      slot->mip_slice = pDesc->Tex3D.MostDetailedMip;
-      slot->first_array_slice = 0;
-      slot->array_size = 1;
+      tmp.mip_slice = pDesc->Tex3D.MostDetailedMip;
+      tmp.first_array_slice = 0;
+      tmp.array_size = 1;
       VkImageView iv = create_image_view_ex(
          dev, res, fmt, VK_IMAGE_VIEW_TYPE_3D,
          pDesc->Tex3D.MostDetailedMip, pDesc->Tex3D.MipLevels,
          0, 1, 0,
          pDesc->Shader4ComponentMapping, true, false,
          pDesc->Tex3D.ResourceMinLODClamp);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURECUBE) {
       uint32_t first_face = pDesc->TexCube.First2DArrayFace;
       uint32_t total_layers = res->desc.DepthOrArraySize;
@@ -863,20 +1250,20 @@ aurora_d3d12_CreateShaderResourceView(
       VkImageViewType vt = (num_cubes > 1 || first_face > 0)
                               ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY
                               : VK_IMAGE_VIEW_TYPE_CUBE;
-      slot->mip_slice = pDesc->TexCube.MostDetailedMip;
-      slot->first_array_slice = first_face;
-      slot->array_size = layer_count;
+      tmp.mip_slice = pDesc->TexCube.MostDetailedMip;
+      tmp.first_array_slice = first_face;
+      tmp.array_size = layer_count;
       VkImageView iv = create_image_view_ex(
          dev, res, fmt, vt,
          pDesc->TexCube.MostDetailedMip, pDesc->TexCube.MipLevels,
          first_face, layer_count, 0,
          pDesc->Shader4ComponentMapping, true, false,
          pDesc->TexCube.ResourceMinLODClamp);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    }
 
-   aurora_d3d12_view_ref_release(old_vr);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static VOID APIENTRY
@@ -891,24 +1278,29 @@ aurora_d3d12_CreateUnorderedAccessView(
    if (!slot || !pDesc)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
 
    struct aurora_d3d12_resource *res =
       (struct aurora_d3d12_resource *)pDesc->hDrvResource.pDrvPrivate;
-   slot->kind = AURORA_DESC_UAV;
-   slot->format = (uint32_t)pDesc->Format;
-   slot->res = res;
-   slot->dimension = (uint32_t)pDesc->ResourceDimension;
+   tmp.kind = AURORA_DESC_UAV;
+   tmp.format = (uint32_t)pDesc->Format;
+   tmp.res_ref = res ? res->ref : NULL;
+   aurora_d3d12_res_ref_add(tmp.res_ref);
+   tmp.dimension = (uint32_t)pDesc->ResourceDimension;
 
    if (!res) {
-      aurora_d3d12_view_ref_release(old_vr);
+      commit_descriptor_slot(dev, slot, &tmp);
       return;
+   }
+   if (res->heap) {
+      aurora_d3d12_heap_disable_write_watch(res->heap);
+      aurora_d3d12_heap_promote_cpu_write(res->heap);
    }
 
    DXGI_FORMAT fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN
                         ? pDesc->Format : res->desc.Format;
-   slot->format = (uint32_t)fmt;
+   tmp.format = (uint32_t)fmt;
 
    if (pDesc->ResourceDimension == D3D12DDI_RD_BUFFER) {
       uint32_t elem_size = pDesc->Buffer.StructureByteStride;
@@ -918,38 +1310,44 @@ aurora_d3d12_CreateUnorderedAccessView(
                         : aurora_d3d12_format_bpp(fmt);
       if (elem_size == 0)
          elem_size = 4u;
-      slot->stride = elem_size;
-      slot->byte_offset = pDesc->Buffer.FirstElement * (uint64_t)elem_size;
-      slot->byte_size = (uint64_t)pDesc->Buffer.NumElements * (uint64_t)elem_size;
-      slot->gpu_va = res->gpu_va + slot->byte_offset;
-      slot->is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_UAV_FLAG_RAW) != 0;
-      slot->counter_res =
+      tmp.stride = elem_size;
+      tmp.byte_offset = pDesc->Buffer.FirstElement * (uint64_t)elem_size;
+      tmp.byte_size = (uint64_t)pDesc->Buffer.NumElements * (uint64_t)elem_size;
+      tmp.gpu_va = res->gpu_va + tmp.byte_offset;
+      tmp.is_raw = (pDesc->Buffer.Flags & D3D12DDI_BUFFER_UAV_FLAG_RAW) != 0;
+      struct aurora_d3d12_resource *counter =
          (struct aurora_d3d12_resource *)pDesc->Buffer.hDrvCounterResource.pDrvPrivate;
-      slot->counter_offset = pDesc->Buffer.CounterOffsetInBytes;
+      if (counter && counter->heap) {
+         aurora_d3d12_heap_disable_write_watch(counter->heap);
+         aurora_d3d12_heap_promote_cpu_write(counter->heap);
+      }
+      tmp.counter_res_ref = counter ? counter->ref : NULL;
+      aurora_d3d12_res_ref_add(tmp.counter_res_ref);
+      tmp.counter_offset = pDesc->Buffer.CounterOffsetInBytes;
 
-      if (!slot->is_raw && pDesc->Buffer.StructureByteStride == 0 &&
+      if (!tmp.is_raw && pDesc->Buffer.StructureByteStride == 0 &&
           fmt != DXGI_FORMAT_UNKNOWN && res->vk_buffer &&
           dev && dev->hk_ready) {
          VkFormat vkf = aurora_d3d12_dxgi_to_vk_format(fmt);
          if (vkf != VK_FORMAT_UNDEFINED) {
-            uint64_t range = slot->byte_size ? slot->byte_size : VK_WHOLE_SIZE;
-            if (range != VK_WHOLE_SIZE && res->vk_buffer_size > slot->byte_offset &&
-                slot->byte_offset + range > res->vk_buffer_size) {
-               range = res->vk_buffer_size - slot->byte_offset;
+            uint64_t range = tmp.byte_size ? tmp.byte_size : VK_WHOLE_SIZE;
+            if (range != VK_WHOLE_SIZE && res->vk_buffer_size > tmp.byte_offset &&
+                tmp.byte_offset + range > res->vk_buffer_size) {
+               range = res->vk_buffer_size - tmp.byte_offset;
             }
             VkBufferViewCreateInfo bvci = {
                .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
                .buffer = res->vk_buffer,
                .format = vkf,
-               .offset = slot->byte_offset,
+               .offset = tmp.byte_offset,
                .range = range,
             };
             VkBufferView bv = VK_NULL_HANDLE;
             if (dev->vkt->CreateBufferView(dev->vk_device, &bvci, NULL, &bv) ==
                 VK_SUCCESS) {
-               slot->vk_buffer_view = bv;
-               slot->view_ref = create_view_ref(dev, VK_NULL_HANDLE, bv,
-                                                VK_NULL_HANDLE);
+               tmp.vk_buffer_view = bv;
+               tmp.view_ref = create_view_ref(dev, VK_NULL_HANDLE, bv,
+                                              VK_NULL_HANDLE);
             }
          }
       }
@@ -958,19 +1356,19 @@ aurora_d3d12_CreateUnorderedAccessView(
                                         pDesc->Tex2D.ArraySize);
       VkImageViewType vt = (arr > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
                                      : VK_IMAGE_VIEW_TYPE_2D;
-      slot->mip_slice = pDesc->Tex2D.MipSlice;
-      slot->first_array_slice = pDesc->Tex2D.FirstArraySlice;
-      slot->array_size = arr;
-      slot->plane_slice = pDesc->Tex2D.PlaneSlice;
+      tmp.mip_slice = pDesc->Tex2D.MipSlice;
+      tmp.first_array_slice = pDesc->Tex2D.FirstArraySlice;
+      tmp.array_size = arr;
+      tmp.plane_slice = pDesc->Tex2D.PlaneSlice;
       VkImageView iv = create_image_view(
          dev, res, fmt, vt,
          pDesc->Tex2D.MipSlice, 1,
          pDesc->Tex2D.FirstArraySlice, arr,
          pDesc->Tex2D.PlaneSlice,
          D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, false);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
-      view_ref_set_alt(slot->view_ref, vt, res, fmt, pDesc->Tex2D.MipSlice, 1,
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      view_ref_set_alt(tmp.view_ref, vt, res, fmt, pDesc->Tex2D.MipSlice, 1,
                        pDesc->Tex2D.FirstArraySlice, pDesc->Tex2D.PlaneSlice,
                        D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, 0.0f);
    } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE1D) {
@@ -978,33 +1376,33 @@ aurora_d3d12_CreateUnorderedAccessView(
                                         pDesc->Tex1D.ArraySize);
       VkImageViewType vt = (arr > 1) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
                                      : VK_IMAGE_VIEW_TYPE_1D;
-      slot->mip_slice = pDesc->Tex1D.MipSlice;
-      slot->first_array_slice = pDesc->Tex1D.FirstArraySlice;
-      slot->array_size = arr;
+      tmp.mip_slice = pDesc->Tex1D.MipSlice;
+      tmp.first_array_slice = pDesc->Tex1D.FirstArraySlice;
+      tmp.array_size = arr;
       VkImageView iv = create_image_view(
          dev, res, fmt, vt,
          pDesc->Tex1D.MipSlice, 1,
          pDesc->Tex1D.FirstArraySlice, arr, 0,
          D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, false);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
-      view_ref_set_alt(slot->view_ref, vt, res, fmt, pDesc->Tex1D.MipSlice, 1,
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      view_ref_set_alt(tmp.view_ref, vt, res, fmt, pDesc->Tex1D.MipSlice, 1,
                        pDesc->Tex1D.FirstArraySlice, 0,
                        D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, 0.0f);
    } else if (pDesc->ResourceDimension == D3D12DDI_RD_TEXTURE3D) {
       uint32_t wsize = resolve_3d_wsize(res, pDesc->Tex3D.MipSlice,
                                         pDesc->Tex3D.FirstW, pDesc->Tex3D.WSize);
-      slot->mip_slice = pDesc->Tex3D.MipSlice;
-      slot->first_array_slice = pDesc->Tex3D.FirstW;
-      slot->array_size = wsize;
+      tmp.mip_slice = pDesc->Tex3D.MipSlice;
+      tmp.first_array_slice = pDesc->Tex3D.FirstW;
+      tmp.array_size = wsize;
       VkImageView iv = create_3d_uav_view(dev, res, fmt,
                                           pDesc->Tex3D.MipSlice,
                                           pDesc->Tex3D.FirstW, wsize);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    }
 
-   aurora_d3d12_view_ref_release(old_vr);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static VOID APIENTRY
@@ -1018,13 +1416,13 @@ aurora_d3d12_CreateSampler(D3D12DDI_HDEVICE hDevice,
    if (!slot || !pDesc || !pDesc->pSamplerDesc)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
-   slot->kind = AURORA_DESC_SAMPLER;
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
+   tmp.kind = AURORA_DESC_SAMPLER;
    VkSampler s = aurora_d3d12_create_vk_sampler(dev, pDesc->pSamplerDesc);
-   slot->vk_sampler = s;
-   slot->view_ref = create_view_ref(dev, VK_NULL_HANDLE, VK_NULL_HANDLE, s);
-   aurora_d3d12_view_ref_release(old_vr);
+   tmp.vk_sampler = s;
+   tmp.view_ref = create_view_ref(dev, VK_NULL_HANDLE, VK_NULL_HANDLE, s);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static VOID APIENTRY
@@ -1039,21 +1437,22 @@ aurora_d3d12_CreateRenderTargetView(
    if (!slot || !pDesc)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
 
    struct aurora_d3d12_resource *res =
       (struct aurora_d3d12_resource *)pDesc->hDrvResource.pDrvPrivate;
-   slot->kind = AURORA_DESC_RTV;
+   tmp.kind = AURORA_DESC_RTV;
    DXGI_FORMAT fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN
                         ? pDesc->Format
                         : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-   slot->format = (uint32_t)fmt;
-   slot->res = res;
-   slot->dimension = (uint32_t)pDesc->ResourceDimension;
+   tmp.format = (uint32_t)fmt;
+   tmp.res_ref = res ? res->ref : NULL;
+   aurora_d3d12_res_ref_add(tmp.res_ref);
+   tmp.dimension = (uint32_t)pDesc->ResourceDimension;
 
    if (!res) {
-      aurora_d3d12_view_ref_release(old_vr);
+      commit_descriptor_slot(dev, slot, &tmp);
       return;
    }
 
@@ -1085,21 +1484,21 @@ aurora_d3d12_CreateRenderTargetView(
       vt = (arr_size > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
    }
 
-   slot->mip_slice = mip;
-   slot->first_array_slice = first_slice;
-   slot->array_size = arr_size;
-   slot->plane_slice = plane;
+   tmp.mip_slice = mip;
+   tmp.first_array_slice = first_slice;
+   tmp.array_size = arr_size;
+   tmp.plane_slice = plane;
 
    if (pDesc->ResourceDimension != D3D12DDI_RD_BUFFER) {
       VkImageView iv = create_image_view(
          dev, res, fmt, vt,
          mip, 1, first_slice, arr_size, plane,
          D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, false);
-      slot->vk_image_view = iv;
-      slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+      tmp.vk_image_view = iv;
+      tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
    }
 
-   aurora_d3d12_view_ref_release(old_vr);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static VOID APIENTRY
@@ -1114,22 +1513,23 @@ aurora_d3d12_CreateDepthStencilView(
    if (!slot || !pDesc)
       return;
 
-   struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-   memset(slot, 0, sizeof(*slot));
+   struct aurora_d3d12_descriptor tmp;
+   memset(&tmp, 0, sizeof(tmp));
 
    struct aurora_d3d12_resource *res =
       (struct aurora_d3d12_resource *)pDesc->hDrvResource.pDrvPrivate;
-   slot->kind = AURORA_DESC_DSV;
-   slot->dsv_flags = (uint32_t)pDesc->Flags;
+   tmp.kind = AURORA_DESC_DSV;
+   tmp.dsv_flags = (uint32_t)pDesc->Flags;
    DXGI_FORMAT fmt = pDesc->Format != DXGI_FORMAT_UNKNOWN
                         ? pDesc->Format
                         : (res ? res->desc.Format : DXGI_FORMAT_UNKNOWN);
-   slot->format = (uint32_t)fmt;
-   slot->res = res;
-   slot->dimension = (uint32_t)pDesc->ResourceDimension;
+   tmp.format = (uint32_t)fmt;
+   tmp.res_ref = res ? res->ref : NULL;
+   aurora_d3d12_res_ref_add(tmp.res_ref);
+   tmp.dimension = (uint32_t)pDesc->ResourceDimension;
 
    if (!res) {
-      aurora_d3d12_view_ref_release(old_vr);
+      commit_descriptor_slot(dev, slot, &tmp);
       return;
    }
 
@@ -1153,31 +1553,50 @@ aurora_d3d12_CreateDepthStencilView(
       vt = (arr_size > 1) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
    }
 
-   slot->mip_slice = mip;
-   slot->first_array_slice = first_slice;
-   slot->array_size = arr_size;
+   tmp.mip_slice = mip;
+   tmp.first_array_slice = first_slice;
+   tmp.array_size = arr_size;
 
    VkImageView iv = create_image_view(
       dev, res, fmt, vt,
       mip, 1, first_slice, arr_size, 0,
       D3D12DDI_DEFAULT_SHADER_4_COMPONENT_MAPPING, false, true);
-   slot->vk_image_view = iv;
-   slot->view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
+   tmp.vk_image_view = iv;
+   tmp.view_ref = create_view_ref(dev, iv, VK_NULL_HANDLE, VK_NULL_HANDLE);
 
-   aurora_d3d12_view_ref_release(old_vr);
+   commit_descriptor_slot(dev, slot, &tmp);
 }
 
 static void
-copy_descriptor_slot(struct aurora_d3d12_descriptor *dst,
+copy_descriptor_slot(struct aurora_d3d12_device *dev,
+                     struct aurora_d3d12_descriptor *dst,
                      const struct aurora_d3d12_descriptor *src)
 {
    if (dst == src)
       return;
+   bool try_reclaim = false;
+   if (dev)
+      AcquireSRWLockExclusive(&dev->desc_lock);
    struct aurora_d3d12_view_ref *new_vr = src->view_ref;
+   struct aurora_d3d12_res_ref *new_rr = src->res_ref;
+   struct aurora_d3d12_res_ref *new_cr = src->counter_res_ref;
    struct aurora_d3d12_view_ref *old_vr = dst->view_ref;
+   struct aurora_d3d12_res_ref *old_rr = dst->res_ref;
+   struct aurora_d3d12_res_ref *old_cr = dst->counter_res_ref;
    aurora_d3d12_view_ref_add(new_vr);
+   aurora_d3d12_res_ref_add(new_rr);
+   aurora_d3d12_res_ref_add(new_cr);
    *dst = *src;
+   struct aurora_d3d12_desc_heap *h = note_heap_slot_written_locked(dev, dst);
+   if (old_vr && heap_retire_bindless_view_locked(dev, h, old_vr, &try_reclaim))
+      old_vr = NULL;
+   if (dev)
+      ReleaseSRWLockExclusive(&dev->desc_lock);
    aurora_d3d12_view_ref_release(old_vr);
+   aurora_d3d12_res_ref_release(old_rr);
+   aurora_d3d12_res_ref_release(old_cr);
+   if (try_reclaim)
+      reclaim_retired_bindless_views(dev, h);
 }
 
 static VOID APIENTRY
@@ -1188,7 +1607,8 @@ aurora_d3d12_CopyDescriptorsSimple(
    D3D12DDI_CPU_DESCRIPTOR_HANDLE SrcStart,
    D3D12DDI_DESCRIPTOR_HEAP_TYPE Type)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    (void)Type;
    if (!NumDescriptors || !DestStart.ptr || !SrcStart.ptr)
       return;
@@ -1196,10 +1616,10 @@ aurora_d3d12_CopyDescriptorsSimple(
    const struct aurora_d3d12_descriptor *src = cpu_handle_to_slot(SrcStart);
    if (dst > src && dst < src + NumDescriptors) {
       for (UINT i = NumDescriptors; i > 0; i--)
-         copy_descriptor_slot(&dst[i - 1], &src[i - 1]);
+         copy_descriptor_slot(dev, &dst[i - 1], &src[i - 1]);
    } else {
       for (UINT i = 0; i < NumDescriptors; i++)
-         copy_descriptor_slot(&dst[i], &src[i]);
+         copy_descriptor_slot(dev, &dst[i], &src[i]);
    }
 }
 
@@ -1214,7 +1634,8 @@ aurora_d3d12_CopyDescriptors(
    CONST UINT *pSrcSizes,
    D3D12DDI_DESCRIPTOR_HEAP_TYPE Type)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    (void)Type;
    UINT di = 0, doff = 0, si = 0, soff = 0;
 
@@ -1233,10 +1654,10 @@ aurora_d3d12_CopyDescriptors(
             cpu_handle_to_slot(pSrcStarts[si]) + soff;
          if (dst > src && dst < src + n) {
             for (UINT i = n; i > 0; i--)
-               copy_descriptor_slot(&dst[i - 1], &src[i - 1]);
+               copy_descriptor_slot(dev, &dst[i - 1], &src[i - 1]);
          } else {
             for (UINT i = 0; i < n; i++)
-               copy_descriptor_slot(&dst[i], &src[i]);
+               copy_descriptor_slot(dev, &dst[i], &src[i]);
          }
          doff += n;
          soff += n;
@@ -1256,14 +1677,15 @@ aurora_d3d12_CreateSamplerFeedbackUnorderedAccessView_0075(
    D3D12DDI_HRESOURCE hDrvFeedbackResource,
    D3D12DDI_CPU_DESCRIPTOR_HANDLE DestDescriptor)
 {
-   (void)hDevice;
+   struct aurora_d3d12_device *dev =
+      (struct aurora_d3d12_device *)hDevice.pDrvPrivate;
    (void)hDrvTargetedResource;
    (void)hDrvFeedbackResource;
    struct aurora_d3d12_descriptor *slot = cpu_handle_to_slot(DestDescriptor);
    if (slot) {
-      struct aurora_d3d12_view_ref *old_vr = slot->view_ref;
-      memset(slot, 0, sizeof(*slot));
-      aurora_d3d12_view_ref_release(old_vr);
+      struct aurora_d3d12_descriptor empty;
+      memset(&empty, 0, sizeof(empty));
+      commit_descriptor_slot(dev, slot, &empty);
    }
 }
 

@@ -93,6 +93,51 @@ struct hk_desc_publish_batch {
    bool cleaned;
 };
 
+static inline void
+hk_descriptor_pool_note_written(const struct hk_descriptor_set *set,
+                                const void *data, size_t size)
+{
+   if (!set || !set->pool || !set->pool->bo_fresh_zero || !set->mapped_ptr ||
+       size == 0)
+      return;
+   const uint8_t *base = (const uint8_t *)set->mapped_ptr;
+   const uint8_t *ptr = (const uint8_t *)data;
+   if (ptr < base)
+      return;
+   const uint64_t off = (uint64_t)(ptr - base);
+   if (off >= set->size)
+      return;
+   const uint64_t clamped = MIN2((uint64_t)size, (uint64_t)set->size - off);
+   const uint64_t end = (set->addr - set->pool_bo_va) + off + clamped;
+   uint64_t cur = __atomic_load_n(&set->pool->dirty_end, __ATOMIC_RELAXED);
+   while (end > cur &&
+          !__atomic_compare_exchange_n(&set->pool->dirty_end, &cur, end, true,
+                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+      ;
+}
+
+static inline void
+hk_descriptor_set_mark_dirty(const struct hk_descriptor_set *set,
+                             const void *data, size_t size)
+{
+   if (!set || !set->explicit_cpu_sync || !set->mapped_ptr || size == 0 ||
+       !set->base.device)
+      return;
+   const uint8_t *base = (const uint8_t *)set->mapped_ptr;
+   const uint8_t *ptr = (const uint8_t *)data;
+   if (ptr < base)
+      return;
+   const uint64_t off = (uint64_t)(ptr - base);
+   if (off >= set->size)
+      return;
+   const uint64_t clamped = MIN2((uint64_t)size, (uint64_t)set->size - off);
+   struct hk_device *dev =
+      container_of(set->base.device, struct hk_device, vk);
+   agx_device_mark_va_cpu_written_bounded(&dev->dev, set->addr + off, clamped,
+                                          set->pool_bo_va, set->pool_bo_end,
+                                          true);
+}
+
 /* Clean a CPU write to descriptor-set memory (see
  * hk_descriptor_pool::cpu_cached). Returns true if a cache clean was issued
  * and the caller must complete it with util_post_flush_fence() on this PE. */
@@ -100,6 +145,10 @@ static inline bool
 hk_descriptor_set_publish(const struct hk_descriptor_set *set, void *data,
                           size_t size)
 {
+   if (size > 0) {
+      hk_descriptor_pool_note_written(set, data, size);
+      hk_descriptor_set_mark_dirty(set, data, size);
+   }
    if (set->cpu_cached && size > 0) {
       util_flush_range_no_fence(data, size);
       return true;
@@ -115,7 +164,9 @@ static inline void
 hk_desc_publish_batch_flush(struct hk_desc_publish_batch *batch)
 {
    if (batch->size > 0) {
-      util_flush_range_no_fence(batch->start, batch->size);
+      if (batch->set && batch->set->cpu_cached)
+         util_flush_range_no_fence(batch->start, batch->size);
+      hk_descriptor_set_mark_dirty(batch->set, batch->start, batch->size);
       batch->size = 0;
       batch->cleaned = true;
    }
@@ -163,7 +214,8 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
 {
    if (size == 0)
       return;
-   if (!set->cpu_cached) {
+   hk_descriptor_pool_note_written(set, data, size);
+   if (!set->cpu_cached && !set->explicit_cpu_sync) {
 #ifdef _WIN32
       /* On Windows ARM64, descriptor pool BOs are write-combined; record that
        * this PE wrote WC memory so finish()/bump() emits dsb sy before handing
@@ -174,20 +226,21 @@ hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
    }
 
    uint8_t *ptr = data;
+   const uintptr_t coalesce_align = set->cpu_cached ? 64u : 4096u;
    if (batch->size == 0) {
       batch->set = set;
       batch->start = ptr;
       batch->size = size;
    } else if (batch->set == set &&
               (uintptr_t)ptr >= (uintptr_t)batch->start &&
-              (uintptr_t)ptr <= ALIGN_POT((uintptr_t)(batch->start + batch->size), 64)) {
+              (uintptr_t)ptr <=
+                 ALIGN_POT((uintptr_t)(batch->start + batch->size), coalesce_align)) {
       const uintptr_t new_end = (uintptr_t)ptr + size;
       const uintptr_t cur_end = (uintptr_t)(batch->start + batch->size);
       if (new_end > cur_end)
          batch->size = new_end - (uintptr_t)batch->start;
    } else {
-      util_flush_range_no_fence(batch->start, batch->size);
-      batch->cleaned = true;
+      hk_desc_publish_batch_flush(batch);
       batch->set = set;
       batch->start = ptr;
       batch->size = size;
@@ -1608,7 +1661,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       }
 
       struct hk_desc_publish_batch *publish_batch =
-         set->cpu_cached ? &batch : NULL;
+         (set->cpu_cached || set->explicit_cpu_sync) ? &batch : NULL;
 
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -2081,9 +2134,15 @@ hk_CreateDescriptorPool(VkDevice _device,
        * every descriptor and of the per-allocation zeroing above stalled
        * the recording core. */
       pool->cpu_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+      pool->explicit_cpu_sync = dev->dev.primary_write_contract;
+      /* On native AGX3 and Windows D3DKMT, hk_descriptor_set_create() zeroes
+       * every allocated set byte that could hold stale data (using
+       * pool->bo_fresh_zero + pool->dirty_end). Omitting AGX_BO_ZERO_ON_REUSE
+       * avoids eagerly zeroing and dirty-marking unused pool slack/tails when
+       * a cached BO is reused. */
       const enum agx_bo_flags pool_flags =
          AGX_BO_READONLY |
-         (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
+         (pool->explicit_cpu_sync ? AGX_BO_EXPLICIT_CPU_SYNC : 0) |
          (pool->cpu_cached ? AGX_BO_WRITEBACK : 0);
       pool->bo =
          agx_bo_create(&dev->dev, bo_size, 0, pool_flags, "Descriptor pool");
@@ -2091,6 +2150,12 @@ hk_CreateDescriptorPool(VkDevice _device,
          hk_destroy_descriptor_pool(dev, pAllocator, pool);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
+      /* On Windows D3DKMT, agx_d3dkmt_create_flags_external() sets
+       * AGX_KMT_CREATEALLOC_ALLOWNOTZEROED, so even a non-reused BO may carry
+       * recycled pages from prior allocations in the same process. Never skip
+       * per-set zeroing on D3DKMT. */
+      pool->bo_fresh_zero = !pool->bo->reused && !dev->dev.is_d3dkmt;
+      pool->dirty_end = 0;
 
       pool->mapped_ptr = agx_bo_map(pool->bo);
       if (!pool->mapped_ptr || !pool->bo->va || pool->bo->size < bo_size) {
@@ -2229,7 +2294,13 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
        * object that has since been destroyed.  All-zero reads as the reserved
        * null texture / heap index 0, which is bound and safe.
        */
+      set->pool = pool;
       set->cpu_cached = pool->cpu_cached;
+      set->explicit_cpu_sync = pool->explicit_cpu_sync;
+      if (pool->bo && pool->bo->va) {
+         set->pool_bo_va = pool->bo->va->addr;
+         set->pool_bo_end = pool->bo->va->addr + pool->bo->size;
+      }
    }
 
    vk_descriptor_set_layout_ref(&layout->vk);
@@ -2244,10 +2315,26 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
          calloc(layout->binding_count, sizeof(*set->storage_backings));
    }
 
-   const bool zero_whole_set =
-      set->size > 0 && agx_chip_native_agx3(dev->dev.chip);
-   if (zero_whole_set)
-      memset(set->mapped_ptr, 0, set->size);
+   /* On fresh OS-zeroed pool BOs, bytes at or above pool->dirty_end have never
+    * been written since allocation and are already zero in both CPU RAM and
+    * KMD shadow memory; only zero and publish the overlapping prefix. Reused
+    * cached BOs (bo_fresh_zero == false) zero the full allocated set. */
+   uint32_t zero_len = 0;
+   if (set->size > 0 &&
+       (agx_chip_native_agx3(dev->dev.chip) || dev->dev.is_d3dkmt)) {
+      if (!pool->bo_fresh_zero) {
+         zero_len = set->size;
+      } else {
+         const uint64_t set_off = set->addr - set->pool_bo_va;
+         const uint64_t dirty_end =
+            __atomic_load_n(&pool->dirty_end, __ATOMIC_ACQUIRE);
+         if (set_off < dirty_end)
+            zero_len = (uint32_t)MIN2((uint64_t)set->size, dirty_end - set_off);
+      }
+   }
+   const bool zero_whole_set = (zero_len > 0 && zero_len == set->size);
+   if (zero_len > 0)
+      memset(set->mapped_ptr, 0, zero_len);
 
    struct hk_desc_publish_batch batch = {0};
 
@@ -2273,10 +2360,11 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       }
    }
 
-   if (zero_whole_set) {
-      if (hk_descriptor_set_publish(set, set->mapped_ptr, set->size))
+   if (zero_len > 0) {
+      if (hk_descriptor_set_publish(set, set->mapped_ptr, zero_len))
          *cleaned_out = true;
-   } else {
+   }
+   if (!zero_whole_set) {
       hk_desc_publish_batch_flush(&batch);
       if (batch.cleaned)
          *cleaned_out = true;
@@ -2419,7 +2507,7 @@ hk_descriptor_set_write_template(
 
    struct hk_desc_publish_batch batch = {0};
    struct hk_desc_publish_batch *publish_batch =
-      set->cpu_cached ? &batch : NULL;
+      (set->cpu_cached || set->explicit_cpu_sync) ? &batch : NULL;
 
    bool updated = false;
    for (uint32_t i = 0; i < template->entry_count; i++) {

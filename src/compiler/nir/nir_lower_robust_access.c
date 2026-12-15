@@ -60,11 +60,14 @@ rewrite_offset(nir_builder *b, nir_intrinsic_instr *instr,
     * rewrite it to 0 to ensure the access is within bounds.
     */
    const uint32_t access_size = instr->num_components * type_sz;
+   nir_def *off_src = instr->src[offset_src].ssa;
    nir_def *max_access_offset =
-      nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
+      access_size > 1
+         ? nir_uadd_sat(b, off_src, nir_imm_int(b, access_size - 1))
+         : off_src;
    nir_def *offset =
       nir_bcsel(b, nir_uge(b, max_access_offset, size), nir_imm_int(b, 0),
-                instr->src[offset_src].ssa);
+                off_src);
 
    /* Rewrite offset */
    nir_src_rewrite(&instr->src[offset_src], offset);
@@ -117,8 +120,11 @@ predicate_offset(nir_builder *b, nir_intrinsic_instr *instr, uint32_t type_sz,
       components = util_last_bit(nir_intrinsic_write_mask(instr));
 
    const uint32_t access_size = components * type_sz;
+   nir_def *off_src = instr->src[offset_src].ssa;
    nir_def *max_access_offset =
-      nir_iadd_imm(b, instr->src[offset_src].ssa, access_size - 1);
+      access_size > 1
+         ? nir_uadd_sat(b, off_src, nir_imm_int(b, access_size - 1))
+         : off_src;
    nir_def *valid = nir_ult(b, max_access_offset, size);
 
    wrap_in_if(b, instr, valid, false, NULL);

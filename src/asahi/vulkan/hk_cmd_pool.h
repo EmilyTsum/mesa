@@ -40,14 +40,18 @@ enum hk_cmd_bo_type {
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,
    HK_CMD_SPAN_BUCKET_STREAM,
+   HK_CMD_SPAN_BUCKET_FULL,
    HK_CMD_SPAN_BUCKET_COUNT,
 };
 
 static inline enum hk_cmd_span_bucket
 hk_cmd_span_bucket_for_size(uint32_t size)
 {
-   return size == HK_CMD_STREAM_SPAN_SIZE ? HK_CMD_SPAN_BUCKET_STREAM
-                                          : HK_CMD_SPAN_BUCKET_SMALL;
+   if (size == HK_CMD_STREAM_SPAN_SIZE)
+      return HK_CMD_SPAN_BUCKET_STREAM;
+   if (size == HK_CMD_BO_SIZE)
+      return HK_CMD_SPAN_BUCKET_FULL;
+   return HK_CMD_SPAN_BUCKET_SMALL;
 }
 
 /*
@@ -69,20 +73,31 @@ static inline unsigned
 hk_cmd_pool_bo_cache_max(const struct agx_device *dev,
                          enum hk_cmd_bo_type type)
 {
+#ifdef _WIN32
+   /* Under WDDM dynamic UMA without a static Local carveout, retaining 256
+    * idle 128 KiB BOs per VkCommandPool across multi-pool apps (e.g. Zink)
+    * pins hundreds of MiB of resident Aperture memory and shadow slabs. */
+   return 16;
+#else
    return !dev->is_virtio &&
              (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_ROOT ||
               type == HK_CMD_BO_STREAM)
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
+#endif
 }
 
 static inline unsigned
 hk_cmd_pool_span_cache_max(const struct agx_device *dev,
                            UNUSED enum hk_cmd_bo_type type)
 {
+#ifdef _WIN32
+   return 32;
+#else
    return !dev->is_virtio
              ? HK_G17P_CMD_POOL_MAIN_BO_MAX
              : HK_CMD_POOL_BO_MAX;
+#endif
 }
 
 static inline unsigned
@@ -96,7 +111,11 @@ hk_cmd_pool_ioto_span_cache_max(const struct agx_device *dev)
 static inline unsigned
 hk_cmd_pool_vdm_span_cache_max(const struct agx_device *dev)
 {
+#ifdef _WIN32
+   return 32;
+#else
    return hk_cmd_pool_ioto_span_cache_max(dev);
+#endif
 }
 
 /* Recyclable command buffer BO, used for both push buffers and upload */
@@ -140,6 +159,8 @@ struct hk_vdm_allocation {
    struct hk_vdm_slab *slab;
    uint64_t addr;
    uint64_t alias;
+   /* Writable VA aliasing addr on W^X platforms (HK_CMD_SLAB_IOTO_GPU on WDDM). */
+   uint64_t write_va;
    uint64_t size;
    /* High-water written byte extent in this recording (<= size). */
    uint32_t used_size;
@@ -148,6 +169,9 @@ struct hk_vdm_allocation {
 struct agx_device;
 struct agx_ptr;
 struct hk_device;
+
+const struct agx_bo *
+hk_vdm_allocation_bo(const struct hk_vdm_allocation *allocation);
 
 /* Command-buffer memory (main/USC/root pools, VDM slabs, Ioto arenas) is
  * CPU-cached on single-die AGX3 chips; recording cleans what it wrote before

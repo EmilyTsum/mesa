@@ -587,7 +587,7 @@ asahi_fill_vdm_command(struct hk_device *dev, struct hk_cs *cs,
     */
    if (c->layers == 2048 && c->width_px == 16384 && c->height_px == 16384) {
       mesa_log(MESA_LOG_WARN, MESA_LOG_TAG, "Clamping massive framebuffer");
-      c->layers = (dev->dev.chip == AGX_CHIP_G15C) ? 2 : 32;
+      c->layers = agx_chip_native_g15(dev->dev.chip) ? 2 : 32;
    }
 
    c->ppp_multisamplectl = cs->ppp_multisamplectl;
@@ -876,11 +876,16 @@ static VkResult
 queue_submit_single(struct hk_device *dev, struct drm_asahi_submit *submit,
                     unsigned ring_idx, bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_cpu_read_range *cpu_reads,
+                    uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool defer_submit)
 {
    struct agx_submit_virt virt = {
       .ring_idx = ring_idx,
       .primary_writes = writes,
+      .cpu_read_ranges = cpu_reads,
+      .cpu_read_count = cpu_read_count,
+      .cpu_reads_overflow = cpu_reads_overflow,
       .defer_submit = defer_submit,
    };
 
@@ -940,6 +945,8 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending, bool *refused,
                     const struct agx_primary_write_set *writes,
+                    const struct agx_cpu_read_range *cpu_reads,
+                    uint32_t cpu_read_count, bool cpu_reads_overflow,
                     bool can_defer_tail)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
@@ -1131,7 +1138,9 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
          can_defer_tail && last && count < max_batch;
       VkResult result = queue_submit_single(
          dev, &submit_ioctl, ring_idx, first && has_out_syncs ? refused : NULL,
-         chunk_writes_ptr, defer_chunk);
+         chunk_writes_ptr, first ? cpu_reads : NULL,
+         first ? cpu_read_count : 0u, first ? cpu_reads_overflow : false,
+         defer_chunk);
       if (restore_slot)
          *restore_slot = saved_sync;
       if (result != VK_SUCCESS) {
@@ -2268,8 +2277,11 @@ hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
    if (queue->ts_carrier_bo)
       return VK_SUCCESS;
 
+   const enum agx_bo_flags flags =
+      AGX_BO_READONLY |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "Timestamp carrier");
+      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Timestamp carrier");
    if (!bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -2280,7 +2292,8 @@ hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
    uint8_t record[AGX3_CDM_BARRIER_SIZE];
    if (!agx3_cdm_barrier_pack(&barrier, record) ||
        !hk_queue_flush_stream_write(dev->dev.chip, agx_bo_map(bo), bo->size,
-                                    record, sizeof(record))) {
+                                    record, sizeof(record)) ||
+       agx_bo_sync_for_device(bo, 0, bo->size)) {
       agx_bo_unreference(&dev->dev, bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -2299,15 +2312,19 @@ hk_queue_ensure_host_flush(struct hk_device *dev, struct hk_queue *queue)
    if (queue->host_flush_bo)
       return VK_SUCCESS;
 
+   const enum agx_bo_flags flags =
+      AGX_BO_READONLY |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
    struct agx_bo *bo =
-      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0, "Host flush");
+      agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Host flush");
    if (!bo)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    uint8_t record[AGX3_CDM_BARRIER_SIZE];
    if (!hk_cdm_pack_visibility_flush(dev, true, record) ||
        !hk_queue_flush_stream_write(dev->dev.chip, agx_bo_map(bo), bo->size,
-                                    record, sizeof(record))) {
+                                    record, sizeof(record)) ||
+       agx_bo_sync_for_device(bo, 0, bo->size)) {
       agx_bo_unreference(&dev->dev, bo);
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
@@ -3935,6 +3952,32 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          }
       }
    }
+   struct util_dynarray explicit_reads = UTIL_DYNARRAY_INIT;
+   bool explicit_reads_overflow = false;
+#ifdef _WIN32
+   if (dev->dev.primary_write_contract) {
+      for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+         if (!hk_cmd_buffer_collect_explicit_cpu_ranges(
+                (const struct hk_cmd_buffer *)original->command_buffers[i],
+                &explicit_reads)) {
+            explicit_reads_overflow = true;
+            break;
+         }
+      }
+   }
+#endif
+   const struct agx_cpu_read_range *cpu_reads =
+      util_dynarray_begin(&explicit_reads);
+   const uint32_t cpu_read_count = util_dynarray_num_elements(
+      &explicit_reads, struct agx_cpu_read_range);
+
+   const uint64_t final_point = first_chunk_point + point_count - 1;
+   for (unsigned i = 0; i < original->command_buffer_count; ++i) {
+      hk_cmd_buffer_note_meta_init_submit(
+         dev, (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+         final_point);
+   }
+
    struct agx_primary_write_set single_writes;
    const bool single_fits =
       command_count <= max_commands_per_submit(dev) &&
@@ -3961,6 +4004,7 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          dev, &submit_ioctl, queue->drm.virt_ring_idx,
          may_refuse ? &refused : NULL,
          dev->dev.primary_write_contract ? &single_writes : NULL,
+         cpu_reads, cpu_read_count, explicit_reads_overflow,
          can_defer);
    } else {
       result = queue_submit_looped(
@@ -3969,8 +4013,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          anatomy, pending, may_refuse ? &refused : NULL,
          dev->dev.primary_write_contract ? util_dynarray_begin(&primary_sets)
                                          : NULL,
+         cpu_reads, cpu_read_count, explicit_reads_overflow,
          can_defer_tail);
    }
+   util_dynarray_fini(&explicit_reads);
    if (refused) {
       if (hk_queue_point_published(dev, queue, first_chunk_point)) {
          /* An older kernel fenced the outputs with its error. */
@@ -3984,7 +4030,10 @@ queue_submit_recordings(struct hk_device *dev, struct hk_queue *queue,
          for (unsigned i = 0; i < original->command_buffer_count; ++i) {
             hk_query_forget_submit(
                (struct hk_cmd_buffer *)original->command_buffers[i], queue,
-               first_chunk_point + point_count - 1);
+               final_point);
+            hk_cmd_buffer_forget_meta_init_submit(
+               dev, (struct hk_cmd_buffer *)original->command_buffers[i], queue,
+               final_point);
          }
          /* Timestamps noted for it stay pending (hk_query_stamps_note_cs()):
           * a stale entry only keeps later commands conservative about query
@@ -4459,7 +4508,9 @@ hk_pack_ring_reserve(struct hk_device *dev, struct hk_queue *queue,
 
    if (!queue->pack_ring.bo) {
       struct agx_bo *bo = agx_bo_create(
-         &dev->dev, HK_WIN32_PACK_RING_SIZE, 0, AGX_BO_READONLY,
+         &dev->dev, HK_WIN32_PACK_RING_SIZE, 0,
+         AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
          "Packed compute ring");
       if (!bo)
          return NULL;
@@ -4469,6 +4520,7 @@ hk_pack_ring_reserve(struct hk_device *dev, struct hk_queue *queue,
          return NULL;
       }
       memset(map, 0, HK_WIN32_PACK_RING_SIZE);
+      (void)agx_bo_sync_for_device(bo, 0, HK_WIN32_PACK_RING_SIZE);
       queue->pack_ring.bo = bo;
       queue->pack_ring.map = map;
    }
@@ -8063,9 +8115,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    } else
 #endif
    {
-      out->bo = agx_bo_create(&dev->dev, total, 0,
-                              AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0),
-                              "Packed compute submit");
+      out->bo = agx_bo_create(
+         &dev->dev, total, 0,
+         AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0) |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Packed compute submit");
       map = out->bo ? agx_bo_map(out->bo) : NULL;
       base_va = out->bo ? out->bo->va->addr : 0;
    }
@@ -8095,10 +8149,12 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    size_t ioto_off = 0, ioto_total = 0;
    if (fused_cand_count > 0 && ioto_total_est > 0) {
       ioto_total = ALIGN_POT(ioto_total_est, 4096u);
-      out->ioto_bo = agx_bo_create(&dev->dev, ioto_total,
-                                   0, AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY |
-                                      (cached ? AGX_BO_WRITEBACK : 0),
-                                   "Packed compute fused Ioto");
+      out->ioto_bo = agx_bo_create(
+         &dev->dev, ioto_total, 0,
+         AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY |
+            (cached ? AGX_BO_WRITEBACK : 0) |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Packed compute fused Ioto");
       ioto_map = out->ioto_bo ? agx_bo_map(out->ioto_bo) : NULL;
       ioto_va = (out->ioto_bo && out->ioto_bo->va) ? out->ioto_bo->va->addr : 0;
       if (!ioto_map || !ioto_va ||
@@ -8132,9 +8188,11 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    size_t root_off = 0, root_total = 0;
    if (root_cand_count > 0 && ioto_map) {
       root_total = ALIGN_POT((size_t)root_cand_count * root_stride, 4096u);
-      out->root_bo = agx_bo_create(&dev->dev, root_total, 0,
-                                   AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0),
-                                   "Packed compute dual-write root");
+      out->root_bo = agx_bo_create(
+         &dev->dev, root_total, 0,
+         AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0) |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Packed compute dual-write root");
       root_map = out->root_bo ? agx_bo_map(out->root_bo) : NULL;
       root_va = (out->root_bo && out->root_bo->va) ? out->root_bo->va->addr : 0;
       if (!root_map || !root_va || !hk_pack_add_bo(out->extra_bos, out->root_bo)) {
@@ -9279,6 +9337,14 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    else {
       util_post_flush_fence();
    }
+   if (out->bo) {
+      agx_bo_mark_cpu_written(out->bo, out->uses_pack_ring ? out->ring_offset : 0,
+                              out->uses_pack_ring ? out->ring_size : total);
+   }
+   if (out->ioto_bo && ioto_off > 0)
+      agx_bo_mark_cpu_written(out->ioto_bo, 0, ioto_off);
+   if (out->root_bo && root_off > 0)
+      agx_bo_mark_cpu_written(out->root_bo, 0, root_off);
 #endif
 
    if (trace) {
@@ -9916,6 +9982,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       p->cmd.vk.base.device = &dev->vk;
       hk_render_pack_init(&p->cmd, &p->cs, cmds + run->first, run->count);
       p->cs.primary_writes = (struct agx_primary_write_set){0};
+      p->cs.primary_writes_attachments_captured = false;
       uint8_t preceding = 0;
       unsigned added = 0;
       struct hk_cs *last_cdm[HK_SYNC_NUM_KINDS] = {0};
@@ -11180,9 +11247,11 @@ hk_queue_create(struct hk_device *dev,
 
    if (agx_chip_g17p_or_m5(dev->dev.chip) &&
        dev->vk.enabled_features.sparseBinding && !kick) {
-      queue->g17p_sstt_flush_bo =
-         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, AGX_BO_READONLY,
-                       "SSTT flush stream");
+      queue->g17p_sstt_flush_bo = agx_bo_create(
+         &dev->dev, AIL_PAGESIZE, 0,
+         AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "SSTT flush stream");
       if (!queue->g17p_sstt_flush_bo) {
          hk_queue_finish(dev, queue);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -11196,6 +11265,8 @@ hk_queue_create(struct hk_device *dev,
          hk_queue_finish(dev, queue);
          return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       }
+      (void)agx_bo_sync_for_device(queue->g17p_sstt_flush_bo, 0,
+                                   queue->g17p_sstt_flush_bo->size);
    }
 
    /* A kick queue needs a kernel queue of its own. */

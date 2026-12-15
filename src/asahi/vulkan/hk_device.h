@@ -532,6 +532,11 @@ struct hk_device {
    uint32_t heap_slot_stale_submits[HK_HEAP_SLOTS];
    simple_mtx_t heap_lock;
 
+   /* Leaf lock protecting submission-time compression metadata initialization
+    * tracking on hk_image (meta_init_queue / meta_init_point / pending mips). */
+   simple_mtx_t meta_init_lock;
+   bool meta_init_lock_init;
+
    struct {
       struct agx_scratch vs, fs, cs;
       simple_mtx_t lock;
@@ -549,6 +554,13 @@ struct hk_device {
     * this chip (agx2_cdm_barrier_default_word()): the reduced word on the
     * dies it was measured on, the full word elsewhere. */
    uint32_t cdm_barrier_default_mask;
+
+   /* Direct3D 12 finite-overflow clamping (D3D12 Spec §3.2.3.4 / §3.2.3.5) for
+    * R11G11B10_FLOAT and R16*_FLOAT render-target and UAV stores: finite values
+    * exceeding format range clamp to max finite instead of overflowing to +Inf,
+    * while preserving genuine +/-Inf (except -Inf->0 on unsigned R11G11B10F)
+    * and NaN. Enabled only by AuroraD3D12; native Vulkan leaves IEEE rounding. */
+   bool d3d12_finite_float_clamp;
 
    struct {
       struct u_rwlock lock;

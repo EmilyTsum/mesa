@@ -551,6 +551,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkMemoryOpaqueCaptureAddressAllocateInfo *capture_info = NULL;
    const VkImportMemoryHostPointerInfoEXT *host_info = NULL;
    const VkMemoryPriorityAllocateInfoEXT *priority_info = NULL;
+   const VkMemoryDedicatedAllocateInfo *dedicated_info = NULL;
    bool wsi_alloc = false;
 #ifdef _WIN32
    const VkImportMemoryWin32HandleInfoKHR *win32_info = NULL;
@@ -582,6 +583,10 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          case VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT:
             if (!priority_info)
                priority_info = ext;
+            break;
+         case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO:
+            if (!dedicated_info)
+               dedicated_info = ext;
             break;
          case VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA:
             wsi_alloc = true;
@@ -699,7 +704,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * exact equality: its BO size is this very call's rounded request,
        * so any difference there is a caller bug, not granularity. */
       const unsigned required_flags =
-         local_allocation ? (flags & ~AGX_BO_SHAREABLE) : flags;
+         local_allocation ? (flags & ~(AGX_BO_SHARED | AGX_BO_SHAREABLE)) : flags;
       if (mem->bo == NULL || mem->bo->size < aligned_size ||
           (local_allocation && mem->bo->size != aligned_size) ||
           (required_flags & ~mem->bo->flags)) {
@@ -707,6 +712,19 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             agx_bo_unreference(&dev->dev, mem->bo);
          result = vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
          goto fail_alloc;
+      }
+      /* External dedicated TRANSFER_DST-only images (e.g. Win32 WSI swapchain
+       * blit destinations) are exclusively GPU-written by Vulkan and never
+       * GPU-read after external CPU writes. Keep them in GPU write-back
+       * tracking while excluding them from ambient per-submit v6 read_ranges
+       * shadow copies. */
+      if (!local_allocation && dedicated_info != NULL &&
+          dedicated_info->image != VK_NULL_HANDLE) {
+         VK_FROM_HANDLE(hk_image, ded_img, dedicated_info->image);
+         if (ded_img != NULL &&
+             ded_img->vk.usage == VK_IMAGE_USAGE_TRANSFER_DST_BIT) {
+            agx_d3dkmt_bo_set_ambient_cpu_read(&dev->dev, mem->bo, false, false);
+         }
       }
    } else
 #endif
@@ -789,6 +807,14 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
+      /* Private DEVICE_LOCAL-only allocations cannot be vkMapMemory()'d by
+       * applications; their only CPU writes come from VK_EXT_host_image_copy,
+       * which explicitly marks written ranges via agx_bo_mark_cpu_written().
+       * Exclude them from ambient per-submit v6 read_ranges so host-copied
+       * textures do not permanently occupy the cached_mappable_wc budget. */
+      if (!handle_types &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+         flags |= AGX_BO_NO_AMBIENT_CPU_READ;
       /* A fresh kernel BO is zeroed; a BO from the cache is cleared. */
       if (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT)
          flags |= AGX_BO_ZERO_ON_REUSE;
@@ -1147,6 +1173,8 @@ hk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    }
 
    assert(!fixed_addr || mem->map == fixed_addr);
+   mem->map_offset = offset;
+   mem->map_range = size;
    *ppData = mem->map + offset;
 
    return VK_SUCCESS;
@@ -1162,8 +1190,24 @@ hk_UnmapMemory2KHR(VkDevice device,
       return VK_SUCCESS;
 
 #ifdef _WIN32
-   /* Drain this core's WC store buffer before releasing host mapping. */
+   /* Drain this core's WC store buffer and record the unmapped range for a
+    * one-shot UMA shadow sync before releasing the host mapping (once _map is
+    * NULL, ambient cached_mappable_wc/wb no longer includes this BO). */
    util_post_flush_fence();
+   if (mem->bo != NULL && mem->map_range > 0 &&
+       mem->map_offset < mem->bo->size &&
+       mem->map_range <= mem->bo->size - mem->map_offset &&
+       !(mem->bo->flags & (AGX_BO_READONLY | AGX_BO_EXEC | AGX_BO_NO_CPU_MAP))) {
+      VK_FROM_HANDLE(hk_device, win_dev, device);
+      if (mem->bo->flags & AGX_BO_WRITEBACK) {
+         (void)agx_bo_sync_for_device(mem->bo, (size_t)mem->map_offset,
+                                      (size_t)mem->map_range);
+         agx_d3dkmt_bo_flush_cpu_producer(&win_dev->dev, mem->bo);
+      }
+      agx_bo_mark_cpu_written(mem->bo, mem->map_offset, mem->map_range);
+   }
+   mem->map_offset = 0;
+   mem->map_range = 0;
 #endif
 
    if (mem->map_owned) {

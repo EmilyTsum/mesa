@@ -113,9 +113,48 @@ struct aurora_d3d12_resource_private {
 #define AURORA_D3D12_MAX_PSO_BINDINGS     256u
 #define AURORA_D3D12_MAX_QUEUES_PER_FAM   8u
 #define AURORA_D3D12_MAX_DSV_VARIANTS     32u
-#define AURORA_D3D12_MAX_BINDLESS_COUNT   65536u
+#define AURORA_D3D12_MAX_BINDLESS_COUNT   131072u
+#define AURORA_D3D12_MAX_BINDLESS_SETS    15u
+#define AURORA_D3D12_BINDLESS_THRESHOLD   256u
 #define AURORA_D3D12_GPU_DESC_BASE        UINT64_C(0xD312000000000000)
 #define AURORA_ROOT_PARAM_DIRECT_HEAP     (UINT32_MAX - 1u)
+
+enum aurora_d3d12_bindless_slot {
+   AURORA_BINDLESS_UBO           = 0,
+   AURORA_BINDLESS_SSBO          = 1,
+   AURORA_BINDLESS_SAMPLED_IMAGE = 2,
+   AURORA_BINDLESS_STORAGE_IMAGE = 3,
+   AURORA_BINDLESS_SAMPLER       = 4,
+   AURORA_BINDLESS_UTB           = 5,
+   AURORA_BINDLESS_STB           = 6,
+   AURORA_BINDLESS_ACCEL         = 7,
+   AURORA_BINDLESS_SLOT_COUNT    = 8,
+};
+
+static inline int
+aurora_d3d12_bindless_slot_for_type(VkDescriptorType t)
+{
+   switch (t) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      return AURORA_BINDLESS_UBO;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      return AURORA_BINDLESS_SSBO;
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      return AURORA_BINDLESS_SAMPLED_IMAGE;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      return AURORA_BINDLESS_STORAGE_IMAGE;
+   case VK_DESCRIPTOR_TYPE_SAMPLER:
+      return AURORA_BINDLESS_SAMPLER;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      return AURORA_BINDLESS_UTB;
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return AURORA_BINDLESS_STB;
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+      return AURORA_BINDLESS_ACCEL;
+   default:
+      return -1;
+   }
+}
 
 /* Queue family classes */
 enum aurora_d3d12_qclass {
@@ -151,6 +190,7 @@ struct aurora_d3d12_adapter;
 struct aurora_d3d12_device;
 struct aurora_d3d12_heap;
 struct aurora_d3d12_resource;
+struct aurora_d3d12_res_ref;
 struct aurora_d3d12_queue;
 struct aurora_d3d12_sched_group;
 struct aurora_d3d12_cmdalloc;
@@ -262,6 +302,7 @@ struct aurora_d3d12_vk_caps {
    uint32_t rt_shader_group_handle_alignment;
    uint32_t as_min_scratch_alignment;
    uint32_t max_sampler_anisotropy;
+   uint32_t max_bound_descriptor_sets;
    uint32_t subgroup_size;
    float    timestamp_period;
 };
@@ -313,6 +354,13 @@ struct aurora_d3d12_adapter {
    D3D12DDI_HRTTABLE video_process_cmdlist_rt_table;
 };
 
+struct aurora_d3d12_va_entry {
+   uint64_t start;
+   uint64_t end;
+   uint64_t max_end;
+   struct aurora_d3d12_resource *res;
+};
+
 struct aurora_d3d12_device {
    struct aurora_d3d12_adapter *adapter;
    D3D12DDI_HRTDEVICE rt_device;
@@ -341,6 +389,27 @@ struct aurora_d3d12_device {
    uint32_t qnext[AURORA_QCLASS_COUNT];
    VkQueue  vk_queues[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
    SRWLOCK  vk_queue_locks[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   SRWLOCK *vk_queue_lock_ptrs[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t vk_queue_retire_idx[AURORA_QCLASS_COUNT][AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   /* Per unique real VkQueue timeline semaphore and active-preparer set for
+    * non-blocking bindless view retirement. Each preparing ExecuteCommandLists
+    * batch claims a monotonic prep_id before descriptor materialization and
+    * retires it atomically alongside submitted_seq under prep_lock after
+    * QueueSubmit2 (or on unwind), preventing out-of-order queue overtaking
+    * from prematurely releasing displaced views. */
+#define AURORA_RETIRE_INLINE_PREPS 32u
+   struct aurora_d3d12_retire_timeline {
+      VkSemaphore sem;
+      SRWLOCK     prep_lock;
+      uint64_t    submitted_seq;
+      uint64_t    next_prep_id;
+      uint64_t    inline_preps[AURORA_RETIRE_INLINE_PREPS];
+      uint64_t   *active_preps;
+      uint32_t    active_prep_count;
+      uint32_t    active_prep_cap;
+      uint32_t    oom_active_preps;
+   } retire_timelines[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   uint32_t retire_timeline_count;
 
    uint32_t mem_type_local_import;
    uint32_t mem_type_device;
@@ -356,8 +425,14 @@ struct aurora_d3d12_device {
 
    /* Resource & heap lookup tables (GPU VA -> resource/heap, plus lock). */
    SRWLOCK res_lock;
+   SRWLOCK desc_lock;
    struct aurora_d3d12_resource *res_list;
+   struct aurora_d3d12_va_entry *res_va_entries;
+   uint32_t res_va_count;
+   uint32_t res_va_cap;
+   bool res_va_overflow;
    struct aurora_d3d12_heap *heap_list;
+   struct aurora_d3d12_desc_heap *desc_heap_list;
 
    /* Acceleration structure lookup table (GPU VA -> VkAccelerationStructureKHR). */
    SRWLOCK as_lock;
@@ -368,6 +443,8 @@ struct aurora_d3d12_device {
 
    /* Shared helper objects */
    VkDescriptorSetLayout empty_dsl;
+   VkDescriptorSet empty_dset;
+   VkDescriptorSetLayout bindless_dsl[AURORA_BINDLESS_SLOT_COUNT];
    VkSampler default_sampler;
    VkPipelineCache pipeline_cache;
    VkDescriptorPool fallback_desc_pool;
@@ -379,6 +456,16 @@ struct aurora_d3d12_device {
 
    /* Built-in SPIR-V compute clear pipelines */
    struct aurora_d3d12_uav_clear_state uav_clear;
+
+   /* Active MEM_WRITE_WATCH upload heaps (exact 4 KiB dirty-page sync). */
+   SRWLOCK ww_lock;
+   struct aurora_d3d12_heap *ww_heaps;
+   void **ww_addrs;
+
+   /* Set once D3D12Core invokes pfnSignalFence / pfnWaitForFence on this
+    * device, proving single-adapter fence DDIs are live so ExecuteCommandLists
+    * can defer WDDM<->HK queue sync across consecutive submits. */
+   volatile LONG ddi_fence_ops_observed;
 };
 
 /* =========================================================================
@@ -395,7 +482,17 @@ struct aurora_d3d12_heap {
    uint32_t kmd_flags;
    bool owns_km_alloc;
    bool is_primary;
+   bool track_external_map;
+   bool readback_only;
+   bool use_write_watch;
+   bool ww_demoted;
+   bool in_ww_list;
+   bool wc_via_vk;
+   bool cpu_via_vk;
+   SRWLOCK map_lock;
    void *cpu_ptr;
+   void *wc_ptr;
+   void *ww_ptr;
    LONG map_count;
 
    /* Zero-copy Honeykrisp backing for this WDDM allocation. */
@@ -403,12 +500,21 @@ struct aurora_d3d12_heap {
    VkBuffer vk_buffer; /* Whole-heap linear buffer for copies & buffer views */
    struct agx_bo *agx_bo;
    struct aurora_d3d12_heap *next;
+   struct aurora_d3d12_heap *ww_next;
+   struct aurora_d3d12_heap *ww_prev;
+};
+
+struct aurora_d3d12_res_ref {
+   volatile LONG refcount;
+   volatile LONG alive;
+   struct aurora_d3d12_resource *res;
 };
 
 struct aurora_d3d12_resource {
    struct aurora_d3d12_device *dev;
    struct aurora_d3d12_heap *heap; /* Committed owns its heap; placed borrows */
    struct aurora_d3d12_resource *next;
+   struct aurora_d3d12_res_ref *ref;
    D3D12DDI_HRTRESOURCE rt_resource;
    D3D12DDIARG_CREATERESOURCE_0003 desc;
    uint32_t num_castable_formats;
@@ -451,7 +557,7 @@ struct aurora_d3d12_view_ref {
    VkImageView vk_image_view_alt; /* set once, by compare-exchange */
    VkImageViewType alt_type;      /* 0: no alternate view */
    uint32_t alt_target_dim;       /* AURORA_BINDING_IMAGE_ARRAY or PLAIN */
-   struct aurora_d3d12_resource *alt_res;
+   struct aurora_d3d12_res_ref *alt_res_ref;
    DXGI_FORMAT alt_format;
    uint32_t alt_base_mip, alt_mip_count, alt_base_layer, alt_plane;
    UINT alt_mapping;
@@ -477,7 +583,7 @@ struct aurora_d3d12_descriptor {
    uint64_t byte_size;
    uint32_t stride; /* Structured buffer stride */
    uint32_t dimension;
-   struct aurora_d3d12_resource *res;
+   struct aurora_d3d12_res_ref *res_ref;
    struct aurora_d3d12_view_ref *view_ref;
    VkImageView vk_image_view;
    VkBufferView vk_buffer_view;
@@ -488,13 +594,18 @@ struct aurora_d3d12_descriptor {
    uint32_t plane_slice;
    uint32_t is_raw;
    uint32_t comp_mapping;
-   struct aurora_d3d12_resource *counter_res;
+   struct aurora_d3d12_res_ref *counter_res_ref;
    uint64_t counter_offset;
    uint32_t dsv_flags; /* D3D12DDI_CREATE_DSV_FLAG_READ_ONLY_* (DSV only) */
    uint8_t pad[4];
 };
 _Static_assert(sizeof(struct aurora_d3d12_descriptor) == AURORA_D3D12_DESCRIPTOR_SIZE,
                "descriptor slot must match AURORA_D3D12_DESCRIPTOR_SIZE");
+
+#define AURORA_DESC_CHUNK_SHIFT 6u
+#define AURORA_DESC_CHUNK_SIZE  (1u << AURORA_DESC_CHUNK_SHIFT)
+
+struct aurora_d3d12_bindless_entry;
 
 struct aurora_d3d12_desc_heap {
    struct aurora_d3d12_device *dev;
@@ -503,6 +614,30 @@ struct aurora_d3d12_desc_heap {
    uint32_t num_descriptors;
    struct aurora_d3d12_descriptor *slots;
    uint64_t gpu_base;
+   uint32_t max_written_plus1;
+   uint64_t write_gen;
+   uint64_t *chunk_gens;
+   uint32_t num_chunks;
+   /* Persistent canonical bindless VkDescriptorSets & backing pools owned by
+    * this descriptor heap so ResetCommandAllocator never destroys/re-zeroes or
+    * re-uploads large bindless tables every frame. */
+   SRWLOCK bindless_lock;
+   SRWLOCK bindless_mat_lock;
+   VkDescriptorPool *bindless_pools;
+   uint32_t bindless_pool_count;
+   uint32_t bindless_pool_cap;
+   struct aurora_d3d12_bindless_entry *bindless_entries;
+   uint32_t bindless_entry_count;
+   uint32_t bindless_entry_cap;
+   struct aurora_d3d12_retired_view {
+      struct aurora_d3d12_view_ref *vr;
+      uint64_t seq[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+      uint64_t wait_prep_id[AURORA_QCLASS_COUNT * AURORA_D3D12_MAX_QUEUES_PER_FAM];
+   } *retired_views;
+   uint32_t retired_view_count;
+   uint32_t retired_view_cap;
+   bool tracked_in_list;
+   struct aurora_d3d12_desc_heap *next;
 };
 
 /* =========================================================================
@@ -548,6 +683,7 @@ struct aurora_d3d12_rootsig {
 };
 
 struct aurora_d3d12_pso_binding {
+   uint32_t vk_set;
    uint32_t vk_binding;
    VkDescriptorType vk_type;
    uint32_t count;
@@ -655,6 +791,12 @@ struct aurora_d3d12_pso {
    uint32_t push_constant_bytes;
    uint32_t patch_control_points;
    uint32_t num_bindings;
+   uint32_t set0_binding_count;
+   uint64_t set0_root_param_mask;
+   bool set0_uses_cbv_heap;
+   bool set0_uses_sampler_heap;
+   uint32_t num_bindless_sets;
+   uint32_t bindless_binding_idx[AURORA_D3D12_MAX_BINDLESS_SETS];
    struct aurora_d3d12_pso_binding bindings[AURORA_D3D12_MAX_PSO_BINDINGS];
    VkShaderModule vk_cs;
    VkShaderModule vk_vs;
@@ -693,6 +835,8 @@ struct aurora_d3d12_async_submit {
    struct aurora_d3d12_async_submit *next;
    VkQueue submit_vkq;
    SRWLOCK *submit_lock;
+   uint32_t retire_idx;
+   uint64_t retire_prep_id;
    uint64_t in_val;
    uint64_t out_val;
    uint32_t count;
@@ -706,6 +850,7 @@ struct aurora_d3d12_queue {
    enum aurora_d3d12_qclass qclass;
    uint32_t vk_queue_family;
    uint32_t vk_queue_slot;
+   uint32_t retire_idx;
    VkQueue vk_queue;
    SRWLOCK *vk_queue_lock;
    HANDLE wddm_ctx_handle;
@@ -721,6 +866,11 @@ struct aurora_d3d12_queue {
    D3DKMT_HANDLE outbound_sync;
    uint64_t outbound_val;
    volatile LONG has_pending_wddm_wait;
+   /* Deferred HK -> WDDM context sync (protected by exec_lock). */
+   VkQueue pending_sync_vkq;
+   SRWLOCK *pending_sync_lock;
+   uint32_t pending_sync_fam;
+   volatile LONG pending_sync_dirty;
    /* Lazy async overflow worker for deep wait-before-signal chains so
     * ExecuteCommandLists never blocks the CPU thread on staging_ring. */
    SRWLOCK async_lock;
@@ -780,15 +930,27 @@ struct aurora_d3d12_cmdalloc {
    uint32_t cmdbuf_count;
    uint32_t cmdbuf_cap;
 
-   /* Growable descriptor pool chain */
+   /* Growable descriptor pool chains (Set 0 non-bindless sets, partitioned
+    * into ordinary compact pools and large-set pools so reset pools are reused
+    * sequentially without thrashing Destroy/CreateDescriptorPool every frame). */
    VkDescriptorPool *desc_pools;
    uint32_t desc_pool_count;
    uint32_t desc_pool_cap;
+   uint32_t desc_pool_cursor;
+   VkDescriptorPool *large_desc_pools;
+   uint32_t large_desc_pool_count;
+   uint32_t large_desc_pool_cap;
+   uint32_t large_desc_pool_cursor;
 
    /* Retained descriptor view refs alive until pool reset/destroy */
    struct aurora_d3d12_view_ref **retained_views;
    uint32_t retained_view_count;
    uint32_t retained_view_cap;
+
+   /* Retained resource liveness refs alive until pool reset/destroy */
+   struct aurora_d3d12_res_ref **retained_res_refs;
+   uint32_t retained_res_ref_count;
+   uint32_t retained_res_ref_cap;
 
    /* Temporary scratch VkImageViews (e.g. raw-uint UAV clear views) freed on reset */
    VkImageView *temp_views;
@@ -829,6 +991,36 @@ struct aurora_d3d12_root_binding {
    uint64_t gpu_va;
    uint32_t constants[AURORA_D3D12_MAX_ROOT_DWORDS];
    uint32_t num_constants;
+};
+
+struct aurora_d3d12_bindless_entry {
+   struct aurora_d3d12_desc_heap *heap;
+   uint64_t table_gpu_va;
+   uint32_t table_offset;
+   VkDescriptorType vk_type;
+   uint32_t image_dim;
+   bool is_uav_counter;
+   bool is_direct_heap;
+   uint32_t var_count;
+   VkDescriptorSet dset;
+   bool materialized;
+   uint64_t materialized_gen;
+   uint32_t materialized_cnt;
+};
+
+struct aurora_d3d12_used_bindless {
+   struct aurora_d3d12_desc_heap *heap;
+   uint32_t entry_idx;
+};
+
+struct aurora_d3d12_bound_dset_state {
+   VkPipelineLayout layout;
+   struct aurora_d3d12_pso *set0_pso;
+   struct aurora_d3d12_desc_heap *set0_cbv_heap;
+   struct aurora_d3d12_desc_heap *set0_sampler_heap;
+   uint64_t set0_root_vas[AURORA_D3D12_MAX_ROOT_PARAMS];
+   VkDescriptorSet sets[1u + AURORA_D3D12_MAX_BINDLESS_SETS];
+   uint32_t num_sets;
 };
 
 struct aurora_d3d12_deferred_dset {
@@ -910,6 +1102,17 @@ struct aurora_d3d12_bundle_op {
 };
 
 #define AURORA_D3D12_MAX_COPY_ALIASES 8u
+#define AURORA_D3D12_MAX_PENDING_CLEARS 16u
+
+struct aurora_d3d12_pending_clear {
+   bool is_dsv;
+   struct aurora_d3d12_descriptor desc;
+   VkClearColorValue color;
+   bool clear_depth;
+   bool clear_stencil;
+   float depth;
+   uint8_t stencil;
+};
 
 struct aurora_d3d12_copy_alias {
    struct aurora_d3d12_resource *dst;
@@ -989,6 +1192,14 @@ struct aurora_d3d12_cmdlist {
    uint32_t deferred_dset_count;
    uint32_t deferred_dset_cap;
 
+   /* Persistent heap bindless entries bound by this command list */
+   struct aurora_d3d12_used_bindless *used_bindless;
+   uint32_t used_bindless_count;
+   uint32_t used_bindless_cap;
+
+   /* Last bound descriptor sets per bind point (0=gfx, 1=compute, 2=rt) */
+   struct aurora_d3d12_bound_dset_state bound_dsets[3];
+
    /* Bundle recorded ops (only when type == D3D12DDI_COMMAND_LIST_TYPE_BUNDLE) */
    struct aurora_d3d12_bundle_op *bundle_ops;
    uint32_t bundle_op_count;
@@ -1005,6 +1216,43 @@ struct aurora_d3d12_cmdlist {
    struct aurora_d3d12_copy_alias copy_aliases[AURORA_D3D12_MAX_COPY_ALIASES];
    uint32_t copy_alias_count;
 
+   /* Deferred full-surface unpredicated RTV/DSV clears folded into
+    * LOAD_OP_CLEAR when the next render pass binds the same attachment view. */
+   struct aurora_d3d12_pending_clear pending_clears[AURORA_D3D12_MAX_PENDING_CLEARS];
+   uint32_t num_pending_clears;
+
+   /* Lazy UAV barrier state: narrows compute->compute UAV barriers to
+    * COMPUTE_SHADER -> COMPUTE_SHADER so Borealis keeps dispatches in one
+    * CDM stream while preserving full cross-CL and intra-CL ordering for
+    * graphics UAV writers (both pending_gfx_uav_for_* start true on Direct
+    * CL reset so prior CL graphics UAV writes are always ordered first). */
+   VkPipelineStageFlags2 uav_bar_src_for_compute;
+   VkPipelineStageFlags2 uav_bar_src_for_gfx;
+   bool pending_gfx_uav_for_compute;
+   bool pending_gfx_uav_for_gfx;
+   bool pending_compute_uav_write;
+   bool is_present_cmd;
+
+#define AURORA_GFX_DIRTY_PIPE         (1u << 0)
+#define AURORA_GFX_DIRTY_VP           (1u << 1)
+#define AURORA_GFX_DIRTY_SCISSOR      (1u << 2)
+#define AURORA_GFX_DIRTY_BLEND        (1u << 3)
+#define AURORA_GFX_DIRTY_STENCIL_REF  (1u << 4)
+#define AURORA_GFX_DIRTY_DEPTH_BIAS   (1u << 5)
+#define AURORA_GFX_DIRTY_DS_MASKS     (1u << 6)
+#define AURORA_GFX_DIRTY_SAMPLE_LOC   (1u << 7)
+#define AURORA_GFX_DIRTY_TOPO         (1u << 8)
+#define AURORA_GFX_DIRTY_VB           (1u << 9)
+#define AURORA_GFX_DIRTY_IB           (1u << 10)
+#define AURORA_GFX_DIRTY_PRIM_RESTART (1u << 11)
+#define AURORA_GFX_DIRTY_ALL          0xFFFu
+
+   uint32_t gfx_dirty;
+   uint32_t vb_dirty_mask;
+   uint32_t last_vb_layout_slots;
+   VkPipeline last_gfx_pipe;
+   VkIndexType last_ib_type;
+   bool last_topo_is_strip;
    bool gfx_state_dirty;
 };
 
@@ -1066,6 +1314,19 @@ struct aurora_d3d12_resource *aurora_d3d12_find_resource_by_va(
    struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
 bool aurora_d3d12_resource_is_cpu_readable(
    const struct aurora_d3d12_resource *res);
+struct aurora_d3d12_res_ref *aurora_d3d12_res_ref_create(
+   struct aurora_d3d12_resource *res);
+void aurora_d3d12_res_ref_add(struct aurora_d3d12_res_ref *rr);
+void aurora_d3d12_res_ref_release(struct aurora_d3d12_res_ref *rr);
+static inline struct aurora_d3d12_resource *
+aurora_d3d12_res_ref_live(const struct aurora_d3d12_res_ref *rr)
+{
+   return (rr && rr->alive) ? rr->res : NULL;
+}
+struct aurora_d3d12_resource *aurora_d3d12_find_resource_by_va_locked(
+   struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
+struct aurora_d3d12_res_ref *aurora_d3d12_find_resource_ref_by_va(
+   struct aurora_d3d12_device *dev, uint64_t gpu_va, uint64_t *out_offset);
 bool aurora_d3d12_resource_is_live(struct aurora_d3d12_device *dev,
                                    const struct aurora_d3d12_resource *res);
 const uint8_t *aurora_d3d12_resource_map_cpu(struct aurora_d3d12_device *dev,
@@ -1097,7 +1358,8 @@ void aurora_d3d12_fill_descriptor_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f)
 /* Adapter / TLS queue-sync submit wait & ctx capture helpers (aurora_d3d12_adapter.c) */
 void aurora_d3d12_set_pending_submit_wait(struct aurora_d3d12_device *dev,
                                           D3DKMT_HANDLE sync_obj,
-                                          uint64_t value);
+                                          uint64_t value,
+                                          const volatile uint64_t *cpu_va);
 bool aurora_d3d12_clear_pending_submit_wait(void);
 void aurora_d3d12_begin_submit_ctx_capture(struct aurora_d3d12_device *dev);
 uint32_t aurora_d3d12_end_submit_ctx_capture(HANDLE *out_ctxs, uint32_t max_ctxs);
@@ -1153,6 +1415,7 @@ void aurora_d3d12_fill_queue_device_funcs_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *
 void aurora_d3d12_fill_queue_device_funcs_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);
 void aurora_d3d12_fill_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_CORE_0001 *f);
 void aurora_d3d12_fill_video_queue_table(D3D12DDI_COMMAND_QUEUE_FUNCS_VIDEO_0020 *f);
+void aurora_d3d12_queue_sync_pending(struct aurora_d3d12_queue *q);
 HRESULT aurora_d3d12_fill_dxgi_table(void *pTable, SIZE_T tableSize,
                                      uint64_t ddi_version);
 
@@ -1193,6 +1456,9 @@ void aurora_d3d12_rt_set_pso1(struct aurora_d3d12_cmdlist *cmd,
                               struct aurora_d3d12_state_object *so);
 
 /* Raytracing pipelines and collections (aurora_d3d12_rt_pipeline.c) */
+void aurora_d3d12_flush_ww_heaps(struct aurora_d3d12_device *dev);
+void aurora_d3d12_heap_promote_cpu_write(struct aurora_d3d12_heap *heap);
+void aurora_d3d12_heap_disable_write_watch(struct aurora_d3d12_heap *heap);
 void aurora_d3d12_rt_pipeline_fill_device_0054(D3D12DDI_DEVICE_FUNCS_CORE_0054 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0075(D3D12DDI_DEVICE_FUNCS_CORE_0075 *f);
 void aurora_d3d12_rt_pipeline_fill_device_0088(D3D12DDI_DEVICE_FUNCS_CORE_0088 *f);

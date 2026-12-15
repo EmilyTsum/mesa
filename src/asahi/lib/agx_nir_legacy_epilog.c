@@ -290,6 +290,8 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
 
    unsigned rt_spill = key->link.rt_spill_base;
+   if (key->d3d12_finite_float_clamp)
+      NIR_PASS(_, b->shader, agx_nir_clamp_d3d12_float_outputs, &tib);
    NIR_PASS(_, b->shader, agx_nir_lower_tilebuffer, &tib, colormasks, &rt_spill,
             write_samples, &force_translucent, false, false);
    NIR_PASS(_, b->shader, agx_nir_lower_texture);

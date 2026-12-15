@@ -932,6 +932,9 @@ void APIENTRY aurora_ResourceConvert(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, D3D10
 void APIENTRY aurora_ResourceConvertRegion(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT,
                                            UINT, UINT, UINT, D3D10DDI_HRESOURCE, UINT,
                                            const D3D10_DDI_BOX *);
+void APIENTRY aurora_ResourceConvertRegion_11_1(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE, UINT,
+                                                UINT, UINT, UINT, D3D10DDI_HRESOURCE, UINT,
+                                                const D3D10_DDI_BOX *, UINT);
 void APIENTRY aurora_ResourceReadAfterWriteHazard(D3D10DDI_HDEVICE, D3D10DDI_HRESOURCE);
 void APIENTRY aurora_SRVReadAfterWriteHazard(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW,
                                              D3D10DDI_HRESOURCE);
@@ -1063,7 +1066,7 @@ void APIENTRY aurora_GenerateMips(D3D10DDI_HDEVICE, D3D10DDI_HSHADERRESOURCEVIEW
 
 SIZE_T APIENTRY aurora_CalcPrivateShaderSize(D3D10DDI_HDEVICE, const UINT *, const VOID *);
 SIZE_T APIENTRY aurora_CalcPrivateTessShaderSize(D3D10DDI_HDEVICE, const UINT *, const VOID *);
-SIZE_T APIENTRY aurora_CalcPrivateGSWithSOSize(D3D10DDI_HDEVICE, const VOID *);
+SIZE_T APIENTRY aurora_CalcPrivateGSWithSOSize(D3D10DDI_HDEVICE, const VOID *, const VOID *);
 void APIENTRY aurora_CreateVertexShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, const VOID *);
 void APIENTRY aurora_CreatePixelShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER, const VOID *);
 void APIENTRY aurora_CreateComputeShader(D3D10DDI_HDEVICE, const UINT *, D3D10DDI_HSHADER, D3D10DDI_HRTSHADER);

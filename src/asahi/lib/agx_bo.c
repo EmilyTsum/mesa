@@ -503,12 +503,12 @@ agx_bo_cache_miss_reason(struct agx_device *dev, size_t size, size_t align,
 
 static void
 agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
-                             struct list_head *evicted)
+                             struct list_head *evicted, unsigned max_evict)
 {
    simple_mtx_assert_locked(&dev->bo_cache.lock);
 
-#ifdef _WIN32
    unsigned count = 0;
+#ifdef _WIN32
    /* A frontend can keep its burst working set (batch encoders and pools,
     * discard renames, transient targets) across idle periods: below the
     * floor nothing ages out, so the first frames after a pause do not pay
@@ -543,12 +543,8 @@ agx_bo_cache_evict_stale_bos(struct agx_device *dev, int64_t now_sec,
       agx_bo_cache_remove_locked(dev, entry);
       list_addtail(&entry->bucket_link, evicted);
       agx_perf_count_free(AGX_PERF_FREE_STALE, entry->size);
-#ifdef _WIN32
-      /* Bound synchronous eviction on the render thread per put so a burst of
-       * aged BOs cannot stall a frame with dozens of DestroyAllocation calls. */
-      if (++count >= 2u)
+      if (max_evict != 0u && ++count >= max_evict)
          break;
-#endif
    }
 }
 
@@ -591,7 +587,13 @@ agx_bo_cache_idle_trim(void *data)
       simple_mtx_lock(&dev->bo_cache.lock);
       agx_bo_cache_evict_stale_bos(dev,
                                    os_time_get_nano() / INT64_C(1000000000),
-                                   &evicted);
+                                   &evicted,
+#ifdef _WIN32
+                                   16u
+#else
+                                   0u
+#endif
+      );
       bool pending = !list_is_empty(&dev->bo_cache.lru);
       simple_mtx_unlock(&dev->bo_cache.lock);
       agx_bo_cache_free_list(dev, &evicted);
@@ -609,9 +611,14 @@ agx_bo_cache_idle_trim(void *data)
 void
 agx_bo_cache_start_idle_trim(struct agx_device *dev)
 {
+#if defined(HAVE_LIBDRM) || defined(_WIN32)
 #ifdef HAVE_LIBDRM
    if (dev->ops.bo_free != agx_drm_bo_close && !dev->is_virtio)
       return;
+#else
+   if (dev->ops.bo_free == NULL)
+      return;
+#endif
    if (mtx_init(&dev->bo_cache.idle_lock, mtx_plain) != thrd_success)
       return;
    if (u_cnd_monotonic_init(&dev->bo_cache.idle_cond) != thrd_success) {
@@ -691,7 +698,13 @@ agx_bo_cache_put_locked(struct agx_device *dev, struct agx_bo *bo,
 
    /* Collect stale BOs under bo_cache.lock; the caller frees them after
     * releasing bo_cache.lock (while still holding bo_map_lock). */
-   agx_bo_cache_evict_stale_bos(dev, now_sec, evicted);
+   agx_bo_cache_evict_stale_bos(dev, now_sec, evicted,
+#ifdef _WIN32
+                                2u
+#else
+                                0u
+#endif
+   );
 
    /* Fast-path check under bo_cache.lock avoids taking idle_lock on steady-
     * state puts. Race-free with agx_bo_cache_idle_trim():
@@ -1148,6 +1161,8 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       return NULL;
    }
 
+   bo->reused = reused;
+
    /* A cache fetch owns this unreferenced, unlinked BO exclusively. Clear it
     * before publishing the new reference; a failed map must neither expose
     * stale contents nor put an unmappable object back into the cache. */
@@ -1160,6 +1175,12 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
          return NULL;
       }
       memset(map, 0, bo->size);
+      if (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC)
+         (void)agx_bo_sync_for_device(bo, 0, bo->size);
+      else if (bo->flags & AGX_BO_NO_AMBIENT_CPU_READ) {
+         (void)agx_bo_sync_for_device(bo, 0, bo->size);
+         agx_bo_mark_cpu_written(bo, 0, bo->size);
+      }
    }
 
    if (unlikely(agx_perfstats_on) && !reused) {

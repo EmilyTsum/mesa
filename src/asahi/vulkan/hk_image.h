@@ -85,6 +85,11 @@ struct hk_image_plane {
    uint64_t bo_offset_B;
    uint32_t rem;
 
+   /* True when this plane is bound to a VM-private, non-primary, non-shareable,
+    * non-CPU-mappable BO (AGX_BO_NO_CPU_MAP), which can never be a WDDM
+    * primary or CPU-visible shadow slab under the v6 primary-write contract. */
+   bool no_cpu_map_private;
+
    /* If the image has sparse residency, its residency is tracked in this
     * secondary page table. Otherwise, this map is NULL.
     */
@@ -106,6 +111,8 @@ struct hk_image_capture {
    uint64_t plane_va[3];
    uint64_t sparse_map_va[3];
 };
+
+struct hk_queue;
 
 struct hk_image {
    struct vk_image vk;
@@ -130,6 +137,15 @@ struct hk_image {
     * driver-owned shadow, which a queue family acquire decodes into. */
    bool ax03;
    struct agx_bo *ax03_shadow;
+
+   /* Per-plane bitmask of mip levels whose compression metadata initialization
+    * has completed on the GPU (published only after the initializing queue's
+    * timeline reaches meta_init_point, never at command-buffer record time). */
+   uint32_t meta_init_done_mips[3];
+   /* Submission-time pending init state protected by dev->meta_init_lock. */
+   struct hk_queue *meta_init_queue;
+   uint64_t meta_init_point;
+   uint32_t meta_init_pending_mips[3];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
@@ -144,6 +160,22 @@ static inline uint64_t
 hk_image_base_address(const struct hk_image *image, uint8_t plane)
 {
    return hk_image_plane_base_address(&image->planes[plane]);
+}
+
+static inline bool
+hk_image_is_no_cpu_map_private(const struct hk_image *image)
+{
+   if (!image || image->plane_count == 0 ||
+       (image->vk.create_flags &
+        (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+         VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+         VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)))
+      return false;
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      if (!image->planes[p].no_cpu_map_private)
+         return false;
+   }
+   return true;
 }
 
 static inline bool

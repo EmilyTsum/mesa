@@ -34,9 +34,15 @@ create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
                   UINT array_size, UINT plane_slice)
 {
    memset(rtv, 0, sizeof(*rtv));
+   if (!dev || !res) {
+      aurora_set_error(dev, E_OUTOFMEMORY);
+      return;
+   }
+   aurora_lock(dev);
    bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
    struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
-   if (!res || !plane_res) {
+   if (!plane_res) {
+      aurora_unlock(dev);
       /* Per D3D11 UMD DDI contract, CreateRTV may only report E_OUTOFMEMORY
        * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
       aurora_set_error(dev, E_OUTOFMEMORY);
@@ -69,6 +75,7 @@ create_rtv_common(struct aurora_device *dev, struct aurora_rtv *rtv,
             ? max_layer
             : MIN2(first_layer + array_size - 1u, max_layer);
    }
+   aurora_unlock(dev);
 }
 
 void APIENTRY
@@ -222,8 +229,15 @@ aurora_CreateDSV(D3D10DDI_HDEVICE hDevice,
 
    struct aurora_resource *res =
       (struct aurora_resource *)pArgs->hDrvResource.pDrvPrivate;
-   if (!res || !res->prsrc) {
-      aurora_set_error(dev, E_INVALIDARG);
+   if (!res) {
+      aurora_set_error(dev, E_OUTOFMEMORY);
+      return;
+   }
+   aurora_lock(dev);
+   if (!res->prsrc) {
+      aurora_unlock(dev);
+      /* Per D3D11 UMD DDI contract, CreateDSV may only report E_OUTOFMEMORY. */
+      aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
 
@@ -260,6 +274,7 @@ aurora_CreateDSV(D3D10DDI_HDEVICE hDevice,
             : MIN2(first + count - 1u, max_layer);
    }
    dsv->surf.texture = res->prsrc;
+   aurora_unlock(dev);
 }
 
 void APIENTRY
@@ -309,9 +324,15 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
                   UINT first_array, UINT array_size, UINT plane_slice)
 {
    memset(srv, 0, sizeof(*srv));
+   if (!dev || !dev->pctx || !res) {
+      aurora_set_error(dev, E_OUTOFMEMORY);
+      return;
+   }
+   aurora_lock(dev);
    bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
    struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
-   if (!dev || !dev->pctx || !res || !plane_res) {
+   if (!plane_res) {
+      aurora_unlock(dev);
       /* Per D3D11 UMD DDI contract, CreateSRV may only report E_OUTOFMEMORY
        * (never E_INVALIDARG, which causes d3d11.dll to remove the device). */
       aurora_set_error(dev, E_OUTOFMEMORY);
@@ -330,6 +351,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       srv->is_raw_or_struct = true;
       srv->buf_offset = first_elem * 4u;
       srv->buf_size = num_elems * 4u;
+      aurora_unlock(dev);
       return;
    }
    if ((dim == D3D10DDIRESOURCE_BUFFER || dim == D3D11DDIRESOURCE_BUFFEREX) &&
@@ -337,6 +359,7 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       srv->is_raw_or_struct = true;
       srv->buf_offset = first_elem * res->structure_stride;
       srv->buf_size = num_elems * res->structure_stride;
+      aurora_unlock(dev);
       return;
    }
 
@@ -421,7 +444,6 @@ create_srv_common(struct aurora_device *dev, struct aurora_srv *srv,
       }
    }
 
-   aurora_lock(dev);
    srv->view = dev->pctx->create_sampler_view(dev->pctx, plane_res, &srv->templ);
    aurora_unlock(dev);
 }
@@ -612,9 +634,15 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
                   UINT plane_slice)
 {
    memset(uav, 0, sizeof(*uav));
+   if (!dev || !res) {
+      aurora_set_error(dev, E_OUTOFMEMORY);
+      return;
+   }
+   aurora_lock(dev);
    bool is_uv = aurora_view_selects_uv_plane(res, fmt, plane_slice);
    struct pipe_resource *plane_res = aurora_res_plane_prsrc(res, is_uv);
-   if (!res || !plane_res) {
+   if (!plane_res) {
+      aurora_unlock(dev);
       aurora_set_error(dev, E_OUTOFMEMORY);
       return;
    }
@@ -631,25 +659,32 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
                         D3D11_DDI_BUFFER_UAV_FLAG_COUNTER)) &&
           dev->pctx) {
          uint32_t zero = 0u;
-         aurora_lock(dev);
          uav->counter_res = pipe_buffer_create_with_data(
             dev->pctx, PIPE_BIND_SHADER_BUFFER, PIPE_USAGE_DEFAULT,
             sizeof(zero), &zero);
-         aurora_unlock(dev);
       }
       if (buf_flags & D3D11_DDI_BUFFER_UAV_FLAG_RAW) {
          uav->is_raw_or_struct = true;
          uav->buf_offset = first_elem * 4u;
          uav->buf_size = num_elems * 4u;
+         aurora_unlock(dev);
          return;
       }
       if (res->structure_stride > 0u && fmt == DXGI_FORMAT_UNKNOWN) {
          uav->is_raw_or_struct = true;
          uav->buf_offset = first_elem * res->structure_stride;
          uav->buf_size = num_elems * res->structure_stride;
+         aurora_unlock(dev);
          return;
       }
       enum pipe_format pf = aurora_dxgi_to_pipe_format(fmt);
+      if (pf == PIPE_FORMAT_NONE) {
+         aurora_log_err("CreateUAV: unsupported typed buffer format %u",
+                        (unsigned)fmt);
+         aurora_unlock(dev);
+         aurora_set_error(dev, E_OUTOFMEMORY);
+         return;
+      }
       unsigned elem_sz = util_format_get_blocksize(pf);
       uav->img_templ.resource = plane_res;
       uav->img_templ.format = pf;
@@ -657,6 +692,7 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
       uav->img_templ.shader_access = PIPE_IMAGE_ACCESS_READ_WRITE;
       uav->img_templ.u.buf.offset = first_elem * elem_sz;
       uav->img_templ.u.buf.size = num_elems * elem_sz;
+      aurora_unlock(dev);
       return;
    }
 
@@ -676,6 +712,7 @@ create_uav_common(struct aurora_device *dev, struct aurora_uav *uav,
       (array_size == (UINT)-1 || array_size == 0u)
          ? max_lyr
          : MIN2(first_layer + array_size - 1u, max_lyr);
+   aurora_unlock(dev);
 }
 
 void APIENTRY
@@ -1439,6 +1476,7 @@ ensure_clear_pipeline_locked(struct aurora_device *dev)
       rs.fill_front = PIPE_POLYGON_MODE_FILL;
       rs.fill_back = PIPE_POLYGON_MODE_FILL;
       rs.scissor = 1;
+      rs.multisample = 1;
       rs.line_width = 1.0f;
       rs.point_size = 1.0f;
       dev->clear_rast_cso = dev->pctx->create_rasterizer_state(dev->pctx, &rs);
@@ -1523,6 +1561,34 @@ aurora_float_to_pipe_color(enum pipe_format pf, const FLOAT Color[4],
       }
    } else {
       memcpy(out->f, Color, sizeof(float) * 4u);
+      /* D3D11 Spec §3.2.3.4 / §3.2.3.5: clamp finite overflow to max finite
+       * while preserving +/-Inf and NaN (and negative -> 0 on R11G11B10_FLOAT). */
+      if (pf == PIPE_FORMAT_R11G11B10_FLOAT) {
+         const float max_c[3] = { 65024.0f, 65024.0f, 64512.0f };
+         for (unsigned k = 0; k < 3u; ++k) {
+            float v = out->f[k];
+            if (v < INFINITY) {
+               if (v < 0.0f)
+                  v = 0.0f;
+               else if (v > max_c[k])
+                  v = max_c[k];
+               out->f[k] = v;
+            }
+         }
+      } else if (pf == PIPE_FORMAT_R16_FLOAT ||
+                 pf == PIPE_FORMAT_R16G16_FLOAT ||
+                 pf == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+         for (unsigned k = 0; k < 4u; ++k) {
+            float v = out->f[k];
+            if (isfinite(v)) {
+               if (v > 65504.0f)
+                  v = 65504.0f;
+               else if (v < -65504.0f)
+                  v = -65504.0f;
+               out->f[k] = v;
+            }
+         }
+      }
    }
 }
 
@@ -1724,9 +1790,15 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
+   void *saved_gs = dev->bound_gs_cso;
    void *saved_blend = dev->bound_blend_cso;
    aurora_bind_vs_locked(dev, dev->clear_vs_cso);
    aurora_bind_fs_locked(dev, dev->clear_fs_cso);
+   aurora_bind_gs_locked(dev, NULL);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, NULL);
    aurora_bind_blend_locked(dev, dev->clear_blend_cso);
    aurora_bind_dsa_locked(dev, dev->clear_dsa_cso);
    aurora_bind_rast_locked(dev, dev->clear_rast_cso);
@@ -1779,6 +1851,11 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    /* Restore caller's pipeline state. */
    aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_gs_locked(dev, saved_gs);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, dev->hs->cso);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, dev->ds->cso);
    aurora_bind_blend_locked(dev,
       saved_blend ? saved_blend
                   : ((dev->blend && dev->blend->cso) ? dev->blend->cso
@@ -1794,12 +1871,21 @@ clear_rtv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
       dev->velems_dirty = true;
    if (sample_mask_changed)
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
-   dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0,
-      dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
+   if (dev->cb_res[AURORA_STAGE_PS][0] && dev->cb_res[AURORA_STAGE_PS][0]->cb_cpu) {
+      dev->cb_bound_ver[AURORA_STAGE_PS][0] = 0u;
+      dev->cb_dirty[AURORA_STAGE_PS] = true;
+   } else {
+      dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_FRAGMENT, 0,
+         dev->cbs[AURORA_STAGE_PS][0].buffer ? &dev->cbs[AURORA_STAGE_PS][0] : NULL);
+   }
    if (vp_changed && dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
-   if (dev->num_scissors > 0u)
+   if (dev->num_scissors > 0u) {
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
+   } else {
+      dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
+      dev->scissor_dirty = true;
+   }
    if (!reuse_fb)
       dev->fb_dirty = true;
 }
@@ -1837,9 +1923,15 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
    void *saved_velems = dev->bound_velems_cso;
    void *saved_vs = dev->bound_vs_cso;
    void *saved_fs = dev->bound_fs_cso;
+   void *saved_gs = dev->bound_gs_cso;
    void *saved_blend = dev->bound_blend_cso;
    aurora_bind_vs_locked(dev, dev->clear_dsv_vs_cso);
    aurora_bind_fs_locked(dev, dev->clear_fs_cso);
+   aurora_bind_gs_locked(dev, NULL);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, NULL);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, NULL);
    aurora_bind_blend_locked(dev, dev->clear_blend_cso);
    aurora_bind_dsa_locked(dev, dev->clear_dsv_dsa_cso);
    aurora_bind_rast_locked(dev, dev->clear_rast_cso);
@@ -1890,6 +1982,11 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
 
    aurora_bind_vs_locked(dev, saved_vs ? saved_vs : (dev->vs ? dev->vs->cso : NULL));
    aurora_bind_fs_locked(dev, saved_fs);
+   aurora_bind_gs_locked(dev, saved_gs);
+   if (dev->hs && dev->pctx->bind_tcs_state)
+      dev->pctx->bind_tcs_state(dev->pctx, dev->hs->cso);
+   if (dev->ds && dev->pctx->bind_tes_state)
+      dev->pctx->bind_tes_state(dev->pctx, dev->ds->cso);
    aurora_bind_blend_locked(dev,
       saved_blend ? saved_blend
                   : ((dev->blend && dev->blend->cso) ? dev->blend->cso
@@ -1905,12 +2002,21 @@ clear_dsv_rects_locked(struct aurora_device *dev, struct aurora_resource *res,
       dev->velems_dirty = true;
    if (sample_mask_changed)
       dev->pctx->set_sample_mask(dev->pctx, dev->sample_mask);
-   dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_VERTEX, 0,
-      dev->cbs[AURORA_STAGE_VS][0].buffer ? &dev->cbs[AURORA_STAGE_VS][0] : NULL);
+   if (dev->cb_res[AURORA_STAGE_VS][0] && dev->cb_res[AURORA_STAGE_VS][0]->cb_cpu) {
+      dev->cb_bound_ver[AURORA_STAGE_VS][0] = 0u;
+      dev->cb_dirty[AURORA_STAGE_VS] = true;
+   } else {
+      dev->pctx->set_constant_buffer(dev->pctx, MESA_SHADER_VERTEX, 0,
+         dev->cbs[AURORA_STAGE_VS][0].buffer ? &dev->cbs[AURORA_STAGE_VS][0] : NULL);
+   }
    if (dev->num_viewports > 0u)
       dev->pctx->set_viewport_states(dev->pctx, 0, dev->num_viewports, dev->viewports);
-   if (dev->num_scissors > 0u)
+   if (dev->num_scissors > 0u) {
       dev->pctx->set_scissor_states(dev->pctx, 0, dev->num_scissors, dev->scissors);
+   } else {
+      dev->pctx->set_scissor_states(dev->pctx, 0, 1, &dev->scissors[0]);
+      dev->scissor_dirty = true;
+   }
    dev->fb_dirty = true;
 }
 
@@ -2370,8 +2476,8 @@ aurora_CalcPrivateTessShaderSize(D3D10DDI_HDEVICE d, const UINT *code, const VOI
 { (void)d; (void)code; (void)sigs; return sizeof(struct aurora_shader); }
 
 SIZE_T APIENTRY
-aurora_CalcPrivateGSWithSOSize(D3D10DDI_HDEVICE d, const VOID *p)
-{ (void)d; (void)p; return sizeof(struct aurora_shader); }
+aurora_CalcPrivateGSWithSOSize(D3D10DDI_HDEVICE d, const VOID *p, const VOID *sigs)
+{ (void)d; (void)p; (void)sigs; return sizeof(struct aurora_shader); }
 
 static void
 extract_signatures(const struct aurora_device *dev, mesa_shader_stage stage,

@@ -2784,13 +2784,16 @@ hk_physical_device_init_common(struct hk_instance *instance,
     * or CPU-write-only UPLOAD/UMA heaps in CPU write-back (MmCached) overflows
     * the v6 256 MiB per-submit read-range cap and leaves scene data non-coherent.
     * Conversely, putting READBACK heaps in uncached WC memory stalls ARM64 CPU
-    * reads by >200 ms/frame. Expose three unified types on _WIN32:
+    * reads by >200 ms/frame. Expose three unified types on _WIN32, with WC
+    * before WB so generic HOST_VISIBLE | HOST_COHERENT callers (Zink, DXVK,
+    * Vulkan upload buffers) pick write-combined memory and only explicit
+    * HOST_CACHED callers get WB:
     *   0: DEVICE_LOCAL (WC, non-host-visible) — D3D12 DEFAULT heaps
-    *   1: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (WB) —
-    *      D3D12 READBACK / CUSTOM WRITE_BACK heaps (fast cached CPU reads)
-    *   2: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (WC) — D3D12 UPLOAD and
-    *      CUSTOM WRITE_COMBINE L0 UMA heaps (zero DC CVAC flush, full write-
-    *      combine streaming bandwidth, unbounded GPU coherency). */
+    *   1: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (WC) — Zink/Vulkan
+    *      upload/VBO/dynamic heaps and D3D12 UPLOAD / CUSTOM WRITE_COMBINE
+    *      heaps (zero DC CVAC flush, full WC streaming bandwidth)
+    *   2: DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED (WB) —
+    *      D3D12 READBACK / staging heaps (fast cached CPU reads). */
 #ifdef _WIN32
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
@@ -2799,13 +2802,13 @@ hk_physical_device_init_common(struct hk_instance *instance,
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };
    pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
       .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
       .heapIndex = sysmem_heap_idx,
    };

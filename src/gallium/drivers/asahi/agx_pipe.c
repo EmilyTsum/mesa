@@ -1547,6 +1547,7 @@ agx_alloc_staging(struct pipe_screen *screen, struct agx_resource *rsc,
    }
 
    tmpl.last_level = 0;
+   tmpl.flags = 0;
 
    /* Linear is incompatible with depth/stencil, so we convert */
    tmpl.format = agx_staging_format(rsc->layout.format);
@@ -1661,6 +1662,51 @@ agx_stage_buffer_write(struct agx_context *ctx, struct agx_resource *rsrc,
    return agx_any_batch_uses_resource(ctx, rsrc);
 }
 
+#ifdef _WIN32
+static bool
+agx_should_stage_texture_write(struct agx_context *ctx,
+                               struct agx_resource *rsrc, unsigned level,
+                               unsigned usage, const struct pipe_box *box)
+{
+   struct pipe_resource *prsrc = &rsrc->base.b;
+   if (!ctx || !rsrc || !box || box->width <= 0 || box->height <= 0 ||
+       box->depth <= 0)
+      return false;
+   if (prsrc->target != PIPE_TEXTURE_2D &&
+       prsrc->target != PIPE_TEXTURE_2D_ARRAY)
+      return false;
+   if (level >= rsrc->layout.levels || prsrc->nr_samples > 1 ||
+       rsrc->separate_stencil)
+      return false;
+   if ((usage & PIPE_MAP_WRITE) == 0 ||
+       (usage & (PIPE_MAP_READ | PIPE_MAP_DIRECTLY | PIPE_MAP_UNSYNCHRONIZED |
+                 PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT | PIPE_MAP_DONTBLOCK |
+                 TC_TRANSFER_MAP_THREADED_UNSYNC | PIPE_MAP_THREAD_SAFE)))
+      return false;
+   /* Only stage when direct whole-resource shadowing is unavailable (shared
+    * textures, texture arrays, or partial writes), so single-slice private
+    * whole-resource discards keep fast BO renaming. */
+   if (!agx_resource_is_shared(rsrc) && prsrc->array_size <= 1 &&
+       (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE))
+      return false;
+   if (util_format_is_depth_or_stencil(rsrc->layout.format) ||
+       util_format_is_compressed(rsrc->layout.format) ||
+       util_format_is_srgb(rsrc->layout.format))
+      return false;
+
+   enum pipe_format stg_fmt = agx_staging_format(rsrc->layout.format);
+   struct pipe_screen *pscreen = ctx->base.screen;
+   if (!pscreen ||
+       !pscreen->is_format_supported(pscreen, stg_fmt, PIPE_TEXTURE_2D, 0, 0,
+                                     PIPE_BIND_RENDER_TARGET |
+                                        PIPE_BIND_SAMPLER_VIEW))
+      return false;
+
+   while (agx_cleanup_batches(ctx) >= 0) {}
+   return agx_any_batch_uses_resource(ctx, rsrc);
+}
+#endif
+
 static struct agx_transfer *
 agx_alloc_transfer(struct agx_context *ctx, unsigned usage)
 {
@@ -1734,13 +1780,18 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
    if (level >= rsrc->layout.levels)
       return NULL;
 
-   /* For compression (and non-CPU-visible D3DKMT Local-Segment shared/primary
-    * textures), use a CPU-visible staging BO + GPU blit.
+   /* For compression, non-CPU-visible D3DKMT Local-Segment shared/primary
+    * textures, or busy write-only shared/array/partial texture uploads (e.g.
+    * per-frame NV12 video uploads), use a CPU-visible staging BO + async GPU
+    * blit instead of stalling the CPU on in-flight GPU work.
     */
    bool staging_blit = ail_is_level_logically_compressed(&rsrc->layout, level)
 #ifdef _WIN32
                        || (resource->target != PIPE_BUFFER && rsrc->bo &&
                            (rsrc->bo->flags & AGX_BO_NO_CPU_MAP) != 0)
+                       || (!off_driver_thread &&
+                           agx_should_stage_texture_write(ctx, rsrc, level,
+                                                          usage, box))
 #endif
       ;
 
@@ -1885,7 +1936,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
          agx_resource_set_valid(rsrc, level);
       }
 
-      uint32_t offset =
+      uint64_t offset =
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       uint8_t *base = (uint8_t *)agx_bo_map(rsrc->bo);
@@ -1910,6 +1961,9 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
        util_format_is_depth_or_stencil(prsrc->format) ||
 #ifdef _WIN32
        (rsrc->bo && (rsrc->bo->flags & AGX_BO_NO_CPU_MAP)) ||
+       agx_should_stage_texture_write(agx_context(pctx), rsrc, level,
+                                      usage | PIPE_MAP_WRITE | PIPE_MAP_DISCARD_RANGE,
+                                      box) ||
 #endif
        !ail_is_level_twiddled_uncompressed(&rsrc->layout, level)) {
       u_default_texture_subdata(pctx, prsrc, level, usage, box, data, stride,
@@ -4320,7 +4374,9 @@ agx_gallium_code_alloc(struct agx_device *dev, size_t size, uint32_t *offset)
        at > screen->code_heap_chunk->size - size) {
       struct agx_bo *chunk = agx_bo_create(
          dev, MAX2(AGX_GALLIUM_CODE_CHUNK_SIZE, size), 0,
-         AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code heap");
+         AGX_BO_EXEC | AGX_BO_LOW_VA |
+            (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Shader code heap");
       if (!chunk || !agx_bo_map(chunk)) {
          agx_bo_unreference(dev, chunk);
          goto out;

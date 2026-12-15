@@ -104,14 +104,23 @@ struct nir_shader;
 #define BARRIER_RENDER  (1 << DRM_ASAHI_SUBQUEUE_RENDER)
 #define BARRIER_COMPUTE (1 << DRM_ASAHI_SUBQUEUE_COMPUTE)
 
+struct agx_cpu_read_range {
+   uint64_t address;
+   uint64_t size;
+   uint64_t bo_va;
+   uint64_t bo_end;
+   bool explicit_sync;
+};
+
 struct agx_submit_virt {
    uint32_t extres_count;
    struct asahi_ccmd_submit_res *extres;
    uint32_t ring_idx;
    const struct agx_primary_write_set *primary_writes;
    const struct agx_primary_write_set *primary_reads;
-   const struct agx_primary_write_range *cpu_read_ranges;
+   const struct agx_cpu_read_range *cpu_read_ranges;
    uint32_t cpu_read_count;
+   bool cpu_reads_overflow;
    bool has_primary_write;
    bool defer_submit;
 };
@@ -153,6 +162,13 @@ typedef struct {
     * winsys publishes the range through D3DKMTInvalidateCache. */
    int (*bo_sync_for_device)(struct agx_device *dev, struct agx_bo *bo,
                              size_t offset, size_t size);
+   /* Record a CPU-written GPU VA range on an AGX_BO_EXPLICIT_CPU_SYNC or
+    * freshly-unmapped/write-watched BO so the next v6 submit includes it once
+    * in read_ranges for UMA shadow sync. bo_va/bo_end bound same-BO coalescing
+    * so unrelated BOs are never bridged. NULL for non-D3DKMT backends. */
+   void (*mark_va_cpu_written)(struct agx_device *dev, uint64_t gpu_va,
+                               uint64_t size, uint64_t bo_va, uint64_t bo_end,
+                               bool is_explicit_sync);
    /* Normalize caller BO flags before BO-cache lookup and allocation so cache
     * bucket/equality checks match the flags stored on newly created BOs. */
    enum agx_bo_flags (*bo_normalize_flags)(struct agx_device *dev,
@@ -389,6 +405,45 @@ agx_bo_sync_for_device(struct agx_bo *bo, size_t offset, size_t size)
    if (bo->dev->ops.bo_sync_for_device == NULL)
       return 0;
    return bo->dev->ops.bo_sync_for_device(bo->dev, bo, offset, size);
+}
+
+static inline void
+agx_device_mark_va_cpu_written_bounded(struct agx_device *dev, uint64_t gpu_va,
+                                       uint64_t size, uint64_t bo_va,
+                                       uint64_t bo_end, bool is_explicit_sync)
+{
+   if (dev != NULL && dev->ops.mark_va_cpu_written != NULL && size > 0 &&
+       gpu_va <= UINT64_MAX - size) {
+      const bool valid_bo =
+         bo_end > bo_va && bo_va <= gpu_va && bo_end >= gpu_va + size;
+      dev->ops.mark_va_cpu_written(dev, gpu_va, size,
+                                   valid_bo ? bo_va : gpu_va,
+                                   valid_bo ? bo_end : (gpu_va + size),
+                                   is_explicit_sync);
+   }
+}
+
+static inline void
+agx_device_mark_va_cpu_written(struct agx_device *dev, uint64_t gpu_va,
+                               uint64_t size, bool is_explicit_sync)
+{
+   agx_device_mark_va_cpu_written_bounded(dev, gpu_va, size, gpu_va,
+                                          gpu_va + size, is_explicit_sync);
+}
+
+static inline void
+agx_bo_mark_cpu_written(struct agx_bo *bo, uint64_t offset, uint64_t size)
+{
+   if (bo == NULL || bo->dev == NULL || bo->va == NULL || size == 0 ||
+       offset >= bo->size)
+      return;
+   if (bo->dev->ops.mark_va_cpu_written != NULL) {
+      const uint64_t clamped =
+         size < bo->size - offset ? size : bo->size - offset;
+      bo->dev->ops.mark_va_cpu_written(
+         bo->dev, bo->va->addr + offset, clamped, bo->va->addr,
+         bo->va->addr + bo->size, (bo->flags & AGX_BO_EXPLICIT_CPU_SYNC) != 0);
+   }
 }
 
 /*

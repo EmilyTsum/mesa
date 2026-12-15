@@ -15,7 +15,8 @@
 static HRESULT
 submit_present(struct aurora_device *dev, struct aurora_resource *src,
                UINT src_sub, struct aurora_resource *dst, UINT dst_sub,
-               DXGI_DDI_PRESENT_FLAGS flags, void *dxgi_ctx, const char *tag)
+               DXGI_DDI_PRESENT_FLAGS flags, const RECT *dirty_rects,
+               UINT dirty_count, void *dxgi_ctx, const char *tag)
 {
    AGX_PERF_SITE_SCOPE(AGX_PERF_SITE_PRESENT);
    static volatile LONG log_count = 0;
@@ -52,10 +53,10 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
    if (!skip_unshared_blt_cb &&
        (!dev->hKMContext || !dev->pfnPresentCb || src_alloc == 0u)) {
       InterlockedDecrement(&dev->present_in_flight);
-      aurora_log("present(%s): refused ctx=%p cb=%p alloc=%u dst_alloc=%u flags=0x%x", tag,
-                 dev->hKMContext, (void *)dev->pfnPresentCb,
-                 (unsigned)src->hKMAllocation, (unsigned)dst_alloc,
-                 (unsigned)flags.Value);
+      aurora_log_err("present(%s): refused ctx=%p cb=%p alloc=%u dst_alloc=%u flags=0x%x", tag,
+                     dev->hKMContext, (void *)dev->pfnPresentCb,
+                     (unsigned)src->hKMAllocation, (unsigned)dst_alloc,
+                     (unsigned)flags.Value);
       return DXGI_ERROR_UNSUPPORTED;
    }
 
@@ -103,11 +104,32 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
          info.filter = (src->width == dst->width && src->height == dst->height)
                           ? PIPE_TEX_FILTER_NEAREST
                           : PIPE_TEX_FILTER_LINEAR;
-         dev->pctx->blit(dev->pctx, &info);
+         if (dirty_rects && dirty_count > 0u &&
+             src->width == dst->width && src->height == dst->height) {
+            for (UINT ri = 0; ri < dirty_count; ++ri) {
+               LONG l = CLAMP(dirty_rects[ri].left, 0, (LONG)src->width);
+               LONG t = CLAMP(dirty_rects[ri].top, 0, (LONG)src->height);
+               LONG r = CLAMP(dirty_rects[ri].right, 0, (LONG)src->width);
+               LONG b = CLAMP(dirty_rects[ri].bottom, 0, (LONG)src->height);
+               if (r <= l || b <= t)
+                  continue;
+               info.src.box.x = (int)l;
+               info.src.box.y = (int)t;
+               info.src.box.width = (int)(r - l);
+               info.src.box.height = (int)(b - t);
+               info.dst.box.x = (int)l;
+               info.dst.box.y = (int)t;
+               info.dst.box.width = (int)(r - l);
+               info.dst.box.height = (int)(b - t);
+               dev->pctx->blit(dev->pctx, &info);
+            }
+         } else {
+            dev->pctx->blit(dev->pctx, &info);
+         }
          dev->has_unflushed_work = true;
       }
       aurora_flush_locked(dev, NULL);
-      if (!skip_unshared_blt_cb && !src->is_direct_scanout) {
+      if (!skip_unshared_blt_cb) {
          if (agx_context_get_last_submit_fence(dev->pctx, &wait_sync, &wait_val)) {
             if (!dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb)
                need_cpu_wait = true;
@@ -159,7 +181,13 @@ submit_present(struct aurora_device *dev, struct aurora_resource *src,
 
    InterlockedDecrement(&dev->present_in_flight);
    LONG n = InterlockedIncrement(&log_count);
-   if (n <= 8 || FAILED(hr)) {
+   if (FAILED(hr)) {
+      aurora_log_err("present(%s) #%ld alloc=%u dst=%u flags=0x%x %ux%u direct=%u hr=0x%08lx", tag,
+                     (long)n, (unsigned)src_alloc, (unsigned)dst_alloc,
+                     (unsigned)flags.Value, (unsigned)src->width,
+                     (unsigned)src->height, src->is_direct_scanout ? 1u : 0u,
+                     (unsigned long)hr);
+   } else if (n <= 8) {
       aurora_log("present(%s) #%ld alloc=%u dst=%u flags=0x%x %ux%u direct=%u hr=0x%08lx", tag,
                  (long)n, (unsigned)src_alloc, (unsigned)dst_alloc,
                  (unsigned)flags.Value, (unsigned)src->width,
@@ -180,7 +208,7 @@ aurora_DxgiPresent(DXGI_DDI_ARG_PRESENT *args)
                          args->SrcSubResourceIndex,
                          (struct aurora_resource *)(uintptr_t)args->hDstResource,
                          args->DstSubResourceIndex,
-                         args->Flags, args->pDXGIContext, "Present");
+                         args->Flags, NULL, 0u, args->pDXGIContext, "Present");
 }
 
 static HRESULT APIENTRY
@@ -195,7 +223,8 @@ aurora_DxgiPresent1(DXGI_DDI_ARG_PRESENT1 *args)
       args->phSurfacesToPresent[0].SubResourceIndex,
       (struct aurora_resource *)(uintptr_t)args->hDstResource,
       args->DstSubResourceIndex,
-      args->Flags, args->pDXGIContext, "Present1");
+      args->Flags, args->pDirtyRects, args->DirtyRects,
+      args->pDXGIContext, "Present1");
 }
 
 static HRESULT APIENTRY
@@ -275,6 +304,14 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       aurora_flush_pending_clears_for_res_locked(dev, r);
    }
 
+   /* WDDM RotateResourceIdentities rotates the underlying backing storage
+    * (Gallium pipe_resource and D3DKMT allocation handles) across driver
+    * resources, while leaving hRTResource FIXED to its original DDI wrapper:
+    * d3d11.dll rotates each CResource's internal kernel-resource binding in
+    * lockstep, so DestroyResource MUST pass that resource's own hRTResource to
+    * pfnDeallocateCb. Rotating hRTResource caused DestroyResource on an
+    * odd-rotated swapchain (e.g. ResizeBuffers) to deallocate a sibling or
+    * already-freed CResource, triggering DXGI_ERROR_DEVICE_RESET (0x887A0007). */
    struct aurora_resource *first =
       (struct aurora_resource *)(uintptr_t)args->pResources[0];
    struct pipe_resource *saved_prsrc = first->prsrc;
@@ -284,7 +321,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    uint32_t saved_yuv_sp = first->yuv_slice_pitch;
    bool saved_yuv_mw = first->yuv_mapped_write;
    bool saved_yuv_dirty = first->yuv_gpu_dirty;
-   D3D10DDI_HRTRESOURCE saved_rt = first->hRTResource;
+   struct pipe_resource *saved_bc7_prsrc = first->bc7_sample_prsrc;
+   bool saved_bc7_res = first->bc7_has_reserved;
+   bool saved_bc7_dirty = first->bc7_sample_dirty;
    D3DKMT_HANDLE saved_km_res = first->hKMResource;
    D3DKMT_HANDLE saved_km_alloc = first->hKMAllocation;
    uint64_t saved_alloc_size = first->alloc_size;
@@ -306,7 +345,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
       a->yuv_slice_pitch = b->yuv_slice_pitch;
       a->yuv_mapped_write = b->yuv_mapped_write;
       a->yuv_gpu_dirty = b->yuv_gpu_dirty;
-      a->hRTResource = b->hRTResource;
+      a->bc7_sample_prsrc = b->bc7_sample_prsrc;
+      a->bc7_has_reserved = b->bc7_has_reserved;
+      a->bc7_sample_dirty = b->bc7_sample_dirty;
       a->hKMResource = b->hKMResource;
       a->hKMAllocation = b->hKMAllocation;
       a->alloc_size = b->alloc_size;
@@ -327,7 +368,9 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    last->yuv_slice_pitch = saved_yuv_sp;
    last->yuv_mapped_write = saved_yuv_mw;
    last->yuv_gpu_dirty = saved_yuv_dirty;
-   last->hRTResource = saved_rt;
+   last->bc7_sample_prsrc = saved_bc7_prsrc;
+   last->bc7_has_reserved = saved_bc7_res;
+   last->bc7_sample_dirty = saved_bc7_dirty;
    last->hKMResource = saved_km_res;
    last->hKMAllocation = saved_km_alloc;
    last->alloc_size = saved_alloc_size;
@@ -338,10 +381,12 @@ aurora_DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *arg
    last->owns_km_resource = saved_owns_km;
    last->gen++;
 
-   /* Mark framebuffer + SRVs dirty so views refresh lazily against new prsrc. */
+   /* Mark framebuffer + SRVs + UAVs dirty so views refresh lazily against new prsrc. */
    dev->fb_dirty = true;
-   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st)
+   for (unsigned st = 0; st < AURORA_STAGE_COUNT; ++st) {
       dev->srv_dirty[st] = true;
+      dev->uav_dirty[st] = true;
+   }
 
    aurora_unlock(dev);
    return S_OK;
@@ -481,8 +526,17 @@ aurora_DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *args)
     * queries unsealed, deadlocking DComp/XAML GetData(DONOTFLUSH) polling
     * after IDXGIKeyedMutex::ReleaseSync(). */
    aurora_lock(dev);
-   if (dev->pctx)
-      aurora_flush_locked(dev, NULL);
+   if (dev->pctx) {
+      /* Context G submits without an allocation list (and with async_residency
+       * paging waits), so VidSch cannot implicitly order a cross-process
+       * reader (DWM) behind Context G. When this device produced work before
+       * ReleaseSync / DComp commit, wait for Context G's fence (~0.3 ms) so
+       * KMD retires GPU work and copies any 16 KiB shadow pages back before
+       * DWM samples the shared surface. */
+      if (dev->has_unflushed_work || dev->pending_clear_count > 0u ||
+          dev->pending_event_head != NULL)
+         aurora_flush_and_wait(dev);
+   }
    aurora_unlock(dev);
    return S_OK;
 }
@@ -613,6 +667,9 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
       return DXGI_ERROR_UNSUPPORTED;
    }
 
+   uint32_t wait_sync = 0u;
+   uint64_t wait_val = 0u;
+   bool need_cpu_wait = false;
    if (enabled) {
       if (!res || !res->is_direct_scanout || res->hKMAllocation == 0u ||
           subresource != 0u) {
@@ -620,8 +677,17 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
          return E_INVALIDARG;
       }
       aurora_lock(dev);
-      if (dev->pctx)
+      if (dev->pctx) {
          aurora_flush_locked(dev, NULL);
+         if (agx_context_get_last_submit_fence(dev->pctx, &wait_sync, &wait_val)) {
+            if (!dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb)
+               need_cpu_wait = true;
+         }
+      }
+      if (need_cpu_wait) {
+         aurora_flush_and_wait(dev);
+         wait_sync = 0u;
+      }
       aurora_unlock(dev);
    }
 
@@ -637,6 +703,27 @@ submit_mpo(struct aurora_device *dev, struct aurora_resource *res,
 
    if (dev->locks_init)
       EnterCriticalSection(&dev->km_ctx_lock);
+   if (wait_sync != 0u && dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb) {
+      D3DKMT_HANDLE sync_arr[1] = { (D3DKMT_HANDLE)wait_sync };
+      UINT64 val_arr[1] = { wait_val };
+      D3DDDICB_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wcb;
+      memset(&wcb, 0, sizeof(wcb));
+      wcb.hContext = dev->hKMContext;
+      wcb.ObjectCount = 1u;
+      wcb.ObjectHandleArray = sync_arr;
+      wcb.MonitoredFenceValueArray = val_arr;
+      HRESULT whr = dev->kt_callbacks.pfnWaitForSynchronizationObjectFromGpuCb(
+         dev->hRTDevice.handle, &wcb);
+      if (FAILED(whr)) {
+         if (dev->locks_init)
+            LeaveCriticalSection(&dev->km_ctx_lock);
+         aurora_lock(dev);
+         aurora_flush_and_wait(dev);
+         aurora_unlock(dev);
+         if (dev->locks_init)
+            EnterCriticalSection(&dev->km_ctx_lock);
+      }
+   }
    HRESULT hr = dev->pfnPresentMpoCb(dev->hRTDevice.handle, &cb);
    if (dev->locks_init)
       LeaveCriticalSection(&dev->km_ctx_lock);

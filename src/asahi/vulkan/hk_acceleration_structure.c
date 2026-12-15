@@ -3580,7 +3580,9 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    const enum agx_bo_flags rq_wb =
       util_has_cache_ops() ? AGX_BO_WRITEBACK : 0;
    dev->gen1_rq_code = agx_bo_create(&dev->dev, code_bytes, rq_align,
-      AGX_BO_EXEC | AGX_BO_LOW_VA | rq_wb, "Gen1 ray query programs");
+      AGX_BO_EXEC | AGX_BO_LOW_VA | rq_wb |
+         (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Gen1 ray query programs");
    dev->gen1_rq_ift = agx_bo_create(&dev->dev, rq_align, rq_align,
       rq_wb, "Gen1 intersection table");
    if (!dev->gen1_rq_code || !dev->gen1_rq_ift) {
@@ -3655,6 +3657,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
    if (util_has_cache_ops()) {
       util_flush_range(code, code_bytes);
       util_flush_range(ift, rq_align);
+      agx_bo_mark_cpu_written(dev->gen1_rq_code, 0, code_bytes);
+      agx_bo_mark_cpu_written(dev->gen1_rq_ift, 0, rq_align);
    } else {
       agx_bo_sync_for_device(dev->gen1_rq_code, 0, code_bytes);
       agx_bo_sync_for_device(dev->gen1_rq_ift, 0, rq_align);
@@ -3735,7 +3739,8 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
                                 ALIGN_POT((uint64_t)scs.end[12], HK_GEN1_SPARSE_PAGE_BYTES));
       const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
       dev->gen1_rq_state = agx_bo_create(&dev->dev, size, HK_GEN1_SPARSE_PAGE_BYTES,
-         AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0),
+         AGX_BO_READONLY | (cached ? AGX_BO_WRITEBACK : 0) |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
          "Gen1 ray query user image");
       if (!dev->gen1_rq_state) {
          hk_gen1_rq_finish(dev);
@@ -3750,10 +3755,12 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       if (size > 0x60000)
          memset(state + 0x60000, 0, size - 0x60000);
       agx_scs_layout_gen1_parameters(&scs, state + 0x4000);
-      if (cached)
+      if (cached) {
          util_flush_range(state, size);
-      else
+         agx_bo_mark_cpu_written(dev->gen1_rq_state, 0, size);
+      } else {
          agx_bo_sync_for_device(dev->gen1_rq_state, 0, size);
+      }
    }
    if (dev->g17p_native_as) {
       simple_mtx_init(&dev->gen1_as_lock, mtx_plain);

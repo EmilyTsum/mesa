@@ -213,6 +213,10 @@ static inline bool
 hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
                                unsigned plane, const VkImageCreateInfo *info)
 {
+#ifdef _WIN32
+   if (!agx_chip_has_cap(chip, AGX_CAP_GEN9_2D_COMPRESSION))
+      return false;
+#endif
    if (!agx_chip_native_agx3(chip) || !info ||
        (plane != 0 && !(plane == 1 &&
                         info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
@@ -406,6 +410,11 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
 static inline bool
 hk_chip_shared_compression_supported(enum agx_chip chip)
 {
+#ifdef _WIN32
+   if (agx_chip_native_agx3(chip) &&
+       !agx_chip_has_cap(chip, AGX_CAP_GEN9_2D_COMPRESSION))
+      return false;
+#endif
    return agx_chip_native_or_m5(chip);
 }
 

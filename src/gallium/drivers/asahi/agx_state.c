@@ -750,27 +750,35 @@ agx_create_sampler_state(struct pipe_context *pctx,
       state->wrap_t == PIPE_TEX_WRAP_CLAMP ||
       state->wrap_r == PIPE_TEX_WRAP_CLAMP;
 
-   if (uses_border && state->border_color_format != PIPE_FORMAT_NONE) {
+   if (uses_border) {
       union pipe_color_union border = state->border_color;
       enum pipe_format format =
-         fixup_border_zs(state->border_color_format, &border);
-      const bool integer = util_format_is_pure_integer(format);
+         state->border_color_format != PIPE_FORMAT_NONE
+            ? fixup_border_zs(state->border_color_format, &border)
+            : PIPE_FORMAT_NONE;
+      const bool integer =
+         format != PIPE_FORMAT_NONE && util_format_is_pure_integer(format);
 
       /* A fixed-point depth comparison uses the border depth clamped to
        * [0, 1]; a floating-point one uses it unclamped. Z24 is clamped
        * above, before its promotion to Z32F. */
-      const struct util_format_description *zdesc =
-         util_format_description(format);
-      if (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE &&
-          util_format_has_depth(zdesc) &&
-          zdesc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
-         border.f[0] = SATURATE(border.f[0]);
+      if (format != PIPE_FORMAT_NONE) {
+         const struct util_format_description *zdesc =
+            util_format_description(format);
+         if (state->compare_mode == PIPE_TEX_COMPARE_R_TO_TEXTURE &&
+             util_format_has_depth(zdesc) &&
+             zdesc->channel[0].type != UTIL_FORMAT_TYPE_FLOAT)
+            border.f[0] = SATURATE(border.f[0]);
+      }
 
       if (!agx_gallium_classify_standard_border(
              border.ui, integer, &so->border_colour)) {
          so->uses_custom_border = true;
          so->border_colour = AGX_BORDER_COLOUR_CUSTOM;
-         agx_pack_border(&so->border, border.ui, format);
+         agx_pack_border(&so->border, border.ui,
+                         format != PIPE_FORMAT_NONE
+                            ? format
+                            : PIPE_FORMAT_R32G32B32A32_FLOAT);
          memcpy(so->custom_border, border.ui, sizeof(so->custom_border));
       }
    }
@@ -3505,8 +3513,11 @@ bool
 agx_upload_compiled_shader(struct agx_device *dev,
                            struct agx_compiled_shader *cs)
 {
-   struct agx_bo *bo = agx_bo_create(dev, cs->b.info.binary_size, 0,
-                                     AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+   struct agx_bo *bo = agx_bo_create(
+      dev, cs->b.info.binary_size, 0,
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+         (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Executable");
    if (!bo)
       return false;
 
@@ -3517,6 +3528,7 @@ agx_upload_compiled_shader(struct agx_device *dev,
    }
 
    memcpy(map, cs->b.binary, cs->b.info.binary_size);
+   (void)agx_bo_sync_for_device(bo, 0, cs->b.info.binary_size);
    if (p_atomic_cmpxchg(&cs->bo, NULL, bo) != NULL)
       agx_bo_unreference(dev, bo);
 
@@ -3692,7 +3704,10 @@ agx_compile_variant(struct agx_device *dev,
         ((so->type == MESA_SHADER_VERTEX ||
           so->type == MESA_SHADER_TESS_EVAL) &&
          key_->vs.custom_borders) ||
-        (so->type == MESA_SHADER_COMPUTE && key_->cs.custom_borders))) ||
+        ((so->type == MESA_SHADER_COMPUTE ||
+          so->type == MESA_SHADER_TESS_CTRL) &&
+         key_->cs.custom_borders) ||
+        (so->type == MESA_SHADER_GEOMETRY && key_->gs.custom_borders))) ||
       (agx_chip_g17_m5(dev->chip) &&
        ((so->type == MESA_SHADER_FRAGMENT && key_->fs.custom_borders) ||
         ((so->type == MESA_SHADER_VERTEX ||
@@ -3995,6 +4010,7 @@ agx_compile_variant(struct agx_device *dev,
             export_halves;
       }
 
+      bool sample_mask_lowered = false;
       if (unrolled_samples) {
          if (dev->chip == AGX_CHIP_G18G) {
             /* Keep memory side effects and coverage predicates in each
@@ -4007,6 +4023,7 @@ agx_compile_variant(struct agx_device *dev,
          } else {
             NIR_PASS(_, nir, agx_nir_lower_monolithic_msaa, key->nr_samples);
          }
+         sample_mask_lowered = true;
 
          /* Nothing is left for the linker to wrap. */
          nir->info.fs.uses_sample_shading = false;
@@ -4047,6 +4064,7 @@ agx_compile_variant(struct agx_device *dev,
          NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
                   key->nr_samples, &layout);
          nir->info.fs.uses_sample_shading = false;
+         sample_mask_lowered = true;
       } else if (g17g_unroll) {
          NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
          NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
@@ -4098,8 +4116,9 @@ agx_compile_variant(struct agx_device *dev,
             if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory)
                NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
             else
-               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred);
+               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
          }
+         sample_mask_lowered = true;
       } else if (nir->info.fs.uses_sample_shading) {
          /* Ensure the sample ID is preserved in register */
          nir_builder b =
@@ -4124,24 +4143,32 @@ agx_compile_variant(struct agx_device *dev,
 
       /* Defer only discards: gl_SampleMask writes and per-sample fragments
        * reach this pass as demotes too and keep their ordinary lowering,
-       * except M5's unrolled copies (below). */
-      const uint64_t m5_zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
-                             BITFIELD64_BIT(FRAG_RESULT_STENCIL);
-      if (agx_chip_g17_m5(dev->chip) && !g17g_samples_unrolled &&
-          !nir->info.fs.uses_sample_shading &&
-          !writes_sample_mask)
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, false);
-      else if (g17g_samples_unrolled && key->nr_samples > 1 &&
-               !nir->info.fs.early_fragment_tests &&
-               !(nir->info.outputs_written & m5_zs) &&
-               !nir->info.writes_memory)
-         /* The unrolled copies' kills go into the one testing update, as on
-          * G17P, in M5's uniformly selected form (the draw's test selector
-          * is a uniform here): a kill-only update of part of a multisampled
-          * pixel loses the killed samples' previous contents. */
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
-      else
-         NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+       * except M5's unrolled copies (below). Already-lowered sample-shaded
+       * mains must not re-run sample-mask lowering (which would duplicate
+       * forced-early tests or deferred coverage updates). */
+      if (!sample_mask_lowered) {
+         const uint64_t m5_zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+         if (agx_chip_g17_m5(dev->chip) && !g17g_samples_unrolled &&
+             !nir->info.fs.uses_sample_shading &&
+             !writes_sample_mask)
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, false);
+         else if (g17g_samples_unrolled && key->nr_samples > 1 &&
+                  !nir->info.fs.early_fragment_tests &&
+                  !(nir->info.outputs_written & m5_zs) &&
+                  !nir->info.writes_memory)
+            /* The unrolled copies' kills go into the one testing update, as on
+             * G17P, in M5's uniformly selected form (the draw's test selector
+             * is a uniform here): a kill-only update of part of a multisampled
+             * pixel loses the killed samples' previous contents. */
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
+         else if (agx_chip_native_agx3(dev->chip) &&
+                  !nir->info.fs.uses_sample_shading)
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+         else
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask);
+      }
+      NIR_PASS(_, nir, agx_nir_apply_api_mask_to_force_early, dev->chip);
       if (dev->chip == AGX_CHIP_G18G &&
           (key->nr_samples == 2 || key->nr_samples == 4) &&
           !nir->info.fs.early_fragment_tests) {
@@ -4192,6 +4219,8 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_count = agx_compile_nir(
          dev, gs_count, debug, so->type, false, true, false, 0, 0, NULL, NULL);
       compiled->gs_count->so = so;
+      compiled->gs_count->g17p_custom_border_emulation =
+         compiled->g17p_custom_border_emulation;
    }
 
    if (pre_gs) {
@@ -4263,6 +4292,8 @@ agx_compile_variant(struct agx_device *dev,
       compiled->gs_copy->so = so;
       compiled->gs_copy->stage = so->type;
       compiled->gs_copy->uvs = uvs;
+      compiled->gs_copy->g17p_custom_border_emulation =
+         compiled->g17p_custom_border_emulation;
    }
 
    compiled->gs = gs_info;
@@ -4317,7 +4348,8 @@ agx_get_shader_variant(struct agx_screen *screen,
    } else if (so->type == MESA_SHADER_VERTEX ||
               so->type == MESA_SHADER_TESS_EVAL) {
       memcpy(cloned_key, key, sizeof(struct asahi_vs_shader_key));
-   } else if (so->type == MESA_SHADER_COMPUTE) {
+   } else if (so->type == MESA_SHADER_COMPUTE ||
+              so->type == MESA_SHADER_TESS_CTRL) {
       memcpy(cloned_key, key, sizeof(struct asahi_cs_shader_key));
    } else if (so->type == MESA_SHADER_GEOMETRY) {
       memcpy(cloned_key, key, sizeof(struct asahi_gs_shader_key));
@@ -4496,6 +4528,148 @@ agx_shader_reads_image_sideband(nir_shader *nir)
       }
    }
    return false;
+}
+
+static nir_def *
+agx_d3dkmt_clamp_r11g11b10_vec(nir_builder *b, nir_def *val)
+{
+   const unsigned bit_size = val->bit_size;
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, bit_size);
+   nir_def *inf = nir_imm_floatN_t(b, INFINITY, bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < val->num_components; ++c) {
+      nir_def *ch = nir_channel(b, val, c);
+      if (c < 3) {
+         nir_def *max_v =
+            nir_imm_floatN_t(b, c < 2 ? 65024.0 : 64512.0, bit_size);
+         nir_def *clamped = nir_fmin(b, nir_fmax(b, ch, zero), max_v);
+         comps[c] = nir_bcsel(b, nir_flt(b, ch, inf), clamped, ch);
+      } else {
+         comps[c] = ch;
+      }
+   }
+
+   b->fp_math_ctrl = saved_ctrl;
+   return nir_vec(b, comps, val->num_components);
+}
+
+static nir_def *
+agx_d3dkmt_clamp_f16_vec(nir_builder *b, nir_def *val)
+{
+   const uint32_t saved_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+
+   nir_def *neg_max = nir_imm_float(b, -65504.0f);
+   nir_def *pos_max = nir_imm_float(b, 65504.0f);
+   nir_def *inf = nir_imm_float(b, INFINITY);
+   nir_def *clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
+   nir_def *res =
+      nir_bcsel(b, nir_flt(b, nir_fabs(b, val), inf), clamped, val);
+
+   b->fp_math_ctrl = saved_ctrl;
+   return res;
+}
+
+/* Windows D3DKMT (Aurora D3D11): clamp finite float overflow on typed and
+ * formatless R11G11B10_FLOAT ({65024, 65024, 64512}, negative -> 0) and
+ * R16*_FLOAT ([-65504, 65504]) UAV stores while preserving +/-Inf and NaN.
+ * Formatless SM5 stores inspect the stage PBE descriptor word0. */
+static bool
+lower_d3dkmt_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const struct agx_device *dev = data;
+   if (!dev || !dev->is_d3dkmt || b->shader->info.internal)
+      return false;
+
+   const bool is_bindful = intr->intrinsic == nir_intrinsic_image_store;
+   const bool is_bindless = intr->intrinsic == nir_intrinsic_bindless_image_store;
+   if (!is_bindful && !is_bindless)
+      return false;
+
+   nir_def *val = intr->src[3].ssa;
+   const unsigned bit_size = val->bit_size;
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   if (fmt == PIPE_FORMAT_R11G11B10_FLOAT) {
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], agx_d3dkmt_clamp_r11g11b10_vec(b, val));
+      return true;
+   }
+
+   if (fmt == PIPE_FORMAT_R16_FLOAT || fmt == PIPE_FORMAT_R16G16_FLOAT ||
+       fmt == PIPE_FORMAT_R16G16B16A16_FLOAT) {
+      if (bit_size != 32)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[3], agx_d3dkmt_clamp_f16_vec(b, val));
+      return true;
+   }
+
+   if (fmt != PIPE_FORMAT_NONE)
+      return false;
+
+   if (nir_alu_type_get_base_type(nir_intrinsic_src_type(intr)) !=
+       nir_type_float)
+      return false;
+
+   const unsigned desc_size = agx_gallium_texture_descriptor_size(
+      agx_chip_descriptor_generation(dev->chip));
+   if (!desc_size)
+      return false;
+
+   mesa_shader_stage stage = b->shader->info.stage;
+   if (stage == MESA_SHADER_VERTEX && b->shader->info.vs.tes_poly)
+      stage = MESA_SHADER_TESS_EVAL;
+   if ((unsigned)stage > MESA_SHADER_COMPUTE)
+      return false;
+
+   nir_def *idx = NULL;
+   if (is_bindful) {
+      idx = intr->src[0].ssa;
+   } else {
+      nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+      if (!handle || handle->intrinsic != nir_intrinsic_load_texture_handle_agx)
+         return false;
+      idx = handle->src[0].ssa;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *base = nir_load_sysval_agx(
+      b, 1, 64, .desc_set = AGX_SYSVAL_STAGE(stage),
+      .binding = offsetof(struct agx_stage_uniforms, texture_base));
+   nir_def *addr =
+      nir_iadd(b, base, nir_u2u64(b, nir_imul_imm(b, nir_u2u32(b, idx), desc_size)));
+   nir_def *header =
+      nir_load_global_constant(b, 1, 32, addr, .align_mul = 4);
+   nir_def *type = nir_iand_imm(b, nir_ushr_imm(b, header, 13), 7);
+   nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, header, 6), 127);
+
+   nir_def *is_float = nir_ieq_imm(b, type, AGX_TEXTURE_TYPE_FLOAT);
+   nir_def *is_r11 =
+      nir_iand(b, is_float, nir_ieq_imm(b, channels, AGX_CHANNELS_R11G11B10));
+   nir_def *val_r11 = agx_d3dkmt_clamp_r11g11b10_vec(b, val);
+
+   nir_def *res;
+   if (bit_size == 32) {
+      nir_def *is_16 = nir_ior(
+         b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
+         nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16),
+                 nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)));
+      nir_def *is_f16 = nir_iand(b, is_float, is_16);
+      nir_def *val_f16 = agx_d3dkmt_clamp_f16_vec(b, val);
+      res = nir_bcsel(b, is_r11, val_r11, nir_bcsel(b, is_f16, val_f16, val));
+   } else {
+      res = nir_bcsel(b, is_r11, val_r11, val);
+   }
+
+   nir_src_rewrite(&intr->src[3], res);
+   return true;
 }
 
 static nir_def *
@@ -5048,6 +5222,10 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
                lower_g17g_dynamic_sampler, nir_metadata_none, NULL);
    NIR_PASS(_, nir, agx_nir_lower_bindings, &binding_options);
    so->info.image_records = binding_options.image_records;
+   if (dev->is_d3dkmt && !nir->info.internal) {
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+               lower_d3dkmt_float_image_store, nir_metadata_control_flow, dev);
+   }
 
    /* We need to do some I/O lowering before lowering textures */
    so->info.reads_cb0 = agx_shader_reads_cb0(nir);
@@ -6108,12 +6286,16 @@ agx_compile_inline_blend_fs(struct agx_context *ctx,
                                               blend_constant_base))
       goto fail;
 
-   fs->bo = agx_bo_create(dev, fs->b.info.binary_size, 0,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA, "Executable");
+   fs->bo = agx_bo_create(
+      dev, fs->b.info.binary_size, 0,
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+         (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Executable");
    if (!fs->bo)
       goto fail;
 
    memcpy(agx_bo_map(fs->bo), fs->b.binary, fs->b.info.binary_size);
+   (void)agx_bo_sync_for_device(fs->bo, 0, fs->b.info.binary_size);
    goto out;
 
 fail:
@@ -6279,10 +6461,12 @@ agx_update_vs(struct agx_batch *batch, unsigned index_size_B)
          ctx->stage[MESA_SHADER_GEOMETRY].shader || ctx->in_tess))
       return false;
 
+   const mesa_shader_stage vs_stage =
+      ctx->in_tess ? MESA_SHADER_TESS_EVAL : MESA_SHADER_VERTEX;
    struct asahi_vs_shader_key key = {
       .hw = !((ctx->stage[MESA_SHADER_TESS_EVAL].shader && !ctx->in_tess) ||
               ctx->stage[MESA_SHADER_GEOMETRY].shader),
-      .custom_borders = ctx->stage[MESA_SHADER_VERTEX].custom_borders,
+      .custom_borders = ctx->stage[vs_stage].custom_borders,
    };
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    if (g17g && key.hw && fs) {
@@ -6358,14 +6542,11 @@ agx_update_tcs(struct agx_context *ctx, const struct pipe_draw_info *info)
    struct agx_uncompiled_shader *tcs = ctx->stage[MESA_SHADER_TESS_CTRL].shader;
    agx_shader_wait_ready(tcs);
 
-   struct hash_entry *he = _mesa_hash_table_next_entry(tcs->variants, NULL);
-   if (he) {
-      ctx->tcs = he->data;
-      return true;
-   }
-
-   /* M5 compiles its only variant on first use (agx_create_shader_state). */
-   union asahi_shader_key key = {0};
+   struct agx_device *dev = agx_device(ctx->base.screen);
+   union asahi_shader_key key = {
+      .cs.custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+                           ctx->stage[MESA_SHADER_TESS_CTRL].custom_borders,
+   };
    agx_update_shader(ctx, &ctx->tcs, MESA_SHADER_TESS_CTRL, &key);
    return true;
 }
@@ -6437,7 +6618,10 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
-   struct asahi_gs_shader_key key = {0};
+   struct asahi_gs_shader_key key = {
+      .custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+                        ctx->stage[MESA_SHADER_GEOMETRY].custom_borders,
+   };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {
       key.link_uvs = true;
       if (fs) {
@@ -6632,7 +6816,11 @@ agx_update_fs(struct agx_batch *batch)
 
       .prolog.fs.api_sample_mask =
          (msaa && nr_samples > 1 && sample_mask != BITFIELD_MASK(nr_samples) &&
-          !defer_api_sample_mask)
+          !defer_api_sample_mask &&
+          (!(agx_chip_native_agx3(dev->chip) ||
+             (agx_chip_hal300_path(dev->chip) &&
+              !ctx->fs->epilog_key.sample_shading)) ||
+           !nontrivial_force_early))
             ? sample_mask
             : 0xff,
 
@@ -6651,6 +6839,7 @@ agx_update_fs(struct agx_batch *batch)
       .epilog.fs.api_sample_mask = sample_mask,
       .epilog.fs.link = ctx->fs->epilog_key,
       .epilog.fs.force_small_tile = dev->debug & AGX_DBG_SMALLTILE,
+      .epilog.fs.d3d12_finite_float_clamp = dev->is_d3dkmt,
       .epilog.fs.main_pixel_held =
          agx_chip_g17_m5(dev->chip) ? ctx->fs->b.info.agx3_pixel_held : 0,
       .epilog.fs.rt0_resident =
@@ -6709,13 +6898,16 @@ agx_update_fs(struct agx_batch *batch)
        ctx->fs->so && !ctx->fs->so->info.writes_memory)
       link_key.nr_samples_shaded = 0;
 
-   /* A depth-only sample-shaded G18 main already contains its statically
-    * unrolled depth stores. Keep write_z in the compiled shader's state
-    * metadata for PPP, but do not link another store from unused exports. */
-   if (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4) &&
+   /* A depth-only sample-shaded native AGX3 or G18 main already contains its
+    * statically unrolled depth/stencil stores. Keep write_z/write_s in the
+    * compiled shader's state metadata for PPP, but do not link another store
+    * from unused exports. */
+   if (((agx_chip_native_agx3(dev->chip) && nr_samples > 1) ||
+        (dev->chip == AGX_CHIP_G18G && (nr_samples == 2 || nr_samples == 4))) &&
        ctx->fs->so && ctx->fs->so->info.uses_sample_shading &&
        !ctx->fs->epilog_key.sample_shading &&
-       ctx->fs->b.info.writes_sample_mask && ctx->fs->epilog_key.write_z) {
+       ctx->fs->b.info.writes_sample_mask &&
+       (ctx->fs->epilog_key.write_z || ctx->fs->epilog_key.write_s)) {
       link_key.epilog.fs.link.write_z = false;
       link_key.epilog.fs.link.write_s = false;
       link_key.epilog.fs.link.already_ran_zs = true;
@@ -7366,7 +7558,10 @@ agx_image_address_metadata(uint32_t out[10], const struct pipe_image_view *view)
       return false;
 
    uint64_t address = agx_map_texture_gpu(rsrc, layer);
-   address += buffer ? view->u.buf.offset : ail_get_level_offset_B(layout, level);
+   address += buffer
+                 ? view->u.buf.offset
+                 : (ail_get_level_offset_B(layout, level) -
+                    layout->level_offsets_B[0]);
    const bool linear = buffer || layout->tiling == AIL_TILING_LINEAR;
    out[0] = address;
    out[1] = address >> 32;
@@ -8240,8 +8435,23 @@ agx_upload_samplers(struct agx_batch *batch, struct agx_compiled_shader *cs,
          if (custom_borders) {
             STATIC_ASSERT(sizeof(sampler->border) == AGX_BORDER_LENGTH);
 
-            memcpy(out_sampler + AGX_SAMPLER_LENGTH, &sampler->border,
-                   AGX_BORDER_LENGTH);
+            if (sampler->uses_custom_border &&
+                sampler->base.border_color_format == PIPE_FORMAT_NONE &&
+                i < ctx->stage[stage].texture_count &&
+                ctx->stage[stage].textures[i] &&
+                ctx->stage[stage].textures[i]->base.format != PIPE_FORMAT_NONE &&
+                !util_format_is_compressed(ctx->stage[stage].textures[i]->base.format)) {
+               union pipe_color_union border = sampler->base.border_color;
+               enum pipe_format dyn_fmt = fixup_border_zs(
+                  ctx->stage[stage].textures[i]->base.format, &border);
+               struct agx_border_packed dyn_border;
+               agx_pack_border(&dyn_border, border.ui, dyn_fmt);
+               memcpy(out_sampler + AGX_SAMPLER_LENGTH, &dyn_border,
+                      AGX_BORDER_LENGTH);
+            } else {
+               memcpy(out_sampler + AGX_SAMPLER_LENGTH, &sampler->border,
+                      AGX_BORDER_LENGTH);
+            }
          } else {
             assert(!sampler->uses_custom_border && "invalid combination");
          }
@@ -8277,7 +8487,20 @@ agx_upload_descriptors(struct agx_batch *batch, struct agx_compiled_shader *cs)
    if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER)
       agx_set_sampler_uniforms(batch, stage);
 
-   if (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER)
+   bool dirty_samplers = (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_SAMPLER) != 0;
+   if (!dirty_samplers && (ctx->stage[stage].dirty & AGX_STAGE_DIRTY_IMAGE) &&
+       !agx_chip_agx3_path(agx_device(ctx->base.screen)->chip)) {
+      for (unsigned i = 0; i < ctx->stage[stage].sampler_count; ++i) {
+         struct agx_sampler_state *sampler = ctx->stage[stage].samplers[i];
+         if (sampler && sampler->uses_custom_border &&
+             sampler->base.border_color_format == PIPE_FORMAT_NONE) {
+            dirty_samplers = true;
+            break;
+         }
+      }
+   }
+
+   if (dirty_samplers)
       agx_upload_samplers(batch, cs, stage);
 
    agx_upload_stage_table(batch, cs);
@@ -10822,7 +11045,9 @@ agx_g17p_append_compute(struct agx_batch *batch,
 
       if (cs && !cs->agx3_compute_bo) {
          struct agx_bo *bo = agx_bo_create(
-            dev, container_size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
+            dev, container_size, 0,
+            AGX_BO_EXEC | AGX_BO_LOW_VA |
+               (dev->primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
             "Compute container");
          uint8_t *map = bo && bo->va ? agx_bo_map(bo) : NULL;
          if (map) {
@@ -10836,6 +11061,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
                                       container_cprog, false) &&
                 agx_va_in_usc_window(dev, va)) {
                agx_bo_assert_range(bo, 0, container_size);
+               (void)agx_bo_sync_for_device(bo, 0, container_size);
                cs->agx3_compute_bo = bo;
                cs->agx3_compute_va = va;
             } else {
@@ -17629,10 +17855,16 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    }
 
    /* XXX */
+   ctx->stage[MESA_SHADER_VERTEX].dirty = ~0;
    ctx->stage[MESA_SHADER_TESS_CTRL].dirty = ~0;
    ctx->stage[MESA_SHADER_TESS_EVAL].dirty = ~0;
    agx_update_descriptors(batch, ctx->vs);
    agx_update_descriptors(batch, ctx->tcs);
+   if (batch->native_rejected) {
+      if (unbind_tcs_when_done)
+         ctx->base.bind_tcs_state(&ctx->base, NULL);
+      return;
+   }
 
    batch->uniforms.vertex_outputs = ctx->vs->b.info.outputs;
 
@@ -20745,11 +20977,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (dev->chip == AGX_CHIP_G18G) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
          if (!agx_g18_compute_resources(dev) ||
-             !cs->g17p_texture_resources ||
              !batch->stage_uniforms[stage].texture_base ||
              (!cs->g17p_storage_write &&
                (!batch->samplers[stage] ||
@@ -20898,11 +21130,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (agx_chip_native_agx3(dev->chip)) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
-             !batch->stage_uniforms[stage].texture_base ||
+         if (!batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              (batch->ctx->stage[stage].custom_borders &&
               !cs->g17p_custom_border_emulation))
@@ -20972,11 +21204,11 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
    if (agx_chip_g17p_or_m5(dev->chip)) {
       struct agx3_ioto_uniform_range ranges[AGX_MAX_PUSH_RANGES + 2];
       size_t range_count = 0;
-      const bool resource_pair = batch->texture_count[stage] != 0;
+      const bool resource_pair =
+         batch->texture_count[stage] != 0 && cs->g17p_texture_resources;
 
       if (resource_pair) {
-         if (!cs->g17p_texture_resources ||
-             !batch->stage_uniforms[stage].texture_base ||
+         if (!batch->stage_uniforms[stage].texture_base ||
              !batch->samplers[stage] ||
              batch->ctx->stage[stage].custom_borders)
             {

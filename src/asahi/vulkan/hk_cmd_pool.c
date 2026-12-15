@@ -18,6 +18,8 @@ struct hk_vdm_slab {
    struct agx_bo *bo;
    void *map;
    uint64_t alias;
+   /* Writable main-heap alias for GPU-written EXEC slabs on W^X platforms. */
+   struct agx_va *write_va;
    enum hk_cmd_slab_class class;
    uint32_t spans;
    struct util_vma_heap heap;
@@ -117,12 +119,23 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
       [HK_CMD_BO_ROOT] = "Root descriptor pool",
       [HK_CMD_BO_STREAM] = "Stream command pool",
    };
+   const enum agx_bo_flags explicit_sync =
+#ifdef _WIN32
+      (dev->dev.primary_write_contract &&
+       (type == HK_CMD_BO_MAIN || type == HK_CMD_BO_USC ||
+        type == HK_CMD_BO_ROOT || type == HK_CMD_BO_STREAM))
+         ? AGX_BO_EXPLICIT_CPU_SYNC
+         : 0;
+#else
+      0;
+#endif
    const enum agx_bo_flags flags =
       (type == HK_CMD_BO_USC      ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
        : type == HK_CMD_BO_ROOT   ? ((util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
                                      AGX_BO_READONLY)
        : type == HK_CMD_BO_STREAM ? AGX_BO_READONLY
                                   : 0) |
+      explicit_sync |
       (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
 
    bo->bo = agx_bo_create(&dev->dev, HK_CMD_BO_SIZE, 0, flags, labels[type]);
@@ -194,18 +207,33 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       [HK_CMD_SLAB_VDM] = "VDM command slab",
       [HK_CMD_SLAB_MAIN] = "Main command slab",
       [HK_CMD_SLAB_USC] = "USC command slab",
+      [HK_CMD_SLAB_RO] = "RO command slab",
       [HK_CMD_SLAB_IOTO] = "G17P Ioto program slab",
       [HK_CMD_SLAB_VDM_GPU] = "GPU indirect VDM slab",
       [HK_CMD_SLAB_IOTO_GPU] = "GPU indirect Ioto slab",
       [HK_CMD_SLAB_DATA_GPU] = "GPU indirect data slab",
    };
    const bool gpu_only = hk_cmd_slab_is_gpu_only(class);
+   const enum agx_bo_flags explicit_sync =
+#ifdef _WIN32
+      (dev->dev.primary_write_contract &&
+       (class == HK_CMD_SLAB_MAIN || class == HK_CMD_SLAB_USC ||
+        class == HK_CMD_SLAB_RO || class == HK_CMD_SLAB_VDM ||
+        class == HK_CMD_SLAB_IOTO))
+         ? AGX_BO_EXPLICIT_CPU_SYNC
+         : 0;
+#else
+      0;
+#endif
    const enum agx_bo_flags flags =
       (class == HK_CMD_SLAB_USC ? (AGX_BO_LOW_VA | AGX_BO_READONLY)
+       : class == HK_CMD_SLAB_RO ? AGX_BO_READONLY
        : class == HK_CMD_SLAB_VDM ? AGX_BO_READONLY
        : class == HK_CMD_SLAB_IOTO ? (AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_READONLY)
        : class == HK_CMD_SLAB_IOTO_GPU ? (AGX_BO_EXEC | AGX_BO_LOW_VA)
                                        : 0) |
+      (gpu_only ? AGX_BO_NO_CPU_MAP : 0) |
+      explicit_sync |
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 
@@ -269,6 +297,29 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       }
    }
 
+   /* WDDM VidMm enforces W^X: USC-window mappings are RX-only, so CDM kernels
+    * cannot write directly to HK_CMD_SLAB_IOTO_GPU's USC VA. Bind a second RW
+    * alias of the same physical BO in main_heap so CDM writes through write_va
+    * while VDM/USC executes from bo->va->addr. */
+   if (class == HK_CMD_SLAB_IOTO_GPU && dev->dev.is_d3dkmt) {
+      slab->write_va = agx_va_alloc(&dev->dev, slab->bo->size,
+                                    MAX2(slab->bo->align, AIL_PAGESIZE), 0, 0);
+      if (!slab->write_va ||
+          agx_bo_bind(&dev->dev, slab->bo, slab->write_va->addr,
+                      slab->bo->size, 0,
+                      DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+         if (slab->write_va)
+            agx_va_free(&dev->dev, slab->write_va, false);
+         if (slab->alias &&
+             !agx_bo_bind(&dev->dev, NULL, slab->alias, slab->bo->size, 0,
+                          DRM_ASAHI_BIND_UNBIND))
+            hk_g17p_vdm_alias_free(&dev->dev, slab->alias, slab->bo->size);
+         agx_bo_unreference(&dev->dev, slab->bo);
+         vk_free(&dev->vk.alloc, slab);
+         return NULL;
+      }
+   }
+
    slab->class = class;
    util_vma_heap_init(&slab->heap, slab->bo->va->addr, slab->bo->size);
    slab->heap.alloc_high = false;
@@ -281,6 +332,10 @@ static void
 hk_vdm_slab_destroy(struct hk_device *dev, struct hk_vdm_slab *slab)
 {
    util_vma_heap_finish(&slab->heap);
+   if (slab->write_va &&
+       !agx_bo_bind(&dev->dev, NULL, slab->write_va->addr, slab->bo->size, 0,
+                    DRM_ASAHI_BIND_UNBIND))
+      agx_va_free(&dev->dev, slab->write_va, false);
    if (slab->alias &&
        !agx_bo_bind(&dev->dev, NULL, slab->alias, slab->bo->size, 0,
                     DRM_ASAHI_BIND_UNBIND))
@@ -340,6 +395,9 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
       .slab = owner,
       .addr = addr,
       .alias = owner->alias ? owner->alias + (addr - owner->bo->va->addr) : 0,
+      .write_va = owner->write_va
+                     ? owner->write_va->addr + (addr - owner->bo->va->addr)
+                     : addr,
       .size = size,
       .used_size = 0,
    };
@@ -381,9 +439,12 @@ hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
       return vk_error(pool, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    struct agx_ptr ptr;
+   const enum hk_cmd_slab_class slab_class =
+      type == HK_CMD_BO_USC ? HK_CMD_SLAB_USC
+      : (type == HK_CMD_BO_ROOT || type == HK_CMD_BO_STREAM) ? HK_CMD_SLAB_RO
+      : HK_CMD_SLAB_MAIN;
    VkResult result = hk_cmd_pool_alloc_span(
-      pool, type == HK_CMD_BO_USC ? HK_CMD_SLAB_USC : HK_CMD_SLAB_MAIN, size,
-      HK_CMD_SPAN_SIZE, &ptr, &bo->span);
+      pool, slab_class, size, HK_CMD_SPAN_SIZE, &ptr, &bo->span);
    if (result != VK_SUCCESS) {
       vk_free(alloc, bo);
       return result;
@@ -505,6 +566,12 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
    }
    simple_mtx_unlock(&dev->vdm.lock);
    free(allocation);
+}
+
+const struct agx_bo *
+hk_vdm_allocation_bo(const struct hk_vdm_allocation *allocation)
+{
+   return (allocation && allocation->slab) ? allocation->slab->bo : NULL;
 }
 
 void

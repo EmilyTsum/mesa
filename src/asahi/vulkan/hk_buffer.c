@@ -824,7 +824,10 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
             mem != NULL && mem->bo != NULL &&
             (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE)) == 0;
          if (!(mem->bo->flags &
-               (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))) {
+               (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
+             ((mem->bo->flags &
+               (AGX_BO_SHAREABLE | AGX_BO_PRIMARY | AGX_BO_HOST_PTR)) == 0 &&
+              (mem->bo->flags & AGX_BO_NO_CONSERVATIVE_WRITE) != 0)) {
             buffer->storage_backing_handle = mem->bo->handle;
             buffer->storage_backing_offset = pBindInfos[i].memoryOffset;
          }

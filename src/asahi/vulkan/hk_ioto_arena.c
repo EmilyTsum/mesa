@@ -79,6 +79,11 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, chunk, AGX_IOTO_PROGRAM_ALIGNMENT,
                     AGX_BO_EXEC | AGX_BO_LOW_VA |
+#ifdef _WIN32
+                       (dev->dev.primary_write_contract
+                           ? AGX_BO_EXPLICIT_CPU_SYNC
+                           : 0) |
+#endif
                        (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                              : 0),
                     "G17P Ioto program arena");
@@ -93,6 +98,7 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
 
    /* The chunk is retained exactly like the per-program BOs it replaces. */
    util_dynarray_append(&cmd->large_bos, bo);
+   util_dynarray_append(&cmd->written_large_bos, bo);
 
    arena->bo = bo;
    arena->map = map;

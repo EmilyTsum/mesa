@@ -101,13 +101,25 @@ struct agx_d3dkmt_ctx {
    bool defer_flushing;
    struct agx_primary_write_set defer_primary_writes;
    struct agx_primary_write_set defer_primary_reads;
-   struct agx_primary_write_range defer_cpu_reads[AGXW_MAX_READ_RANGES_PER_SUBMIT];
+   struct agx_cpu_read_range defer_cpu_reads[AGXW_MAX_READ_RANGES_PER_SUBMIT];
    uint32_t defer_cpu_read_count;
    struct agx_d3dkmt_deferred_sig defer_sigs[AGX_D3DKMT_DEFER_MAX_OUT_SYNCS];
    uint32_t defer_sig_count;
    agx_kmt_handle defer_waits[AGX_D3DKMT_DEFER_MAX_WAITS];
    uint64_t defer_wait_values[AGX_D3DKMT_DEFER_MAX_WAITS];
    uint32_t defer_wait_count;
+
+   /* Per-context explicit-sync dirty range generation watermark and FIFO ring
+    * of in-flight (gen, fence) commits so pipelined submits never overwrite an
+    * earlier retiring fence and stall global dirty-range pruning. */
+#define AGX_D3DKMT_DIRTY_PENDING_RING 16u
+   uint64_t explicit_dirty_synced_gen;
+   struct {
+      uint64_t gen;
+      uint64_t fence;
+   } explicit_dirty_pending[AGX_D3DKMT_DIRTY_PENDING_RING];
+   uint32_t explicit_dirty_pending_head;
+   uint32_t explicit_dirty_pending_count;
 };
 
 struct agx_d3dkmt_winsys {
@@ -242,6 +254,25 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
+
+   /* Coalescing dirty-range tracker for AGX_BO_EXPLICIT_CPU_SYNC BOs (shader
+    * code, descriptor pools/tables, rodata) and freshly-unmapped BOs so only
+    * newly CPU-written pages are sent in v6 read_ranges once. */
+#define AGX_D3DKMT_EXPLICIT_DIRTY_MAX 4096u
+   simple_mtx_t explicit_dirty_lock; /* pure leaf lock; never nests ws->lock */
+   struct agx_d3dkmt_dirty_range {
+      uint64_t gpu_va;
+      uint64_t length;
+      uint64_t bo_va;
+      uint64_t bo_end;
+      uint64_t gen;
+      bool explicit_sync;
+   } explicit_dirty[AGX_D3DKMT_EXPLICIT_DIRTY_MAX];
+   uint32_t explicit_dirty_count;
+   uint64_t explicit_dirty_gen;
+   uint64_t explicit_dirty_submitted_gen;
+   uint64_t explicit_dirty_retired_gen;
+   uint64_t explicit_dirty_overflow_gen;
 };
 
 /* First-of-kind refusal lines of the version-6 path. */

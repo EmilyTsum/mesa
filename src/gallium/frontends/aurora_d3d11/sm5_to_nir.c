@@ -123,6 +123,7 @@ struct sm5_cf_frame {
    nir_if *sw_cur_if;
    uint32_t sw_cases[SM5_MAX_SW_CASES];
    unsigned sw_num_cases;
+   bool nested_sub_ret;
 };
 
 struct sm5_clip_entry {
@@ -227,10 +228,13 @@ struct sm5_ctx {
    struct sm5_iface_decl interfaces[SM5_MAX_INTERFACES];
    unsigned call_depth;
    nir_loop *sub_loop[SM5_MAX_CALL_DEPTH];
+   unsigned sub_cf_base[SM5_MAX_CALL_DEPTH];
+   nir_variable *sub_ret_var[SM5_MAX_CALL_DEPTH];
 
    /* Control-flow stack */
    struct sm5_cf_frame cf[SM5_MAX_CF_DEPTH];
    unsigned cf_depth;
+   unsigned dead_cf_depth;
 
    /* Scratch pool for nested relative operands during a single instruction */
    struct sm5_operand rel_pool[16];
@@ -1114,14 +1118,19 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
    }
    case SM5_OPERAND_INDEXABLE_TEMP: {
       uint32_t slot = op->idx[0].imm;
-      if (slot >= SM5_MAX_IDX_TEMPS || !c->idx_temps[slot]) {
+      if (slot >= SM5_MAX_IDX_TEMPS || !c->idx_temps[slot] ||
+          c->idx_temp_count[slot] == 0u) {
          sm5_fail(c, "undeclared indexable temp");
          return nir_imm_ivec4(b, 0, 0, 0, 0);
       }
+      uint32_t cnt = c->idx_temp_count[slot];
       nir_def *elem = sm5_eval_index(c, &op->idx[1]);
+      nir_def *oob = nir_uge_imm(b, elem, cnt);
+      nir_def *clamped = nir_umin(b, elem, nir_imm_int(b, (int32_t)(cnt - 1u)));
       nir_deref_instr *deref = nir_build_deref_array(
-         b, nir_build_deref_var(b, c->idx_temps[slot]), elem);
-      raw = nir_load_deref(b, deref);
+         b, nir_build_deref_var(b, c->idx_temps[slot]), clamped);
+      raw = nir_bcsel(b, oob, nir_imm_ivec4(b, 0, 0, 0, 0),
+                      nir_load_deref(b, deref));
       break;
    }
    case SM5_OPERAND_IMMEDIATE32: {
@@ -1141,27 +1150,42 @@ sm5_load_src(struct sm5_ctx *c, const struct sm5_operand *op, bool is_int)
          c->info.cb_mask |= (1u << cb_slot);
       if (cb_slot + 1 > c->nir->info.num_ubos)
          c->nir->info.num_ubos = cb_slot + 1;
+      nir_def *slot = nir_imm_int(b, (int32_t)cb_slot);
       nir_def *vec_idx = sm5_eval_index(c, &op->idx[1]);
       nir_def *byte_off = nir_ishl_imm(b, vec_idx, 4);
-      raw = nir_load_ubo(b, 4, 32, nir_imm_int(b, (int32_t)cb_slot), byte_off,
+      raw = nir_load_ubo(b, 4, 32, slot, byte_off,
                          .align_mul = 16, .align_offset = 0,
                          .range_base = 0, .range = ~0u);
+      /* D3D11 guarantees out-of-bounds CBV reads return 0 rather than
+       * element 0; checking vec_idx against ubo_size >> 4 also prevents
+       * large indices from wrapping byte_off back into range. */
+      nir_def *ubo_vecs = nir_ushr_imm(b, nir_get_ubo_size(b, 32, slot), 4);
+      raw = nir_bcsel(b, nir_ult(b, vec_idx, ubo_vecs), raw,
+                      nir_imm_ivec4(b, 0, 0, 0, 0));
       break;
    }
    case SM5_OPERAND_IMMEDIATE_CONSTANT_BUFFER: {
-      if (!c->icb_var) {
+      if (!c->icb_var || c->icb_vec4_count == 0u) {
          sm5_fail(c, "read from undeclared immediate constant buffer");
          return nir_imm_ivec4(b, 0, 0, 0, 0);
       }
-      if (!op->idx[0].has_rel && op->idx[0].imm < c->icb_vec4_count) {
-         const uint32_t *d = &c->icb_data[op->idx[0].imm * 4u];
-         raw = nir_imm_ivec4(b, (int32_t)d[0], (int32_t)d[1],
-                             (int32_t)d[2], (int32_t)d[3]);
+      if (!op->idx[0].has_rel) {
+         if (op->idx[0].imm < c->icb_vec4_count) {
+            const uint32_t *d = &c->icb_data[op->idx[0].imm * 4u];
+            raw = nir_imm_ivec4(b, (int32_t)d[0], (int32_t)d[1],
+                                (int32_t)d[2], (int32_t)d[3]);
+         } else {
+            raw = nir_imm_ivec4(b, 0, 0, 0, 0);
+         }
       } else {
          nir_def *elem = sm5_eval_index(c, &op->idx[0]);
+         nir_def *oob = nir_uge_imm(b, elem, c->icb_vec4_count);
+         nir_def *clamped =
+            nir_umin(b, elem, nir_imm_int(b, (int32_t)(c->icb_vec4_count - 1u)));
          nir_deref_instr *deref = nir_build_deref_array(
-            b, nir_build_deref_var(b, c->icb_var), elem);
-         raw = nir_load_deref(b, deref);
+            b, nir_build_deref_var(b, c->icb_var), clamped);
+         raw = nir_bcsel(b, oob, nir_imm_ivec4(b, 0, 0, 0, 0),
+                         nir_load_deref(b, deref));
       }
       break;
    }
@@ -1425,14 +1449,18 @@ sm5_store_dst(struct sm5_ctx *c, const struct sm5_operand *op, nir_def *val,
    }
    case SM5_OPERAND_INDEXABLE_TEMP: {
       uint32_t slot = op->idx[0].imm;
-      if (slot >= SM5_MAX_IDX_TEMPS || !c->idx_temps[slot]) {
+      if (slot >= SM5_MAX_IDX_TEMPS || !c->idx_temps[slot] ||
+          c->idx_temp_count[slot] == 0u) {
          sm5_fail(c, "store to undeclared indexable temp");
          return;
       }
+      uint32_t cnt = c->idx_temp_count[slot];
       nir_def *elem = sm5_eval_index(c, &op->idx[1]);
+      nir_push_if(b, nir_ult_imm(b, elem, cnt));
       nir_deref_instr *deref = nir_build_deref_array(
          b, nir_build_deref_var(b, c->idx_temps[slot]), elem);
       nir_store_deref(b, deref, v4, mask);
+      nir_pop_if(b, NULL);
       break;
    }
    case SM5_OPERAND_OUTPUT: {
@@ -1996,15 +2024,35 @@ sm5_emit_raw_struct_load(struct sm5_ctx *c, bool is_structured,
       sm5_fail(c, "unsupported source operand in ld_raw/ld_structured");
       return;
    }
+   nir_def *ssbo_idx = nir_imm_int(b, (int32_t)ssbo);
+   nir_def *ssbo_sz = nir_get_ssbo_size(b, 32, ssbo_idx);
+   nir_def *in_struct = nir_imm_true(b);
    if (is_structured) {
       nir_def *idx = nir_channel(b, sm5_load_src(c, addr_op, true), 0);
       nir_def *off = nir_channel(b, sm5_load_src(c, off_op, true), 0);
-      byte_off = nir_iadd(b, nir_imul_imm(b, idx, (int32_t)stride), off);
+      if (stride == 0u) {
+         byte_off = nir_imm_int(b, -1);
+         in_struct = nir_imm_false(b);
+      } else {
+         nir_def *stride_def = nir_imm_int(b, (int32_t)stride);
+         nir_def *prod_ok =
+            nir_ieq_imm(b, nir_umul_high(b, idx, stride_def), 0);
+         nir_def *prod = nir_imul(b, idx, stride_def);
+         byte_off = nir_bcsel(b, prod_ok, nir_uadd_sat(b, prod, off),
+                              nir_imm_int(b, -1));
+         nir_def *end_off =
+            nir_uadd_sat(b, off, nir_imm_int(b, (int32_t)(comps * 4u - 1u)));
+         in_struct = nir_iand(b, prod_ok, nir_ult(b, end_off, stride_def));
+      }
    } else {
       byte_off = nir_channel(b, sm5_load_src(c, addr_op, true), 0);
    }
-   nir_def *val = nir_load_ssbo(b, comps, 32, nir_imm_int(b, (int32_t)ssbo),
-                                byte_off, .align_mul = 4);
+   nir_def *val = nir_load_ssbo(b, comps, 32, ssbo_idx, byte_off,
+                                .align_mul = 4);
+   nir_def *max_byte =
+      nir_uadd_sat(b, byte_off, nir_imm_int(b, (int32_t)(comps * 4u - 1u)));
+   nir_def *in_bounds = nir_iand(b, in_struct, nir_ult(b, max_byte, ssbo_sz));
+   val = nir_bcsel(b, in_bounds, val, nir_imm_zero(b, comps, 32));
    sm5_store_dst(c, dst, sm5_apply_res_swizzle(b, val, src_op), false);
 }
 
@@ -2051,7 +2099,19 @@ sm5_emit_raw_struct_store(struct sm5_ctx *c, bool is_structured,
    if (is_structured) {
       nir_def *idx = nir_channel(b, sm5_load_src(c, addr_op, true), 0);
       nir_def *off = nir_channel(b, sm5_load_src(c, off_op, true), 0);
-      byte_off = nir_iadd(b, nir_imul_imm(b, idx, (int32_t)stride), off);
+      if (stride == 0u) {
+         byte_off = nir_imm_int(b, -1);
+      } else {
+         nir_def *stride_def = nir_imm_int(b, (int32_t)stride);
+         nir_def *prod_ok =
+            nir_ieq_imm(b, nir_umul_high(b, idx, stride_def), 0);
+         nir_def *end_off =
+            nir_uadd_sat(b, off, nir_imm_int(b, (int32_t)(comps * 4u - 1u)));
+         nir_def *ok = nir_iand(b, prod_ok, nir_ult(b, end_off, stride_def));
+         byte_off = nir_bcsel(b, ok,
+                              nir_uadd_sat(b, nir_imul(b, idx, stride_def), off),
+                              nir_imm_int(b, -1));
+      }
    } else {
       byte_off = nir_channel(b, sm5_load_src(c, addr_op, true), 0);
    }
@@ -2174,12 +2234,27 @@ sm5_emit_atomic(struct sm5_ctx *c, enum sm5_opcode opcode, bool has_ret)
          uint32_t ssbo = 0;
          if (!sm5_alloc_ssbo_slot(c, AURORA_SSBO_KIND_UAV, u, &ssbo))
             return;
-         nir_def *off = c->uavs[u].is_structured
-                           ? nir_iadd(b,
-                                      nir_imul_imm(b, nir_channel(b, a4, 0),
-                                                   (int32_t)c->uavs[u].stride),
-                                      nir_channel(b, a4, 1))
-                           : nir_channel(b, a4, 0);
+         nir_def *off = NULL;
+         if (c->uavs[u].is_structured) {
+            uint32_t stride = c->uavs[u].stride;
+            if (stride == 0u) {
+               off = nir_imm_int(b, -1);
+            } else {
+               nir_def *idx = nir_channel(b, a4, 0);
+               nir_def *boff = nir_channel(b, a4, 1);
+               nir_def *stride_def = nir_imm_int(b, (int32_t)stride);
+               nir_def *prod_ok =
+                  nir_ieq_imm(b, nir_umul_high(b, idx, stride_def), 0);
+               nir_def *end_off = nir_uadd_sat(b, boff, nir_imm_int(b, 3));
+               nir_def *ok =
+                  nir_iand(b, prod_ok, nir_ult(b, end_off, stride_def));
+               off = nir_bcsel(b, ok,
+                               nir_uadd_sat(b, nir_imul(b, idx, stride_def), boff),
+                               nir_imm_int(b, -1));
+            }
+         } else {
+            off = nir_channel(b, a4, 0);
+         }
          res = is_cmp
                   ? nir_ssbo_atomic_swap(b, 32, nir_imm_int(b, (int32_t)ssbo),
                                          off, v0, v1, .atomic_op = aop)
@@ -3096,6 +3171,24 @@ sm5_prescan_switch_cases(struct sm5_ctx *c, size_t start_pos,
    }
 }
 
+static void
+sm5_emit_sub_ret(struct sm5_ctx *c)
+{
+   nir_builder *b = &c->b;
+   unsigned depth = c->call_depth - 1u;
+   unsigned base = c->sub_cf_base[depth];
+   bool inside_loop = false;
+   for (unsigned i = base; i < c->cf_depth; ++i) {
+      if (c->cf[i].kind == SM5_CF_LOOP || c->cf[i].kind == SM5_CF_SWITCH) {
+         c->cf[i].nested_sub_ret = true;
+         inside_loop = true;
+      }
+   }
+   if (inside_loop)
+      nir_store_var(b, c->sub_ret_var[depth], nir_imm_true(b), 1);
+   nir_jump(b, nir_jump_break);
+}
+
 static bool
 sm5_inline_label(struct sm5_ctx *c, uint32_t lbl_idx)
 {
@@ -3107,9 +3200,17 @@ sm5_inline_label(struct sm5_ctx *c, uint32_t lbl_idx)
    }
    size_t saved_pos = c->pos;
    unsigned saved_cf = c->cf_depth;
+   unsigned saved_dead_cf = c->dead_cf_depth;
+   c->dead_cf_depth = 0;
    nir_builder *b = &c->b;
+   nir_variable *sub_ret =
+      nir_local_variable_create(b->impl, glsl_bool_type(), "sub_ret");
+   nir_store_var(b, sub_ret, nir_imm_false(b), 1);
    nir_loop *sloop = nir_push_loop(b);
-   c->sub_loop[c->call_depth++] = sloop;
+   c->sub_loop[c->call_depth] = sloop;
+   c->sub_cf_base[c->call_depth] = saved_cf;
+   c->sub_ret_var[c->call_depth] = sub_ret;
+   c->call_depth++;
 
    c->pos = c->labels[lbl_idx].body_pos;
    while (c->pos < c->num_dwords && !c->failed) {
@@ -3118,18 +3219,43 @@ sm5_inline_label(struct sm5_ctx *c, uint32_t lbl_idx)
          break;
       if (!sm5_translate_inst(c)) {
          c->call_depth--;
+         c->dead_cf_depth = saved_dead_cf;
          c->pos = saved_pos;
          return false;
       }
-      if (next_op == SM5_OP_RET && c->cf_depth == saved_cf)
+      if (next_op == SM5_OP_RET && c->cf_depth == saved_cf &&
+          c->dead_cf_depth == 0)
          break;
    }
    if (!nir_block_ends_in_jump(nir_cursor_current_block(b->cursor)))
       nir_jump(b, nir_jump_break);
    nir_pop_loop(b, sloop);
    c->call_depth--;
+   c->dead_cf_depth = saved_dead_cf;
    c->pos = saved_pos;
    return !c->failed;
+}
+
+static bool
+sm5_strip_toplevel_loop_continues(nir_loop *loop)
+{
+   bool progress = false;
+   foreach_list_typed_safe(nir_cf_node, node, node, &loop->body) {
+      if (node->type != nir_cf_node_block)
+         continue;
+      nir_block *blk = nir_cf_node_as_block(node);
+      if (nir_block_ends_in_jump(blk) &&
+          nir_instr_as_jump(nir_block_last_instr(blk))->type == nir_jump_continue) {
+         nir_instr_remove(nir_block_last_instr(blk));
+         nir_cf_list dead;
+         nir_cf_extract(&dead, nir_after_block(blk),
+                        nir_after_cf_list(&loop->body));
+         nir_cf_delete(&dead);
+         progress = true;
+         break;
+      }
+   }
+   return progress;
 }
 
 static bool
@@ -3164,6 +3290,7 @@ sm5_lower_loop_continues_cf(struct exec_list *cf_list)
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
          progress |= sm5_lower_loop_continues_cf(&loop->body);
+         progress |= sm5_strip_toplevel_loop_continues(loop);
          if (sm5_cf_list_has_continue(&loop->body)) {
             nir_simplify_loop(loop, nir_jump_continue);
             progress = true;
@@ -3212,6 +3339,34 @@ sm5_translate_inst(struct sm5_ctx *c)
       return false;
    }
    size_t inst_end = inst_start + inst_len;
+
+   /* Do not emit instructions after an unconditional jump in the same NIR
+    * block (invalid NIR and hides top-level loop continues). Track nested
+    * unreachable CF until the enclosing block closes or advances. */
+   if (c->dead_cf_depth > 0) {
+      if (op == SM5_OP_IF || op == SM5_OP_LOOP || op == SM5_OP_SWITCH)
+         c->dead_cf_depth++;
+      else if (op == SM5_OP_ENDIF || op == SM5_OP_ENDLOOP ||
+               op == SM5_OP_ENDSWITCH)
+         c->dead_cf_depth--;
+      c->pos = inst_end;
+      return true;
+   }
+   if (nir_block_ends_in_jump(nir_cursor_current_block(b->cursor))) {
+      bool exits_dead = (op == SM5_OP_ELSE || op == SM5_OP_ENDIF ||
+                         op == SM5_OP_ENDLOOP || op == SM5_OP_CASE ||
+                         op == SM5_OP_DEFAULT || op == SM5_OP_ENDSWITCH ||
+                         op == SM5_OP_HS_DECLS ||
+                         op == SM5_OP_HS_CONTROL_POINT_PHASE ||
+                         op == SM5_OP_HS_FORK_PHASE ||
+                         op == SM5_OP_HS_JOIN_PHASE);
+      if (!exits_dead) {
+         if (op == SM5_OP_IF || op == SM5_OP_LOOP || op == SM5_OP_SWITCH)
+            c->dead_cf_depth = 1;
+         c->pos = inst_end;
+         return true;
+      }
+   }
 
    /* Extended opcode tokens (sample offsets, resource dim/return overrides).
     * Note: DCL_FUNCTION_BODY/TABLE, DCL_INTERFACE, and INTERFACE_CALL use
@@ -3450,6 +3605,33 @@ sm5_translate_inst(struct sm5_ctx *c)
       c->idx_temps[idx] = nir_local_variable_create(
          c->b.impl, glsl_array_type(glsl_uvec4_type(), count, 0), name);
       c->idx_temp_count[idx] = count;
+      {
+         /* Zero-initialize indexable temps at declaration time (top-level entry
+          * block) so reads of uninitialized elements match D3D11 semantics and
+          * never feed garbage into loop bounds or control flow. */
+         nir_def *z4 = nir_imm_ivec4(b, 0, 0, 0, 0);
+         if (count <= 64u) {
+            for (uint32_t i = 0; i < count; ++i) {
+               nir_deref_instr *d = nir_build_deref_array_imm(
+                  b, nir_build_deref_var(b, c->idx_temps[idx]), i);
+               nir_store_deref(b, d, z4, 0xf);
+            }
+         } else {
+            nir_variable *iv =
+               nir_local_variable_create(b->impl, glsl_uint_type(), "xinit");
+            nir_store_var(b, iv, nir_imm_int(b, 0), 1);
+            nir_loop *zloop = nir_push_loop(b);
+            nir_def *cur = nir_load_var(b, iv);
+            nir_push_if(b, nir_uge_imm(b, cur, count));
+            nir_jump(b, nir_jump_break);
+            nir_pop_if(b, NULL);
+            nir_deref_instr *d = nir_build_deref_array(
+               b, nir_build_deref_var(b, c->idx_temps[idx]), cur);
+            nir_store_deref(b, d, z4, 0xf);
+            nir_store_var(b, iv, nir_iadd_imm(b, cur, 1), 1);
+            nir_pop_loop(b, zloop);
+         }
+      }
       break;
    }
 
@@ -4805,7 +4987,7 @@ sm5_translate_inst(struct sm5_ctx *c)
       nir_def *v = nir_channel(b, sm5_load_src(c, &s0, true), 0);
       nir_def *cond = sm5_decode_test_nz(tok0) ? nir_ine_imm(b, v, 0)
                                                : nir_ieq_imm(b, v, 0);
-      nir_discard_if(b, cond);
+      nir_demote_if(b, cond);
       c->nir->info.fs.uses_discard = true;
       break;
    }
@@ -4853,7 +5035,13 @@ sm5_translate_inst(struct sm5_ctx *c)
          sm5_fail(c, "unmatched endloop");
          return false;
       }
-      nir_pop_loop(b, c->cf[--c->cf_depth].loop);
+      struct sm5_cf_frame f = c->cf[--c->cf_depth];
+      nir_pop_loop(b, f.loop);
+      if (f.nested_sub_ret && c->call_depth > 0) {
+         nir_push_if(b, nir_load_var(b, c->sub_ret_var[c->call_depth - 1u]));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+      }
       break;
    }
    case SM5_OP_BREAK: {
@@ -5028,8 +5216,14 @@ sm5_translate_inst(struct sm5_ctx *c)
       }
       struct sm5_cf_frame f = c->cf[--c->cf_depth];
       sm5_close_switch_case(c, &f);
-      nir_jump(b, nir_jump_break);
+      if (!nir_block_ends_in_jump(nir_cursor_current_block(b->cursor)))
+         nir_jump(b, nir_jump_break);
       nir_pop_loop(b, f.loop);
+      if (f.nested_sub_ret && c->call_depth > 0) {
+         nir_push_if(b, nir_load_var(b, c->sub_ret_var[c->call_depth - 1u]));
+         nir_jump(b, nir_jump_break);
+         nir_pop_if(b, NULL);
+      }
       if (f.sw_used_continue) {
          nir_push_if(b, nir_load_var(b, f.sw_continue));
          sm5_emit_continue_jump(c);
@@ -5080,7 +5274,7 @@ sm5_translate_inst(struct sm5_ctx *c)
 
    case SM5_OP_RET: {
       if (c->call_depth > 0) {
-         nir_jump(b, nir_jump_break);
+         sm5_emit_sub_ret(c);
       } else if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
          if (c->hs_phase == SM5_HS_PHASE_CP)
             sm5_hs_flush_cp_outputs(c);
@@ -5102,7 +5296,7 @@ sm5_translate_inst(struct sm5_ctx *c)
                                                : nir_ieq_imm(b, v, 0);
       nir_push_if(b, cond);
       if (c->call_depth > 0) {
-         nir_jump(b, nir_jump_break);
+         sm5_emit_sub_ret(c);
       } else if (c->stage == MESA_SHADER_TESS_CTRL && c->hs_phase_loop) {
          if (c->hs_phase == SM5_HS_PHASE_CP)
             sm5_hs_flush_cp_outputs(c);

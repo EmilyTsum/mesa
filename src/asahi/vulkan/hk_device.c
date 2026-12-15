@@ -152,8 +152,11 @@ hk_upload_rodata(struct hk_device *dev)
       align(sampler_count * sampler_size, sizeof(uint64_t));
    const size_t rodata_size =
       mesh_launch_offs + HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
-   dev->rodata.bo =
-      agx_bo_create(&dev->dev, rodata_size, 0, AGX_BO_READONLY, "Read only data");
+   dev->rodata.bo = agx_bo_create(
+      &dev->dev, rodata_size, 0,
+      AGX_BO_READONLY |
+         (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+      "Read only data");
 
    if (!dev->rodata.bo)
       goto fail;
@@ -193,6 +196,7 @@ hk_upload_rodata(struct hk_device *dev)
       launch_indices[i] = i;
    dev->rodata.mesh_launch_indices = dev->rodata.bo->va->addr + offs;
    offs += HK_MESH_LAUNCHES_MAX * sizeof(uint32_t);
+   (void)agx_bo_sync_for_device(dev->rodata.bo, 0, rodata_size);
 
    if (agx_chip_agx3_path(dev->dev.chip)) {
       const uint64_t pointers[2] = {
@@ -200,9 +204,11 @@ hk_upload_rodata(struct hk_device *dev)
          dev->samplers.table.bo->va->addr,
       };
 
-      dev->rodata.indexed_heap_pointers_bo =
-         agx_bo_create(&dev->dev, sizeof(pointers), 0, AGX_BO_READONLY,
-                       "Indexed descriptor heap pointers");
+      dev->rodata.indexed_heap_pointers_bo = agx_bo_create(
+         &dev->dev, sizeof(pointers), 0,
+         AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
+         "Indexed descriptor heap pointers");
       if (!dev->rodata.indexed_heap_pointers_bo)
          goto fail;
 
@@ -210,6 +216,8 @@ hk_upload_rodata(struct hk_device *dev)
       if (!pointers_map)
          goto fail;
       memcpy(pointers_map, pointers, sizeof(pointers));
+      (void)agx_bo_sync_for_device(dev->rodata.indexed_heap_pointers_bo, 0,
+                                   sizeof(pointers));
       dev->rodata.indexed_heap_pointers =
          dev->rodata.indexed_heap_pointers_bo->va->addr;
    }
@@ -581,31 +589,43 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 
 #define HK_CODE_CHUNK_SIZE (1024 * 1024)
 #define HK_CODE_ALIGNMENT  256
+/* Keep a mapped zeroed safety tail at the end of every executable shader BO so
+ * AGX3 USC I-cache / ldshdr_fetch_span prefetch (up to 3x128 B = 384 B) can
+ * never cross into the unmapped 64 KiB VA guard page. */
+#define HK_CODE_TAIL_PAD   4096
 
 struct agx_bo *
 hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 {
    struct hk_code_heap *heap = &dev->code_heap;
 
-   /* Oversized allocations exceed a full chunk: allocate a dedicated BO
-    * outside heap->lock so we neither stall concurrent shader uploads nor
-    * discard the active chunk's remaining USC window space. */
-   if (size > HK_CODE_CHUNK_SIZE) {
+   const enum agx_bo_flags code_flags =
+      AGX_BO_EXEC | AGX_BO_LOW_VA |
+      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
+
+   /* Oversized allocations exceed a full chunk's usable range: allocate a
+    * dedicated BO outside heap->lock so we neither stall concurrent shader
+    * uploads nor discard the active chunk's remaining USC window space. */
+   if (size > HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD) {
+      size_t alloc_size = size + HK_CODE_TAIL_PAD;
       struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, 0, AGX_BO_EXEC | AGX_BO_LOW_VA,
-                       "Shader code");
+         agx_bo_create(&dev->dev, alloc_size, 0, code_flags, "Shader code");
       if (!bo || !agx_bo_map(bo)) {
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
       }
+      memset((uint8_t *)agx_bo_map(bo) + size, 0, HK_CODE_TAIL_PAD);
+      (void)agx_bo_sync_for_device(bo, size, HK_CODE_TAIL_PAD);
       *offset = 0;
       return bo;
    }
 
    simple_mtx_lock(&heap->lock);
    uint32_t at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (likely(heap->chunk && size <= heap->chunk->size &&
-              at <= heap->chunk->size - size)) {
+   if (likely(heap->chunk &&
+              heap->chunk->size > HK_CODE_TAIL_PAD &&
+              size <= heap->chunk->size - HK_CODE_TAIL_PAD &&
+              at <= heap->chunk->size - HK_CODE_TAIL_PAD - size)) {
       heap->offset = at + size;
       *offset = at;
       struct agx_bo *bo = heap->chunk;
@@ -618,19 +638,26 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
     * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
    struct agx_bo *new_chunk =
-      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA, "Shader code");
+      agx_bo_create(&dev->dev, HK_CODE_CHUNK_SIZE, 0, code_flags,
+                    "Shader code");
    if (!new_chunk || !agx_bo_map(new_chunk)) {
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
    }
+   memset((uint8_t *)agx_bo_map(new_chunk) +
+             (HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD),
+          0, HK_CODE_TAIL_PAD);
+   (void)agx_bo_sync_for_device(
+      new_chunk, HK_CODE_CHUNK_SIZE - HK_CODE_TAIL_PAD, HK_CODE_TAIL_PAD);
 
    struct agx_bo *drop_bo = NULL;
    struct agx_bo *bo = NULL;
    simple_mtx_lock(&heap->lock);
    at = ALIGN_POT(heap->offset, HK_CODE_ALIGNMENT);
-   if (heap->chunk && size <= heap->chunk->size &&
-       at <= heap->chunk->size - size) {
+   if (heap->chunk &&
+       heap->chunk->size > HK_CODE_TAIL_PAD &&
+       size <= heap->chunk->size - HK_CODE_TAIL_PAD &&
+       at <= heap->chunk->size - HK_CODE_TAIL_PAD - size) {
       /* Another thread installed a fresh chunk while we were allocating. */
       heap->offset = at + size;
       *offset = at;
@@ -1411,7 +1438,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       dev->physical_sparse_map = agx_bo_create(
          &dev->dev, bytes, AIL_PAGESIZE,
          (util_has_cache_ops() ? AGX_BO_WRITEBACK : 0) |
-            AGX_BO_ZERO_ON_REUSE | AGX_BO_READONLY,
+            AGX_BO_ZERO_ON_REUSE | AGX_BO_READONLY |
+            (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0),
          "Physical sparse buffer page map");
       if (!dev->physical_sparse_map || !agx_bo_map(dev->physical_sparse_map)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1429,7 +1457,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * they need it too (hk_CreateBuffer()). */
    if (dev->vk.enabled_features.sparseBinding ||
        dev->vk.enabled_features.bufferDeviceAddressCaptureReplayEXT) {
-      dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+      const enum agx_bo_flags fill_flags =
+         dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
+      dev->sparse_fill = agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, fill_flags,
                                        "Sparse fill page");
       if (!dev->sparse_fill || !agx_bo_map(dev->sparse_fill)) {
          result = vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -1443,8 +1473,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
 
    if (dev->vk.enabled_features.shaderSharedInt64Atomics) {
+      const enum agx_bo_flags lock_flags =
+         dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0;
       dev->shared_atomic64_locks =
-         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, 0,
+         agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, lock_flags,
                        "Shared atomic64 overflow locks");
       if (!dev->shared_atomic64_locks ||
           !agx_bo_map(dev->shared_atomic64_locks)) {
@@ -1538,6 +1570,13 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->heap_slot_reuse_enabled = hk_device_has_single_heap_queue(dev);
    dev->heap_slot_size_B = HK_GEOMETRY_HEAP_SIZE_B;
    dev->heap_slot_max_B = hk_geometry_heap_max_size_B(pdev->mem_heaps[0].size);
+   /* On Windows (D3DKMT), clamp finite out-of-range float32 values to max
+    * finite on R11G11B10_FLOAT ({65024, 65024, 64512}, negative -> 0) and
+    * R16*_FLOAT ([-65504, 65504]) while preserving +/-Inf and NaN. Vulkan 1.4
+    * §3.9.2/§3.9.3 explicitly permits clamping finite overflow to max finite,
+    * matching desktop GPUs and preventing +Inf * 0 -> NaN black-sun artifacts
+    * in HDR renderers on Apple AGX hardware. */
+   dev->d3d12_finite_float_clamp = dev->dev.is_d3dkmt;
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,
@@ -1589,6 +1628,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    }
    simple_mtx_init(&dev->scratch.lock, mtx_plain);
    simple_mtx_init(&dev->heap_lock, mtx_plain);
+   simple_mtx_init(&dev->meta_init_lock, mtx_plain);
+   dev->meta_init_lock_init = true;
    u_rwlock_init(&dev->sparse_buffers.lock);
    list_inithead(&dev->sparse_buffers.list);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
@@ -1771,6 +1812,10 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       agx_bo_unreference(&dev->dev, dev->heap_slots[s]);
    simple_mtx_destroy(&dev->heap_lock);
+   if (dev->meta_init_lock_init) {
+      simple_mtx_destroy(&dev->meta_init_lock);
+      dev->meta_init_lock_init = false;
+   }
    hk_g17p_bg_eot_dev_cache_finish(dev);
    agx_bg_eot_cleanup(&dev->bg_eot);
    hk_finish_vm_status_mirror(dev);

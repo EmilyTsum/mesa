@@ -76,6 +76,9 @@ static void generate_linear_uint( unsigned start,
 static unsigned
 nr_lines(enum mesa_prim prim, unsigned nr)
 {
+   if (!u_trim_pipe_prim(prim, &nr))
+      return 0;
+
    switch (prim) {
    case MESA_PRIM_TRIANGLES:
       return (nr / 3) * 6;

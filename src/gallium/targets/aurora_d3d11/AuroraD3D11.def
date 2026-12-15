@@ -2,3 +2,4 @@ LIBRARY AuroraD3D11
 EXPORTS
     OpenAdapter10
     OpenAdapter10_2
+    AuroraD3D11IsLinearShared

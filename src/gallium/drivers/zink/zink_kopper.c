@@ -398,6 +398,20 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
           */
          cswap->scci.imageExtent.width = w;
          cswap->scci.imageExtent.height = h;
+      } else if (cdt->type == KOPPER_WIN32 &&
+                 (cdt->caps.currentExtent.width == 0 || cdt->caps.currentExtent.height == 0)) {
+         /* Minimized Win32 windows report 0x0 client rects. When recreating an
+          * existing swapchain, defer cleanly with VK_NOT_READY so
+          * is_swapchain_kill() does not permanently destroy the swapchain. */
+         if (cdt->swapchain) {
+            util_queue_fence_destroy(&cswap->present_fence);
+            simple_mtx_destroy(&cswap->lock);
+            free(cswap);
+            *result = VK_NOT_READY;
+            return NULL;
+         }
+         cswap->scci.imageExtent.width = MAX2(w, 1u);
+         cswap->scci.imageExtent.height = MAX2(h, 1u);
       } else {
          cswap->scci.imageExtent.width = cdt->caps.currentExtent.width;
          cswap->scci.imageExtent.height = cdt->caps.currentExtent.height;

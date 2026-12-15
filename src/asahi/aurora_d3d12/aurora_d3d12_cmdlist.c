@@ -10,6 +10,7 @@
  */
 
 #include "aurora_d3d12.h"
+#include "hk_cmd_buffer.h"
 #include "aurora_d3d12_uav_clear_spv.h"
 #include "aurora_d3d12_query_spv.h"
 
@@ -88,29 +89,106 @@ alloc_fresh_cmdbuf(struct aurora_d3d12_cmdalloc *alloc, enum aurora_d3d12_qclass
    return cb;
 }
 
+struct aurora_dset_type_counts {
+   uint32_t ubo;
+   uint32_t ssbo;
+   uint32_t sampled_image;
+   uint32_t storage_image;
+   uint32_t sampler;
+   uint32_t utb;
+   uint32_t stb;
+   uint32_t accel;
+   uint32_t total;
+};
+
+static uint32_t
+scale_bindless_pool_count(uint32_t cnt, bool large_total)
+{
+   if (cnt == 0u)
+      return 0u;
+   if (large_total || cnt > 4096u) {
+      return (cnt <= UINT32_MAX - 64u) ? (cnt + 64u) : cnt;
+   }
+   uint32_t doubled = cnt * 2u;
+   return doubled < 64u ? 64u : doubled;
+}
+
 static VkDescriptorPool
-create_growable_desc_pool(struct aurora_d3d12_device *dev, uint32_t min_descs)
+create_growable_desc_pool_typed(struct aurora_d3d12_device *dev,
+                                const struct aurora_dset_type_counts *counts)
 {
    if (!dev || !dev->hk_ready)
       return VK_NULL_HANDLE;
-   uint32_t base = min_descs > 4096u ? min_descs : 4096u;
    VkDescriptorPoolSize psizes[9];
    uint32_t pcnt = 0;
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, base };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, base * 2u };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, base };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, base };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_SAMPLER, base / 2u };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, base / 2u };
-   psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, base / 2u };
-   if (dev->vk_caps.ext_accel_struct)
-      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 256u };
+   uint32_t max_sets = 512u;
+
+   if (!counts || counts->total <= 4096u) {
+      /* Compact general-purpose pool for ordinary non-bindless draws (~212 KiB). */
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2048u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1024u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 256u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_SAMPLER, 512u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 128u };
+      psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 128u };
+      if (dev->vk_caps.ext_accel_struct)
+         psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 64u };
+   } else {
+      /* Bindless / large-set pool: include ONLY the descriptor types actually
+       * required by the PSO so unused 96-byte AGX3 storage/texel descriptors
+       * neither bloat the BO nor inflate max_align for smaller types. */
+      bool large_total = counts->total > 65536u;
+      if (counts->ubo)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            scale_bindless_pool_count(counts->ubo, large_total)
+         };
+      if (counts->ssbo)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            scale_bindless_pool_count(counts->ssbo, large_total)
+         };
+      if (counts->sampled_image)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+            scale_bindless_pool_count(counts->sampled_image, large_total)
+         };
+      if (counts->storage_image)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            scale_bindless_pool_count(counts->storage_image, large_total)
+         };
+      if (counts->sampler)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_SAMPLER,
+            scale_bindless_pool_count(counts->sampler, large_total)
+         };
+      if (counts->utb)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+            scale_bindless_pool_count(counts->utb, large_total)
+         };
+      if (counts->stb)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+            scale_bindless_pool_count(counts->stb, large_total)
+         };
+      if (counts->accel && dev->vk_caps.ext_accel_struct)
+         psizes[pcnt++] = (VkDescriptorPoolSize){
+            VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+            scale_bindless_pool_count(counts->accel, large_total)
+         };
+      if (pcnt == 0)
+         psizes[pcnt++] = (VkDescriptorPoolSize){ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1024u };
+      max_sets = large_total ? 4u : 16u;
+   }
 
    VkDescriptorPoolCreateInfo dpci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
       .flags = dev->vk_caps.descriptor_indexing
                   ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0,
-      .maxSets = 2048u,
+      .maxSets = max_sets,
       .poolSizeCount = pcnt,
       .pPoolSizes = psizes,
    };
@@ -120,12 +198,12 @@ create_growable_desc_pool(struct aurora_d3d12_device *dev, uint32_t min_descs)
 }
 
 static VkDescriptorSet
-alloc_dset(struct aurora_d3d12_device *dev,
-           struct aurora_d3d12_cmdalloc *alloc,
-           VkDescriptorSetLayout layout,
-           bool has_var_count,
-           uint32_t var_count,
-           uint32_t total_descs)
+alloc_dset_typed(struct aurora_d3d12_device *dev,
+                 struct aurora_d3d12_cmdalloc *alloc,
+                 VkDescriptorSetLayout layout,
+                 bool has_var_count,
+                 uint32_t var_count,
+                 const struct aurora_dset_type_counts *counts)
 {
    if (!dev || !dev->hk_ready || !layout)
       return VK_NULL_HANDLE;
@@ -155,40 +233,168 @@ alloc_dset(struct aurora_d3d12_device *dev,
 
    AcquireSRWLockExclusive(&alloc->lock);
    VkDescriptorSet dset = VK_NULL_HANDLE;
-   for (int attempt = 0; attempt < 2; attempt++) {
-      if (alloc->desc_pool_count == 0 || attempt == 1) {
-         uint32_t need = total_descs > 4096u ? total_descs * 2u : 4096u;
-         VkDescriptorPool np = create_growable_desc_pool(dev, need);
-         if (!np)
-            break;
-         if (alloc->desc_pool_count == alloc->desc_pool_cap) {
-            uint32_t ncap = alloc->desc_pool_cap ? alloc->desc_pool_cap * 2u : 4u;
-            VkDescriptorPool *arr = (VkDescriptorPool *)realloc(
-               alloc->desc_pools, ncap * sizeof(*arr));
-            if (!arr) {
-               dev->vkt->DestroyDescriptorPool(dev->vk_device, np, NULL);
-               break;
-            }
-            alloc->desc_pools = arr;
-            alloc->desc_pool_cap = ncap;
-         }
-         alloc->desc_pools[alloc->desc_pool_count++] = np;
-      }
+   const bool is_large = (counts && counts->total > 4096u);
+   VkDescriptorPool **pools_ptr =
+      is_large ? &alloc->large_desc_pools : &alloc->desc_pools;
+   uint32_t *count_ptr =
+      is_large ? &alloc->large_desc_pool_count : &alloc->desc_pool_count;
+   uint32_t *cap_ptr =
+      is_large ? &alloc->large_desc_pool_cap : &alloc->desc_pool_cap;
+   uint32_t *cursor_ptr =
+      is_large ? &alloc->large_desc_pool_cursor : &alloc->desc_pool_cursor;
 
+   /* Walk forward from cursor across kept/reset pools so ResetCommandAllocator
+    * reuses every reset pool sequentially instead of bypassing [0..count-9]
+    * and allocating/destroying fresh pools every frame. */
+   const uint32_t pcount = *count_ptr;
+   const uint32_t start_pi = (*cursor_ptr < pcount) ? *cursor_ptr : 0u;
+   for (uint32_t pi = start_pi; pi < pcount; pi++) {
+      if (!(*pools_ptr)[pi])
+         continue;
       VkDescriptorSetAllocateInfo dsai = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
          .pNext = has_var_count ? &vci : NULL,
-         .descriptorPool = alloc->desc_pools[alloc->desc_pool_count - 1],
+         .descriptorPool = (*pools_ptr)[pi],
+         .descriptorSetCount = 1,
+         .pSetLayouts = &layout,
+      };
+      VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
+      if (vr == VK_SUCCESS && dset) {
+         *cursor_ptr = pi;
+         ReleaseSRWLockExclusive(&alloc->lock);
+         return dset;
+      }
+      dset = VK_NULL_HANDLE;
+   }
+   if (is_large) {
+      /* Large pools can have different descriptor-type mixes; check earlier
+       * pools before allocating a fresh pool. */
+      for (uint32_t pi = 0; pi < start_pi; pi++) {
+         if (!(*pools_ptr)[pi])
+            continue;
+         VkDescriptorSetAllocateInfo dsai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .pNext = has_var_count ? &vci : NULL,
+            .descriptorPool = (*pools_ptr)[pi],
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+         };
+         VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
+         if (vr == VK_SUCCESS && dset) {
+            *cursor_ptr = pi;
+            ReleaseSRWLockExclusive(&alloc->lock);
+            return dset;
+         }
+         dset = VK_NULL_HANDLE;
+      }
+   }
+
+   VkDescriptorPool np = create_growable_desc_pool_typed(dev, counts);
+   if (np) {
+      if (*count_ptr == *cap_ptr) {
+         uint32_t ncap = *cap_ptr ? (*cap_ptr * 2u) : 4u;
+         VkDescriptorPool *arr = (VkDescriptorPool *)realloc(
+            *pools_ptr, ncap * sizeof(*arr));
+         if (!arr) {
+            dev->vkt->DestroyDescriptorPool(dev->vk_device, np, NULL);
+            np = VK_NULL_HANDLE;
+         } else {
+            *pools_ptr = arr;
+            *cap_ptr = ncap;
+         }
+      }
+      if (np) {
+         const uint32_t new_idx = (*count_ptr)++;
+         (*pools_ptr)[new_idx] = np;
+         *cursor_ptr = new_idx;
+         VkDescriptorSetAllocateInfo dsai = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .pNext = has_var_count ? &vci : NULL,
+            .descriptorPool = np,
+            .descriptorSetCount = 1,
+            .pSetLayouts = &layout,
+         };
+         VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
+         if (vr != VK_SUCCESS)
+            dset = VK_NULL_HANDLE;
+      }
+   }
+   ReleaseSRWLockExclusive(&alloc->lock);
+   return dset;
+}
+
+/* Allocate a persistent bindless VkDescriptorSet from pools owned by a
+ * shader-visible D3D12 descriptor heap. Caller MUST hold heap->bindless_lock
+ * exclusively. */
+static VkDescriptorSet
+alloc_dset_from_heap_pools_locked(struct aurora_d3d12_device *dev,
+                                  struct aurora_d3d12_desc_heap *heap,
+                                  VkDescriptorSetLayout layout,
+                                  uint32_t var_count,
+                                  const struct aurora_dset_type_counts *counts)
+{
+   if (!dev || !dev->hk_ready || !heap || !layout)
+      return VK_NULL_HANDLE;
+
+   VkDescriptorSetVariableDescriptorCountAllocateInfo vci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO,
+      .descriptorSetCount = 1,
+      .pDescriptorCounts = &var_count,
+   };
+
+   VkDescriptorSet dset = VK_NULL_HANDLE;
+   uint32_t min_pi = heap->bindless_pool_count > 8u ? heap->bindless_pool_count - 8u : 0u;
+   for (uint32_t pi = heap->bindless_pool_count; pi > min_pi; pi--) {
+      VkDescriptorSetAllocateInfo dsai = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .pNext = &vci,
+         .descriptorPool = heap->bindless_pools[pi - 1u],
          .descriptorSetCount = 1,
          .pSetLayouts = &layout,
       };
       VkResult vr = dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset);
       if (vr == VK_SUCCESS && dset)
-         break;
+         return dset;
       dset = VK_NULL_HANDLE;
    }
-   ReleaseSRWLockExclusive(&alloc->lock);
+
+   VkDescriptorPool np = create_growable_desc_pool_typed(dev, counts);
+   if (!np)
+      return VK_NULL_HANDLE;
+   if (heap->bindless_pool_count == heap->bindless_pool_cap) {
+      uint32_t ncap = heap->bindless_pool_cap ? heap->bindless_pool_cap * 2u : 4u;
+      VkDescriptorPool *arr = (VkDescriptorPool *)realloc(
+         heap->bindless_pools, ncap * sizeof(*arr));
+      if (!arr) {
+         dev->vkt->DestroyDescriptorPool(dev->vk_device, np, NULL);
+         return VK_NULL_HANDLE;
+      }
+      heap->bindless_pools = arr;
+      heap->bindless_pool_cap = ncap;
+   }
+   heap->bindless_pools[heap->bindless_pool_count++] = np;
+   VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .pNext = &vci,
+      .descriptorPool = np,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &layout,
+   };
+   if (dev->vkt->AllocateDescriptorSets(dev->vk_device, &dsai, &dset) != VK_SUCCESS)
+      dset = VK_NULL_HANDLE;
    return dset;
+}
+
+static VkDescriptorSet
+alloc_dset(struct aurora_d3d12_device *dev,
+           struct aurora_d3d12_cmdalloc *alloc,
+           VkDescriptorSetLayout layout,
+           bool has_var_count,
+           uint32_t var_count,
+           uint32_t total_descs)
+{
+   (void)total_descs;
+   return alloc_dset_typed(dev, alloc, layout, has_var_count, var_count, NULL);
 }
 
 static void
@@ -213,6 +419,31 @@ alloc_retain_view(struct aurora_d3d12_cmdalloc *alloc,
       alloc->retained_view_cap = ncap;
    }
    alloc->retained_views[alloc->retained_view_count++] = vr;
+   ReleaseSRWLockExclusive(&alloc->lock);
+}
+
+static void
+alloc_retain_res_ref(struct aurora_d3d12_cmdalloc *alloc,
+                     struct aurora_d3d12_res_ref *rr)
+{
+   if (!alloc || !rr)
+      return;
+   aurora_d3d12_res_ref_add(rr);
+   AcquireSRWLockExclusive(&alloc->lock);
+   if (alloc->retained_res_ref_count == alloc->retained_res_ref_cap) {
+      uint32_t ncap = alloc->retained_res_ref_cap ? alloc->retained_res_ref_cap * 2u : 32u;
+      struct aurora_d3d12_res_ref **arr =
+         (struct aurora_d3d12_res_ref **)realloc(
+            alloc->retained_res_refs, ncap * sizeof(*arr));
+      if (!arr) {
+         ReleaseSRWLockExclusive(&alloc->lock);
+         aurora_d3d12_res_ref_release(rr);
+         return;
+      }
+      alloc->retained_res_refs = arr;
+      alloc->retained_res_ref_cap = ncap;
+   }
+   alloc->retained_res_refs[alloc->retained_res_ref_count++] = rr;
    ReleaseSRWLockExclusive(&alloc->lock);
 }
 
@@ -383,6 +614,10 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
       aurora_d3d12_view_ref_release(alloc->retained_views[i]);
    alloc->retained_view_count = 0;
 
+   for (uint32_t i = 0; i < alloc->retained_res_ref_count; i++)
+      aurora_d3d12_res_ref_release(alloc->retained_res_refs[i]);
+   alloc->retained_res_ref_count = 0;
+
    if (dev && dev->hk_ready && dev->vkt) {
       for (uint32_t i = 0; i < alloc->temp_view_count; i++) {
          if (alloc->temp_views[i])
@@ -429,17 +664,34 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
       for (uint32_t i = 0; i < alloc->desc_pool_count; i++) {
          if (!alloc->desc_pools[i])
             continue;
-         if (destroying || i > 0) {
+         if (destroying || i >= 64u) {
             dev->vkt->DestroyDescriptorPool(dev->vk_device, alloc->desc_pools[i], NULL);
             alloc->desc_pools[i] = VK_NULL_HANDLE;
          } else {
             dev->vkt->ResetDescriptorPool(dev->vk_device, alloc->desc_pools[i], 0);
          }
       }
-      if (!destroying && alloc->desc_pool_count > 1)
-         alloc->desc_pool_count = 1;
+      if (!destroying && alloc->desc_pool_count > 64u)
+         alloc->desc_pool_count = 64u;
       if (destroying)
          alloc->desc_pool_count = 0;
+      alloc->desc_pool_cursor = 0;
+
+      for (uint32_t i = 0; i < alloc->large_desc_pool_count; i++) {
+         if (!alloc->large_desc_pools[i])
+            continue;
+         if (destroying || i >= 64u) {
+            dev->vkt->DestroyDescriptorPool(dev->vk_device, alloc->large_desc_pools[i], NULL);
+            alloc->large_desc_pools[i] = VK_NULL_HANDLE;
+         } else {
+            dev->vkt->ResetDescriptorPool(dev->vk_device, alloc->large_desc_pools[i], 0);
+         }
+      }
+      if (!destroying && alloc->large_desc_pool_count > 64u)
+         alloc->large_desc_pool_count = 64u;
+      if (destroying)
+         alloc->large_desc_pool_count = 0;
+      alloc->large_desc_pool_cursor = 0;
    }
    alloc->temp_view_count = 0;
    alloc->temp_buf_count = 0;
@@ -450,7 +702,9 @@ reset_cmdalloc_internal(struct aurora_d3d12_cmdalloc *alloc, bool destroying)
    if (destroying) {
       free(alloc->cmdbufs); alloc->cmdbufs = NULL; alloc->cmdbuf_cap = 0;
       free(alloc->desc_pools); alloc->desc_pools = NULL; alloc->desc_pool_cap = 0;
+      free(alloc->large_desc_pools); alloc->large_desc_pools = NULL; alloc->large_desc_pool_cap = 0;
       free(alloc->retained_views); alloc->retained_views = NULL; alloc->retained_view_cap = 0;
+      free(alloc->retained_res_refs); alloc->retained_res_refs = NULL; alloc->retained_res_ref_cap = 0;
       free(alloc->temp_views); alloc->temp_views = NULL; alloc->temp_view_cap = 0;
       free(alloc->temp_bufs); alloc->temp_bufs = NULL; alloc->temp_buf_cap = 0;
       free(alloc->temp_mems); alloc->temp_mems = NULL;
@@ -783,6 +1037,383 @@ res_depth_is_emulated_d24(const struct aurora_d3d12_resource *res,
    }
 }
 
+#define AURORA_VK_WRITE_ACCESS_MASK \
+   (VK_ACCESS_2_MEMORY_WRITE_BIT | \
+    VK_ACCESS_2_SHADER_WRITE_BIT | \
+    VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | \
+    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | \
+    VK_ACCESS_2_TRANSFER_WRITE_BIT | \
+    VK_ACCESS_2_HOST_WRITE_BIT | \
+    VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | \
+    VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | \
+    VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)
+
+static void
+vk_layout_to_stage_access(VkImageLayout lay, bool is_src,
+                          VkPipelineStageFlags2 *out_stage,
+                          VkAccessFlags2 *out_access)
+{
+   VkPipelineStageFlags2 st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   VkAccessFlags2 ac = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+   switch (lay) {
+   case VK_IMAGE_LAYOUT_UNDEFINED:
+      st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      ac = is_src ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                  : (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+      break;
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      ac = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+           VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      ac = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      ac = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      ac = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+      st = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      ac = VK_ACCESS_2_TRANSFER_READ_BIT;
+      break;
+   case VK_IMAGE_LAYOUT_GENERAL:
+   default:
+      st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      ac = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      break;
+   }
+
+   if (is_src)
+      ac &= AURORA_VK_WRITE_ACCESS_MASK;
+   *out_stage = st;
+   *out_access = ac;
+}
+
+static bool
+d3d12_state_is_read_only(D3D12DDI_RESOURCE_STATES st)
+{
+   const uint32_t read_mask =
+      D3D12DDI_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER |
+      D3D12DDI_RESOURCE_STATE_INDEX_BUFFER |
+      D3D12DDI_RESOURCE_STATE_DEPTH_READ |
+      D3D12DDI_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+      D3D12DDI_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+      D3D12DDI_RESOURCE_STATE_INDIRECT_ARGUMENT |
+      D3D12DDI_RESOURCE_STATE_COPY_SOURCE |
+      D3D12DDI_RESOURCE_STATE_RESOLVE_SOURCE |
+      D3D12DDI_RESOURCE_STATE_0062_SHADING_RATE_SOURCE;
+   return st != D3D12DDI_RESOURCE_STATE_COMMON &&
+          (((uint32_t)st & ~read_mask) == 0u);
+}
+
+static void
+d3d12_state_to_vk_stage_access(const struct aurora_d3d12_cmdlist *cmd,
+                               D3D12DDI_RESOURCE_STATES st,
+                               bool is_src,
+                               VkPipelineStageFlags2 *out_stage,
+                               VkAccessFlags2 *out_access)
+{
+   if (st == D3D12DDI_RESOURCE_STATE_COMMON) {
+      *out_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      *out_access = is_src ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                           : (VK_ACCESS_2_MEMORY_READ_BIT |
+                              VK_ACCESS_2_MEMORY_WRITE_BIT);
+      return;
+   }
+
+   const bool is_compute_cl = (cmd && cmd->qclass == AURORA_QCLASS_COMPUTE);
+   const bool has_rt = (cmd && cmd->dev && cmd->dev->vk_caps.ext_ray_tracing_pipeline);
+   const bool has_as = (cmd && cmd->dev && cmd->dev->vk_caps.ext_accel_struct);
+   const bool has_cr = (cmd && cmd->dev && cmd->dev->vk_caps.ext_conditional_rendering);
+   const bool has_xfb = (cmd && cmd->dev && cmd->dev->vk_caps.ext_transform_feedback);
+
+   VkPipelineStageFlags2 stage = 0;
+   VkAccessFlags2 access = 0;
+
+   if (st & D3D12DDI_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) {
+      stage |= is_compute_cl
+                  ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                  : (VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+                     VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      if (has_rt)
+         stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      access |= (is_compute_cl ? 0u : VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) |
+                VK_ACCESS_2_UNIFORM_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_INDEX_BUFFER) {
+      stage |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+      access |= VK_ACCESS_2_INDEX_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_RENDER_TARGET) {
+      stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+      access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS) {
+      if (is_compute_cl) {
+         stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      } else {
+         /* Keep both compute and graphics stages in srcStageMask on Direct
+          * queues so cross-command-list UAV writes from an earlier command
+          * list on the same queue are always ordered. */
+         stage |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                  VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      }
+      if (has_rt)
+         stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_DEPTH_WRITE) {
+      stage |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_DEPTH_READ) {
+      stage |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+      access |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
+      stage |= is_compute_cl
+                  ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                  : (VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+      if (has_rt)
+         stage |= VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+      access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+      stage |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_STREAM_OUT) {
+      if (has_xfb) {
+         stage |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+         access |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                   VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+      } else {
+         stage |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+         access |= VK_ACCESS_2_MEMORY_WRITE_BIT;
+      }
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_INDIRECT_ARGUMENT) {
+      /* State-changing ExecuteIndirect (libagx_build_indirect_vdm in pre_gfx)
+       * and DispatchIndirect count fixups read indirect arg/count buffers via
+       * compute shaders and transfers in addition to hardware DRAW_INDIRECT. */
+      stage |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_TRANSFER_READ_BIT;
+      if (has_cr) {
+         stage |= VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+         access |= VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+      }
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_COPY_DEST) {
+      stage |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      access |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_COPY_SOURCE) {
+      stage |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      access |= VK_ACCESS_2_TRANSFER_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_RESOLVE_DEST) {
+      stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+               VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      access |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_RESOLVE_SOURCE) {
+      stage |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+               VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+               VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      access |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                VK_ACCESS_2_TRANSFER_READ_BIT;
+   }
+   if (st & D3D12DDI_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) {
+      if (has_as) {
+         stage |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                  VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+         access |= VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+      } else {
+         stage |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      }
+   }
+   if (stage == 0) {
+      stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   }
+   if (is_src)
+      access &= AURORA_VK_WRITE_ACCESS_MASK;
+
+   *out_stage = stage;
+   *out_access = access;
+}
+
+static VkPipelineStageFlags2
+d3d12_barrier_sync_to_vk(const struct aurora_d3d12_cmdlist *cmd,
+                         D3D12DDI_BARRIER_SYNC sync)
+{
+   if (sync == D3D12DDI_BARRIER_SYNC_NONE || sync == D3D12DDI_BARRIER_SYNC_SPLIT)
+      return VK_PIPELINE_STAGE_2_NONE;
+   if (sync & D3D12DDI_BARRIER_SYNC_ALL)
+      return VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+   const bool has_rt = (cmd && cmd->dev && cmd->dev->vk_caps.ext_ray_tracing_pipeline);
+   const bool has_as = (cmd && cmd->dev && cmd->dev->vk_caps.ext_accel_struct);
+   const bool has_cr = (cmd && cmd->dev && cmd->dev->vk_caps.ext_conditional_rendering);
+   VkPipelineStageFlags2 st = 0;
+
+   if (sync & D3D12DDI_BARRIER_SYNC_DRAW)
+      st |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_INPUT_ASSEMBLER)
+      st |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+            VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_VERTEX_SHADING)
+      st |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_PIXEL_SHADING)
+      st |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_DEPTH_STENCIL)
+      st |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_RENDER_TARGET)
+      st |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_COMPUTE_SHADING)
+      st |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_RAYTRACING)
+      st |= has_rt ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+                   : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_COPY)
+      st |= VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_RESOLVE)
+      st |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_EXECUTE_INDIRECT) {
+      st |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+      if (has_cr)
+         st |= VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+   }
+   if (sync & D3D12DDI_BARRIER_SYNC_ALL_SHADING)
+      st |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_NON_PIXEL_SHADING)
+      st |= VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT |
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   if (sync & D3D12DDI_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW)
+      st |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+   if (sync & (D3D12DDI_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+               D3D12DDI_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE |
+               D3D12DDI_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO))
+      st |= has_as ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
+                   : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   if (st == 0)
+      st = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   return st;
+}
+
+static VkAccessFlags2
+d3d12_barrier_access_to_vk(const struct aurora_d3d12_cmdlist *cmd,
+                           D3D12DDI_BARRIER_ACCESS acc, bool is_src)
+{
+   if (acc == D3D12DDI_BARRIER_ACCESS_NO_ACCESS)
+      return VK_ACCESS_2_NONE;
+   if (acc == D3D12DDI_BARRIER_ACCESS_COMMON)
+      return is_src ? VK_ACCESS_2_MEMORY_WRITE_BIT
+                    : (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+
+   const bool has_as = (cmd && cmd->dev && cmd->dev->vk_caps.ext_accel_struct);
+   const bool has_cr = (cmd && cmd->dev && cmd->dev->vk_caps.ext_conditional_rendering);
+   const bool has_xfb = (cmd && cmd->dev && cmd->dev->vk_caps.ext_transform_feedback);
+   VkAccessFlags2 a = 0;
+
+   if (acc & D3D12DDI_BARRIER_ACCESS_VERTEX_BUFFER)
+      a |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_CONSTANT_BUFFER)
+      a |= VK_ACCESS_2_UNIFORM_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_INDEX_BUFFER)
+      a |= VK_ACCESS_2_INDEX_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_RENDER_TARGET)
+      a |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_UNORDERED_ACCESS)
+      a |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_DEPTH_STENCIL_WRITE)
+      a |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_DEPTH_STENCIL_READ)
+      a |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_SHADER_RESOURCE)
+      a |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+           VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_STREAM_OUTPUT)
+      a |= has_xfb ? (VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                      VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT)
+                   : VK_ACCESS_2_MEMORY_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_INDIRECT_ARGUMENT) {
+      a |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+           VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+           VK_ACCESS_2_TRANSFER_READ_BIT;
+      if (has_cr)
+         a |= VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+   }
+   if (acc & D3D12DDI_BARRIER_ACCESS_COPY_DEST)
+      a |= VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_COPY_SOURCE)
+      a |= VK_ACCESS_2_TRANSFER_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_RESOLVE_DEST)
+      a |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+           VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_RESOLVE_SOURCE)
+      a |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+           VK_ACCESS_2_TRANSFER_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ)
+      a |= has_as ? VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR
+                  : VK_ACCESS_2_MEMORY_READ_BIT;
+   if (acc & D3D12DDI_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE)
+      a |= has_as ? VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR
+                  : VK_ACCESS_2_MEMORY_WRITE_BIT;
+   if (is_src)
+      a &= AURORA_VK_WRITE_ACCESS_MASK;
+   return a;
+}
+
 static void
 transition_image(struct aurora_d3d12_cmdlist *cmd,
                  struct aurora_d3d12_resource *res,
@@ -802,13 +1433,22 @@ transition_image(struct aurora_d3d12_cmdlist *cmd,
    if (res_has_stencil_vk(res))
       aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
 
+   VkImageLayout old_layout = res->current_layout;
+   if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+      old_layout = VK_IMAGE_LAYOUT_GENERAL;
+
+   VkPipelineStageFlags2 src_stage, dst_stage;
+   VkAccessFlags2 src_access, dst_access;
+   vk_layout_to_stage_access(old_layout, true, &src_stage, &src_access);
+   vk_layout_to_stage_access(new_layout, false, &dst_stage, &dst_access);
+
    VkImageMemoryBarrier2 imb = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      .srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-      .oldLayout = res->current_layout,
+      .srcStageMask = src_stage,
+      .srcAccessMask = src_access,
+      .dstStageMask = dst_stage,
+      .dstAccessMask = dst_access,
+      .oldLayout = old_layout,
       .newLayout = new_layout,
       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
@@ -848,6 +1488,150 @@ emit_full_memory_barrier(struct aurora_d3d12_cmdlist *cmd)
       .pMemoryBarriers = &mb,
    };
    cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   cmd->uav_bar_src_for_compute = 0;
+   cmd->uav_bar_src_for_gfx = 0;
+   cmd->pending_gfx_uav_for_compute = false;
+   cmd->pending_gfx_uav_for_gfx = false;
+   cmd->pending_compute_uav_write = false;
+}
+
+static void
+retire_pending_uav_writers(struct aurora_d3d12_cmdlist *cmd,
+                           VkPipelineStageFlags2 src_stage,
+                           VkAccessFlags2 src_access,
+                           VkPipelineStageFlags2 dst_stage,
+                           VkAccessFlags2 dst_access)
+{
+   bool covers_uav_write =
+      (src_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                     VK_ACCESS_2_SHADER_WRITE_BIT |
+                     VK_ACCESS_2_MEMORY_WRITE_BIT)) != 0;
+   if (!covers_uav_write)
+      return;
+
+   bool dst_mem_rw =
+      (dst_access & VK_ACCESS_2_MEMORY_READ_BIT) &&
+      (dst_access & VK_ACCESS_2_MEMORY_WRITE_BIT);
+   bool dst_compute_rw =
+      dst_mem_rw ||
+      ((dst_access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                      VK_ACCESS_2_SHADER_WRITE_BIT)));
+   bool dst_gfx_rw =
+      dst_mem_rw ||
+      ((dst_access & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                      VK_ACCESS_2_SHADER_WRITE_BIT)) &&
+       (dst_access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & (VK_ACCESS_2_UNIFORM_READ_BIT |
+                      VK_ACCESS_2_SHADER_READ_BIT)) &&
+       (dst_access & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) &&
+       (dst_access & VK_ACCESS_2_INDEX_READ_BIT) &&
+       (dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT));
+
+   if (src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                    VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)) {
+      if (dst_compute_rw &&
+          (dst_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)))
+         cmd->pending_gfx_uav_for_compute = false;
+      if (dst_gfx_rw &&
+          ((dst_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) ||
+           ((dst_stage & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) &&
+            (dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT))))
+         cmd->pending_gfx_uav_for_gfx = false;
+   }
+   if (src_stage & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)) {
+      if (dst_compute_rw && dst_gfx_rw &&
+          (dst_stage & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+         cmd->pending_compute_uav_write = false;
+   }
+}
+
+static void
+flush_pending_uav_barrier_for_compute(struct aurora_d3d12_cmdlist *cmd)
+{
+   if (!cmd || !cmd->vk_cmd || !cmd->uav_bar_src_for_compute)
+      return;
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cmd->uav_bar_src_for_compute,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
+   cmd->uav_bar_src_for_compute = 0;
+}
+
+static void
+flush_pending_uav_barrier_for_gfx(struct aurora_d3d12_cmdlist *cmd)
+{
+   if (!cmd || !cmd->vk_cmd || !cmd->uav_bar_src_for_gfx)
+      return;
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = cmd->uav_bar_src_for_gfx,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_INDEX_READ_BIT |
+                       VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                       VK_ACCESS_2_UNIFORM_READ_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
+   cmd->uav_bar_src_for_gfx = 0;
+}
+
+static void
+flush_pending_uav_barrier_all(struct aurora_d3d12_cmdlist *cmd)
+{
+   if (!cmd || !cmd->vk_cmd)
+      return;
+   VkPipelineStageFlags2 src =
+      cmd->uav_bar_src_for_compute | cmd->uav_bar_src_for_gfx;
+   if (!src)
+      return;
+   VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+   retire_pending_uav_writers(cmd, mb.srcStageMask, mb.srcAccessMask,
+                              mb.dstStageMask, mb.dstAccessMask);
+   cmd->uav_bar_src_for_compute = 0;
+   cmd->uav_bar_src_for_gfx = 0;
 }
 
 static void
@@ -857,6 +1641,133 @@ end_render_pass_if_active(struct aurora_d3d12_cmdlist *cmd)
       cmd->dev->vkt->CmdEndRendering(cmd->vk_cmd);
       cmd->in_render_pass = false;
    }
+}
+
+/* Execute one deferred full-surface clear standalone. Caller holds res_lock
+ * shared and is outside any active render pass. */
+static void
+flush_one_pending_clear_locked(struct aurora_d3d12_cmdlist *cmd,
+                               const struct aurora_d3d12_pending_clear *p)
+{
+   struct aurora_d3d12_resource *res = aurora_d3d12_res_ref_live(p->desc.res_ref);
+   if (!res || !res->vk_image || !p->desc.vk_image_view)
+      return;
+
+   uint32_t mw = mip_dim(res->desc.Width, p->desc.mip_slice);
+   uint32_t mh = mip_dim(res->desc.Height, p->desc.mip_slice);
+   uint32_t layers = p->desc.array_size ? p->desc.array_size : 1u;
+   VkImageLayout prev = res->current_layout;
+
+   if (!p->is_dsv) {
+      transition_image(cmd, res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = p->desc.vk_image_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .color = p->color },
+      };
+      VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { mw, mh } },
+         .layerCount = layers,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      cmd->dev->vkt->CmdBeginRendering(cmd->vk_cmd, &ri);
+      cmd->dev->vkt->CmdEndRendering(cmd->vk_cmd);
+      if (prev != VK_IMAGE_LAYOUT_UNDEFINED &&
+          prev != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+         transition_image(cmd, res, prev);
+   } else {
+      bool has_s = res_has_stencil_vk(res);
+      transition_image(cmd, res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+      VkClearDepthStencilValue dsv_cv = { .depth = p->depth, .stencil = p->stencil };
+      VkRenderingAttachmentInfo d_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = p->desc.vk_image_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = p->clear_depth ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                  : VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = dsv_cv },
+      };
+      VkRenderingAttachmentInfo s_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = p->desc.vk_image_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = (has_s && p->clear_stencil) ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                               : VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = { .depthStencil = dsv_cv },
+      };
+      VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = { { 0, 0 }, { mw, mh } },
+         .layerCount = layers,
+         .pDepthAttachment = &d_att,
+         .pStencilAttachment = has_s ? &s_att : NULL,
+      };
+      cmd->dev->vkt->CmdBeginRendering(cmd->vk_cmd, &ri);
+      cmd->dev->vkt->CmdEndRendering(cmd->vk_cmd);
+      if (prev != VK_IMAGE_LAYOUT_UNDEFINED &&
+          prev != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+         transition_image(cmd, res, prev);
+   }
+}
+
+static void
+flush_pending_clears(struct aurora_d3d12_cmdlist *cmd)
+{
+   if (!cmd || !cmd->vk_cmd || cmd->num_pending_clears == 0)
+      return;
+   end_render_pass_if_active(cmd);
+   flush_pending_uav_barrier_for_gfx(cmd);
+   struct aurora_d3d12_pending_clear saved[AURORA_D3D12_MAX_PENDING_CLEARS];
+   uint32_t cnt = cmd->num_pending_clears;
+   memcpy(saved, cmd->pending_clears, cnt * sizeof(saved[0]));
+   cmd->num_pending_clears = 0;
+
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   for (uint32_t i = 0; i < cnt; i++)
+      flush_one_pending_clear_locked(cmd, &saved[i]);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
+}
+
+static void
+flush_pending_clears_for_res(struct aurora_d3d12_cmdlist *cmd,
+                             const struct aurora_d3d12_resource *target)
+{
+   if (!cmd || !cmd->vk_cmd || !target || cmd->num_pending_clears == 0)
+      return;
+   uint32_t match_mask = 0;
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   for (uint32_t i = 0; i < cmd->num_pending_clears; i++) {
+      if (aurora_d3d12_res_ref_live(cmd->pending_clears[i].desc.res_ref) == target)
+         match_mask |= (1u << i);
+   }
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
+   if (match_mask == 0)
+      return;
+
+   end_render_pass_if_active(cmd);
+   flush_pending_uav_barrier_for_gfx(cmd);
+   struct aurora_d3d12_pending_clear to_flush[AURORA_D3D12_MAX_PENDING_CLEARS];
+   uint32_t flush_cnt = 0;
+   uint32_t keep_cnt = 0;
+   for (uint32_t i = 0; i < cmd->num_pending_clears; i++) {
+      if (match_mask & (1u << i))
+         to_flush[flush_cnt++] = cmd->pending_clears[i];
+      else
+         cmd->pending_clears[keep_cnt++] = cmd->pending_clears[i];
+   }
+   cmd->num_pending_clears = keep_cnt;
+
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   for (uint32_t i = 0; i < flush_cnt; i++)
+      flush_one_pending_clear_locked(cmd, &to_flush[i]);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
 }
 
 /* Resolve active Vulkan multiview mask for the current PSO + SetViewInstanceMask.
@@ -933,6 +1844,8 @@ dispatch_buf_copy_or_cut16(struct aurora_d3d12_cmdlist *cmd,
    dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    dev->uav_clear.layout_buf2, 0, 1, &dset,
                                    0, NULL);
+   cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
    dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf2,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
    dev->vkt->CmdDispatch(cmd->vk_cmd, (word_count + 63u) / 64u, 1, 1);
@@ -960,20 +1873,29 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
          return;
    }
 
+   flush_pending_uav_barrier_for_gfx(cmd);
+
    uint32_t w = 0, h = 0, layers = 1;
    VkRenderingAttachmentInfo colors[AURORA_D3D12_MAX_RTVS];
    memset(colors, 0, sizeof(colors));
+   uint32_t rtv_w[AURORA_D3D12_MAX_RTVS] = { 0 };
+   uint32_t rtv_h[AURORA_D3D12_MAX_RTVS] = { 0 };
+   uint32_t rtv_layers[AURORA_D3D12_MAX_RTVS] = { 0 };
 
+   AcquireSRWLockShared(&cmd->dev->res_lock);
    for (uint32_t i = 0; i < cmd->num_rtvs; i++) {
       struct aurora_d3d12_descriptor *d = &cmd->rtvs[i];
+      struct aurora_d3d12_resource *rt_res = aurora_d3d12_res_ref_live(d->res_ref);
       colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-      if (d->res && d->res->vk_image && d->vk_image_view) {
-         transition_image(cmd, d->res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      if (rt_res && rt_res->vk_image && d->vk_image_view) {
          alloc_retain_view(cmd->alloc, d->view_ref);
+         rtv_w[i] = mip_dim(rt_res->desc.Width, d->mip_slice);
+         rtv_h[i] = mip_dim(rt_res->desc.Height, d->mip_slice);
+         rtv_layers[i] = d->array_size ? d->array_size : 1u;
          if (w == 0) {
-            w = mip_dim(d->res->desc.Width, d->mip_slice);
-            h = mip_dim(d->res->desc.Height, d->mip_slice);
-            layers = d->array_size ? d->array_size : 1u;
+            w = rtv_w[i];
+            h = rtv_h[i];
+            layers = rtv_layers[i];
          }
          colors[i].imageView = d->vk_image_view;
          colors[i].imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -991,14 +1913,18 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
    memset(&depth_att, 0, sizeof(depth_att));
    memset(&stencil_att, 0, sizeof(stencil_att));
    bool bind_depth = false, bind_stencil = false;
-   if (cmd->has_dsv && cmd->dsv.res && cmd->dsv.vk_image_view) {
-      transition_image(cmd, cmd->dsv.res,
-                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+   uint32_t dsv_w = 0, dsv_h = 0, dsv_layers = 1;
+   struct aurora_d3d12_resource *dsv_res =
+      cmd->has_dsv ? aurora_d3d12_res_ref_live(cmd->dsv.res_ref) : NULL;
+   if (dsv_res && cmd->dsv.vk_image_view) {
       alloc_retain_view(cmd->alloc, cmd->dsv.view_ref);
+      dsv_w = mip_dim(dsv_res->desc.Width, cmd->dsv.mip_slice);
+      dsv_h = mip_dim(dsv_res->desc.Height, cmd->dsv.mip_slice);
+      dsv_layers = cmd->dsv.array_size ? cmd->dsv.array_size : 1u;
       if (w == 0) {
-         w = mip_dim(cmd->dsv.res->desc.Width, cmd->dsv.mip_slice);
-         h = mip_dim(cmd->dsv.res->desc.Height, cmd->dsv.mip_slice);
-         layers = cmd->dsv.array_size ? cmd->dsv.array_size : 1u;
+         w = dsv_w;
+         h = dsv_h;
+         layers = dsv_layers;
       }
       depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
       depth_att.imageView = cmd->dsv.vk_image_view;
@@ -1006,10 +1932,65 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
       bind_depth = true;
-      if (res_has_stencil_vk(cmd->dsv.res)) {
+      if (res_has_stencil_vk(dsv_res)) {
          stencil_att = depth_att;
          bind_stencil = true;
       }
+   }
+
+   /* Fold matching full-surface pending clears directly into LOAD_OP_CLEAR so
+    * TBDR skips the standalone clear render pass + RAM round-trip, and flush
+    * any unconsumed clears right before opening this render pass. */
+   if (cmd->num_pending_clears > 0) {
+      struct aurora_d3d12_pending_clear saved[AURORA_D3D12_MAX_PENDING_CLEARS];
+      uint32_t cnt = cmd->num_pending_clears;
+      memcpy(saved, cmd->pending_clears, cnt * sizeof(saved[0]));
+      cmd->num_pending_clears = 0;
+
+      uint32_t folded_mask = 0;
+      if (view_mask == 0 && w > 0 && h > 0) {
+         for (uint32_t k = 0; k < cnt; k++) {
+            const struct aurora_d3d12_pending_clear *p = &saved[k];
+            if (!p->is_dsv) {
+               for (uint32_t i = 0; i < cmd->num_rtvs; i++) {
+                  if (colors[i].imageView == p->desc.vk_image_view &&
+                      rtv_w[i] == w && rtv_h[i] == h && rtv_layers[i] == layers) {
+                     colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                     colors[i].clearValue.color = p->color;
+                     folded_mask |= (1u << k);
+                     break;
+                  }
+               }
+            } else if (bind_depth &&
+                       depth_att.imageView == p->desc.vk_image_view &&
+                       dsv_w == w && dsv_h == h && dsv_layers == layers) {
+               if (p->clear_depth) {
+                  depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                  depth_att.clearValue.depthStencil.depth = p->depth;
+               }
+               if (p->clear_stencil && bind_stencil) {
+                  stencil_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                  stencil_att.clearValue.depthStencil.stencil = p->stencil;
+               }
+               folded_mask |= (1u << k);
+            }
+         }
+      }
+      for (uint32_t k = 0; k < cnt; k++) {
+         if (!(folded_mask & (1u << k)))
+            flush_one_pending_clear_locked(cmd, &saved[k]);
+      }
+   }
+
+   for (uint32_t i = 0; i < cmd->num_rtvs; i++) {
+      struct aurora_d3d12_descriptor *d = &cmd->rtvs[i];
+      struct aurora_d3d12_resource *rt_res = aurora_d3d12_res_ref_live(d->res_ref);
+      if (rt_res && rt_res->vk_image && d->vk_image_view)
+         transition_image(cmd, rt_res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   }
+   if (dsv_res && cmd->dsv.vk_image_view) {
+      transition_image(cmd, dsv_res,
+                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
    }
 
    /* Attachmentless (UAV-only) rendering: derive renderArea from viewports/scissors */
@@ -1043,6 +2024,7 @@ begin_render_pass_if_needed_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
    };
 
    cmd->dev->vkt->CmdBeginRendering(cmd->vk_cmd, &ri);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
    cmd->in_render_pass = true;
    cmd->active_view_mask = view_mask;
 }
@@ -1107,6 +2089,436 @@ compute_table_elem_count(const struct aurora_d3d12_pso_binding *b,
    return avail ? (uint32_t)avail : 1u;
 }
 
+static uint32_t
+compute_bindless_alloc_count(struct aurora_d3d12_device *dev,
+                             const struct aurora_d3d12_pso_binding *b,
+                             struct aurora_d3d12_desc_heap *heap,
+                             uint64_t table_gpu_va)
+{
+   (void)dev;
+   /* Allocate the full reachable descriptor count (already capped by
+    * b->count <= AURORA_D3D12_MAX_BINDLESS_COUNT) so descriptors written
+    * between Close() and ExecuteCommandLists() are never truncated.
+    * materialize_bindless_entry() skips untouched heap tails via
+    * max_written_plus1 and incremental chunk generations. */
+   return compute_table_elem_count(b, heap, table_gpu_va);
+}
+
+static void
+materialize_table_binding_range(struct aurora_d3d12_device *dev,
+                                struct aurora_d3d12_cmdalloc *alloc,
+                                VkDescriptorSet dset,
+                                uint32_t vk_binding,
+                                VkDescriptorType vk_type,
+                                uint32_t image_dim,
+                                bool is_uav_counter,
+                                bool is_direct_heap,
+                                struct aurora_d3d12_desc_heap *heap,
+                                uint64_t table_gpu_va,
+                                uint32_t table_offset,
+                                uint32_t dst_elem_offset,
+                                uint32_t cnt)
+{
+   if (!dev || !dset || cnt == 0)
+      return;
+
+   bool has_null = dev->vk_caps.null_descriptor;
+   VkWriteDescriptorSet w;
+   memset(&w, 0, sizeof(w));
+   w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+   w.dstSet = dset;
+   w.dstBinding = vk_binding;
+   w.dstArrayElement = dst_elem_offset;
+   w.descriptorType = vk_type;
+
+   uint32_t base_off = table_offset + dst_elem_offset;
+
+   if (vk_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+      VkDescriptorImageInfo stack_ii[64];
+      VkDescriptorImageInfo *ii = (cnt <= 64) ? stack_ii
+         : (VkDescriptorImageInfo *)calloc(cnt, sizeof(*ii));
+      if (!ii) return;
+      AcquireSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         struct aurora_d3d12_descriptor *slot = heap
+            ? aurora_d3d12_resolve_gpu_desc(
+                 heap, table_gpu_va + (uint64_t)(base_off + k) *
+                                         AURORA_D3D12_DESCRIPTOR_SIZE)
+            : NULL;
+         if (slot && slot->vk_sampler) {
+            ii[k].sampler = slot->vk_sampler;
+            alloc_retain_view(alloc, slot->view_ref);
+         } else {
+            ii[k].sampler = dev->default_sampler;
+         }
+      }
+      ReleaseSRWLockShared(&dev->desc_lock);
+      w.descriptorCount = cnt;
+      w.pImageInfo = ii;
+      dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+      if (ii != stack_ii) free(ii);
+   } else if (vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+              vk_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+      VkDescriptorBufferInfo stack_bi[64];
+      VkDescriptorBufferInfo *bi = (cnt <= 64) ? stack_bi
+         : (VkDescriptorBufferInfo *)calloc(cnt, sizeof(*bi));
+      if (!bi) return;
+      bool any_valid = false;
+      AcquireSRWLockShared(&dev->res_lock);
+      AcquireSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         struct aurora_d3d12_descriptor *slot = heap
+            ? aurora_d3d12_resolve_gpu_desc(
+                 heap, table_gpu_va + (uint64_t)(base_off + k) *
+                                         AURORA_D3D12_DESCRIPTOR_SIZE)
+            : NULL;
+         struct aurora_d3d12_resource *res = NULL;
+         uint64_t off = 0, range = VK_WHOLE_SIZE;
+         if (slot) {
+            if (is_uav_counter) {
+               res = aurora_d3d12_res_ref_live(slot->counter_res_ref);
+               off = slot->counter_offset;
+               range = VK_WHOLE_SIZE;
+            } else if (!is_direct_heap ||
+                       vk_type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                       slot->kind == AURORA_DESC_CBV) {
+               res = aurora_d3d12_res_ref_live(slot->res_ref);
+               off = slot->byte_offset;
+               range = slot->byte_size ? slot->byte_size : VK_WHOLE_SIZE;
+            }
+         }
+         if (res && res->vk_buffer) {
+            if (range != VK_WHOLE_SIZE && res->vk_buffer_size > off &&
+                off + range > res->vk_buffer_size) {
+               range = res->vk_buffer_size - off;
+            }
+            bi[k].buffer = res->vk_buffer;
+            bi[k].offset = off;
+            bi[k].range = range;
+            any_valid = true;
+         } else if (has_null) {
+            bi[k].buffer = VK_NULL_HANDLE;
+            bi[k].offset = 0;
+            bi[k].range = VK_WHOLE_SIZE;
+            any_valid = true;
+         } else if (dev->zero_buf) {
+            bi[k].buffer = dev->zero_buf;
+            bi[k].offset = 0;
+            bi[k].range = 256;
+            any_valid = true;
+         }
+      }
+      ReleaseSRWLockShared(&dev->desc_lock);
+      if (any_valid) {
+         w.descriptorCount = cnt;
+         w.pBufferInfo = bi;
+         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+      }
+      ReleaseSRWLockShared(&dev->res_lock);
+      if (bi != stack_bi) free(bi);
+   } else if (vk_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+              vk_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+      VkDescriptorImageInfo stack_ii[64];
+      struct aurora_d3d12_view_ref *stack_vr[64];
+      VkDescriptorImageInfo *ii = (cnt <= 64) ? stack_ii
+         : (VkDescriptorImageInfo *)calloc(cnt, sizeof(*ii));
+      struct aurora_d3d12_view_ref **vrs = (cnt <= 64) ? stack_vr
+         : (struct aurora_d3d12_view_ref **)calloc(cnt, sizeof(*vrs));
+      if (!ii || !vrs) {
+         if (ii && ii != stack_ii) free(ii);
+         if (vrs && vrs != stack_vr) free(vrs);
+         return;
+      }
+      if (cnt <= 64)
+         memset(vrs, 0, cnt * sizeof(*vrs));
+      bool any_valid = false;
+      AcquireSRWLockShared(&dev->res_lock);
+      AcquireSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         struct aurora_d3d12_descriptor *slot = heap
+            ? aurora_d3d12_resolve_gpu_desc(
+                 heap, table_gpu_va + (uint64_t)(base_off + k) *
+                                         AURORA_D3D12_DESCRIPTOR_SIZE)
+            : NULL;
+         struct aurora_d3d12_resource *res =
+            slot ? aurora_d3d12_res_ref_live(slot->res_ref) : NULL;
+         if (slot && res && slot->vk_image_view) {
+            ii[k].imageView = slot->vk_image_view;
+            vrs[k] = slot->view_ref;
+            if (vk_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+               ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            } else if (res_is_ds_vk(res)) {
+               ii[k].imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+            } else {
+               ii[k].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            alloc_retain_view(alloc, slot->view_ref);
+            any_valid = true;
+         } else if (has_null) {
+            ii[k].imageView = VK_NULL_HANDLE;
+            ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            any_valid = true;
+         }
+      }
+      ReleaseSRWLockShared(&dev->desc_lock);
+      if (any_valid) {
+         for (uint32_t k = 0; k < cnt; k++) {
+            if (ii[k].imageView && vrs[k]) {
+               ii[k].imageView = aurora_d3d12_view_ref_image_view(
+                  vrs[k], ii[k].imageView, image_dim);
+            }
+         }
+         w.descriptorCount = cnt;
+         w.pImageInfo = ii;
+         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+      }
+      ReleaseSRWLockShared(&dev->res_lock);
+      if (ii != stack_ii) free(ii);
+      if (vrs != stack_vr) free(vrs);
+   } else if (vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+              vk_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+      VkBufferView stack_bv[64];
+      VkBufferView *bv = (cnt <= 64) ? stack_bv
+         : (VkBufferView *)calloc(cnt, sizeof(*bv));
+      if (!bv) return;
+      bool any_valid = false;
+      AcquireSRWLockShared(&dev->res_lock);
+      AcquireSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         struct aurora_d3d12_descriptor *slot = heap
+            ? aurora_d3d12_resolve_gpu_desc(
+                 heap, table_gpu_va + (uint64_t)(base_off + k) *
+                                         AURORA_D3D12_DESCRIPTOR_SIZE)
+            : NULL;
+         struct aurora_d3d12_resource *res =
+            slot ? aurora_d3d12_res_ref_live(slot->res_ref) : NULL;
+         if (slot && res && slot->vk_buffer_view) {
+            bv[k] = slot->vk_buffer_view;
+            alloc_retain_view(alloc, slot->view_ref);
+            any_valid = true;
+         } else if (has_null) {
+            bv[k] = VK_NULL_HANDLE;
+            any_valid = true;
+         } else if (dev->zero_buf_view_r32u) {
+            bv[k] = dev->zero_buf_view_r32u;
+            any_valid = true;
+         }
+      }
+      ReleaseSRWLockShared(&dev->desc_lock);
+      if (any_valid) {
+         w.descriptorCount = cnt;
+         w.pTexelBufferView = bv;
+         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+      }
+      ReleaseSRWLockShared(&dev->res_lock);
+      if (bv != stack_bv) free(bv);
+   } else if (vk_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR &&
+              dev->vk_caps.ext_accel_struct) {
+      VkAccelerationStructureKHR stack_as[8];
+      uint64_t stack_va[8];
+      VkAccelerationStructureKHR *as_arr = (cnt <= 8) ? stack_as
+         : (VkAccelerationStructureKHR *)calloc(cnt, sizeof(*as_arr));
+      uint64_t *as_vas = (cnt <= 8) ? stack_va
+         : (uint64_t *)calloc(cnt, sizeof(*as_vas));
+      if (!as_arr || !as_vas) {
+         if (as_arr && as_arr != stack_as) free(as_arr);
+         if (as_vas && as_vas != stack_va) free(as_vas);
+         return;
+      }
+      AcquireSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         struct aurora_d3d12_descriptor *slot = heap
+            ? aurora_d3d12_resolve_gpu_desc(
+                 heap, table_gpu_va + (uint64_t)(base_off + k) *
+                                         AURORA_D3D12_DESCRIPTOR_SIZE)
+            : NULL;
+         /* Only RTAS SRVs: a heap-indexed AS binding (local root table,
+          * ResourceDescriptorHeap) also sees buffer views' addresses. */
+         as_vas[k] = (slot && slot->gpu_va && slot->kind == AURORA_DESC_SRV &&
+                      slot->dimension ==
+                         D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042)
+            ? slot->gpu_va : 0u;
+      }
+      ReleaseSRWLockShared(&dev->desc_lock);
+      for (uint32_t k = 0; k < cnt; k++) {
+         as_arr[k] = as_vas[k]
+            ? aurora_d3d12_find_accel_struct_by_va(dev, as_vas[k])
+            : VK_NULL_HANDLE;
+      }
+      VkWriteDescriptorSetAccelerationStructureKHR as_w = {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+         .accelerationStructureCount = cnt,
+         .pAccelerationStructures = as_arr,
+      };
+      w.pNext = &as_w;
+      w.descriptorCount = cnt;
+      dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+      if (as_arr != stack_as) free(as_arr);
+      if (as_vas != stack_va) free(as_vas);
+   }
+}
+
+static inline void
+materialize_table_binding(struct aurora_d3d12_device *dev,
+                          struct aurora_d3d12_cmdalloc *alloc,
+                          VkDescriptorSet dset,
+                          uint32_t vk_binding,
+                          VkDescriptorType vk_type,
+                          uint32_t image_dim,
+                          bool is_uav_counter,
+                          bool is_direct_heap,
+                          struct aurora_d3d12_desc_heap *heap,
+                          uint64_t table_gpu_va,
+                          uint32_t table_offset,
+                          uint32_t cnt)
+{
+   materialize_table_binding_range(dev, alloc, dset, vk_binding, vk_type,
+                                   image_dim, is_uav_counter, is_direct_heap,
+                                   heap, table_gpu_va, table_offset, 0u, cnt);
+}
+
+static void
+materialize_bindless_entry(struct aurora_d3d12_device *dev,
+                           struct aurora_d3d12_cmdalloc *alloc,
+                           struct aurora_d3d12_desc_heap *heap,
+                           uint32_t entry_idx)
+{
+   if (!dev || !dev->hk_ready || !heap)
+      return;
+
+   AcquireSRWLockExclusive(&heap->bindless_mat_lock);
+   AcquireSRWLockShared(&heap->bindless_lock);
+   if (entry_idx >= heap->bindless_entry_count) {
+      ReleaseSRWLockShared(&heap->bindless_lock);
+      ReleaseSRWLockExclusive(&heap->bindless_mat_lock);
+      return;
+   }
+   struct aurora_d3d12_bindless_entry copy = heap->bindless_entries[entry_idx];
+   ReleaseSRWLockShared(&heap->bindless_lock);
+
+   if (!copy.dset) {
+      ReleaseSRWLockExclusive(&heap->bindless_mat_lock);
+      return;
+   }
+
+   AcquireSRWLockShared(&dev->desc_lock);
+   uint64_t cur_gen = heap->write_gen;
+   uint32_t max_w = heap->max_written_plus1;
+
+   if (copy.materialized && copy.materialized_gen == cur_gen) {
+      ReleaseSRWLockShared(&dev->desc_lock);
+      ReleaseSRWLockExclusive(&heap->bindless_mat_lock);
+      return;
+   }
+
+   uint32_t write_cnt = copy.var_count;
+   uint64_t base_idx = 0;
+   bool can_chunk_scan = false;
+   if (heap->slots && copy.table_gpu_va >= heap->gpu_base) {
+      base_idx =
+         (copy.table_gpu_va - heap->gpu_base) / AURORA_D3D12_DESCRIPTOR_SIZE +
+         copy.table_offset;
+      uint64_t used = (max_w > base_idx) ? ((uint64_t)max_w - base_idx) : 0u;
+      if (copy.vk_type != VK_DESCRIPTOR_TYPE_SAMPLER && dev->vk_caps.null_descriptor) {
+         /* Non-sampler bindless sets are pre-zeroed by Borealis on allocation
+          * (safe null descriptors), so skip untouched heap tails and empty chunks
+          * even on the very first materialization! */
+         if (used < write_cnt)
+            write_cnt = (uint32_t)used;
+      }
+      if (heap->chunk_gens && write_cnt > 0 && base_idx < heap->num_descriptors &&
+          (copy.materialized ||
+           (copy.vk_type != VK_DESCRIPTOR_TYPE_SAMPLER && dev->vk_caps.null_descriptor))) {
+         can_chunk_scan = true;
+      }
+   }
+
+   if (can_chunk_scan) {
+      uint32_t c = (uint32_t)(base_idx >> AURORA_DESC_CHUNK_SHIFT);
+      uint64_t end_idx = base_idx + write_cnt;
+      if (end_idx > heap->num_descriptors)
+         end_idx = heap->num_descriptors;
+      uint32_t last_chunk = (uint32_t)((end_idx - 1u) >> AURORA_DESC_CHUNK_SHIFT);
+      if (last_chunk >= heap->num_chunks)
+         last_chunk = heap->num_chunks - 1u;
+
+      const uint64_t prev_gen = copy.materialized ? copy.materialized_gen : 0u;
+      struct { uint32_t start; uint32_t count; } dirty_runs[256];
+      const uint32_t max_runs = (uint32_t)(sizeof(dirty_runs) / sizeof(dirty_runs[0]));
+
+      /* Process dirty chunks in waves of up to 256 coalesced runs so we NEVER
+       * fall back to uploading clean/empty chunks and never hold desc_lock
+       * across UpdateDescriptorSets (which acquires res_lock before desc_lock). */
+      while (c <= last_chunk) {
+         uint32_t dirty_run_count = 0;
+         bool in_run = false;
+         uint32_t run_start = 0, run_end = 0;
+
+         for (; c <= last_chunk; c++) {
+            uint64_t c_lo = (uint64_t)c << AURORA_DESC_CHUNK_SHIFT;
+            uint64_t c_hi = c_lo + AURORA_DESC_CHUNK_SIZE;
+            uint32_t elem_lo = (c_lo > base_idx) ? (uint32_t)(c_lo - base_idx) : 0u;
+            uint32_t elem_hi = (c_hi < end_idx) ? (uint32_t)(c_hi - base_idx) : write_cnt;
+            if (heap->chunk_gens[c] > prev_gen) {
+               if (!in_run) {
+                  run_start = elem_lo;
+                  run_end = elem_hi;
+                  in_run = true;
+               } else {
+                  run_end = elem_hi;
+               }
+            } else if (in_run) {
+               dirty_runs[dirty_run_count].start = run_start;
+               dirty_runs[dirty_run_count].count = run_end - run_start;
+               dirty_run_count++;
+               in_run = false;
+               if (dirty_run_count == max_runs) {
+                  c++;
+                  break;
+               }
+            }
+         }
+         if (in_run) {
+            dirty_runs[dirty_run_count].start = run_start;
+            dirty_runs[dirty_run_count].count = run_end - run_start;
+            dirty_run_count++;
+         }
+         ReleaseSRWLockShared(&dev->desc_lock);
+
+         for (uint32_t r = 0; r < dirty_run_count; r++) {
+            materialize_table_binding_range(
+               dev, alloc, copy.dset, 0u,
+               copy.vk_type, copy.image_dim,
+               copy.is_uav_counter, copy.is_direct_heap,
+               heap, copy.table_gpu_va,
+               copy.table_offset, dirty_runs[r].start, dirty_runs[r].count);
+         }
+
+         if (c <= last_chunk)
+            AcquireSRWLockShared(&dev->desc_lock);
+      }
+   } else {
+      ReleaseSRWLockShared(&dev->desc_lock);
+      if (write_cnt > 0) {
+         materialize_table_binding_range(
+            dev, alloc, copy.dset, 0u,
+            copy.vk_type, copy.image_dim,
+            copy.is_uav_counter, copy.is_direct_heap,
+            heap, copy.table_gpu_va,
+            copy.table_offset, 0u, write_cnt);
+      }
+   }
+
+   AcquireSRWLockExclusive(&heap->bindless_lock);
+   if (entry_idx < heap->bindless_entry_count) {
+      heap->bindless_entries[entry_idx].materialized = true;
+      heap->bindless_entries[entry_idx].materialized_gen = cur_gen;
+      heap->bindless_entries[entry_idx].materialized_cnt = write_cnt;
+   }
+   ReleaseSRWLockExclusive(&heap->bindless_lock);
+   ReleaseSRWLockExclusive(&heap->bindless_mat_lock);
+}
+
 static void
 materialize_deferred_dset(struct aurora_d3d12_device *dev,
                           struct aurora_d3d12_cmdalloc *alloc,
@@ -1121,6 +2533,8 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
 
    for (uint32_t i = 0; i < pso->num_bindings; i++) {
       const struct aurora_d3d12_pso_binding *b = &pso->bindings[i];
+      if (b->vk_set != 0)
+         continue;
       VkWriteDescriptorSet w;
       memset(&w, 0, sizeof(w));
       w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1173,9 +2587,13 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
       if (!is_direct_heap && b->table_offset == UINT32_MAX) {
          VkDescriptorBufferInfo bi = { 0 };
          uint64_t off = 0;
+         AcquireSRWLockShared(&dev->res_lock);
          struct aurora_d3d12_resource *res =
-            rb->gpu_va ? aurora_d3d12_find_resource_by_va(dev, rb->gpu_va, &off)
+            rb->gpu_va ? aurora_d3d12_find_resource_by_va_locked(dev, rb->gpu_va, &off)
                        : NULL;
+         struct aurora_d3d12_heap *root_heap = (res && res->heap) ? res->heap : NULL;
+         bool root_is_uav = (b->range_type == D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV);
+         bool do_update = true;
          if (res && res->vk_buffer) {
             bi.buffer = res->vk_buffer;
             bi.offset = off;
@@ -1189,11 +2607,23 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
             bi.offset = 0;
             bi.range = 256;
          } else {
-            continue;
+            do_update = false;
          }
-         w.descriptorCount = 1;
-         w.pBufferInfo = &bi;
-         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+         if (do_update) {
+            w.descriptorCount = 1;
+            w.pBufferInfo = &bi;
+            dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
+         }
+         /* Perform heap promotion/write-watch demotion while still holding
+          * res_lock shared so DestroyHeapAndResource() (which takes res_lock
+          * exclusive in res_list_remove/heap_list_remove before freeing heap)
+          * cannot free root_heap concurrently. */
+         if (root_heap) {
+            aurora_d3d12_heap_promote_cpu_write(root_heap);
+            if (root_is_uav)
+               aurora_d3d12_heap_disable_write_watch(root_heap);
+         }
+         ReleaseSRWLockShared(&dev->res_lock);
          continue;
       }
 
@@ -1208,181 +2638,10 @@ materialize_deferred_dset(struct aurora_d3d12_device *dev,
       if (cnt == 0)
          continue;
 
-      if (b->vk_type == VK_DESCRIPTOR_TYPE_SAMPLER) {
-         VkDescriptorImageInfo stack_ii[16];
-         VkDescriptorImageInfo *ii = (cnt <= 16) ? stack_ii
-            : (VkDescriptorImageInfo *)calloc(cnt, sizeof(*ii));
-         if (!ii) continue;
-         for (uint32_t k = 0; k < cnt; k++) {
-            struct aurora_d3d12_descriptor *slot = heap
-               ? aurora_d3d12_resolve_gpu_desc(
-                    heap, table_gpu_va + (uint64_t)(b->table_offset + k) *
-                                            AURORA_D3D12_DESCRIPTOR_SIZE)
-               : NULL;
-            if (slot && slot->vk_sampler) {
-               ii[k].sampler = slot->vk_sampler;
-               alloc_retain_view(alloc, slot->view_ref);
-            } else {
-               ii[k].sampler = dev->default_sampler;
-            }
-         }
-         w.descriptorCount = cnt;
-         w.pImageInfo = ii;
-         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
-         if (ii != stack_ii) free(ii);
-      } else if (b->vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                 b->vk_type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
-         VkDescriptorBufferInfo stack_bi[16];
-         VkDescriptorBufferInfo *bi = (cnt <= 16) ? stack_bi
-            : (VkDescriptorBufferInfo *)calloc(cnt, sizeof(*bi));
-         if (!bi) continue;
-         bool any_valid = false;
-         for (uint32_t k = 0; k < cnt; k++) {
-            struct aurora_d3d12_descriptor *slot = heap
-               ? aurora_d3d12_resolve_gpu_desc(
-                    heap, table_gpu_va + (uint64_t)(b->table_offset + k) *
-                                            AURORA_D3D12_DESCRIPTOR_SIZE)
-               : NULL;
-            struct aurora_d3d12_resource *res = NULL;
-            uint64_t off = 0, range = VK_WHOLE_SIZE;
-            if (slot) {
-               if (b->is_uav_counter) {
-                  res = slot->counter_res;
-                  off = slot->counter_offset;
-                  range = VK_WHOLE_SIZE;
-               } else if (!is_direct_heap ||
-                          b->vk_type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-                          slot->kind == AURORA_DESC_CBV) {
-                  res = slot->res;
-                  off = slot->byte_offset;
-                  range = slot->byte_size ? slot->byte_size : VK_WHOLE_SIZE;
-               }
-            }
-            if (res && res->vk_buffer) {
-               if (range != VK_WHOLE_SIZE && res->vk_buffer_size > off &&
-                   off + range > res->vk_buffer_size) {
-                  range = res->vk_buffer_size - off;
-               }
-               bi[k].buffer = res->vk_buffer;
-               bi[k].offset = off;
-               bi[k].range = range;
-               any_valid = true;
-            } else if (has_null) {
-               bi[k].buffer = VK_NULL_HANDLE;
-               bi[k].offset = 0;
-               bi[k].range = VK_WHOLE_SIZE;
-               any_valid = true;
-            } else if (dev->zero_buf) {
-               bi[k].buffer = dev->zero_buf;
-               bi[k].offset = 0;
-               bi[k].range = 256;
-               any_valid = true;
-            }
-         }
-         if (any_valid) {
-            w.descriptorCount = cnt;
-            w.pBufferInfo = bi;
-            dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
-         }
-         if (bi != stack_bi) free(bi);
-      } else if (b->vk_type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-                 b->vk_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-         VkDescriptorImageInfo stack_ii[16];
-         VkDescriptorImageInfo *ii = (cnt <= 16) ? stack_ii
-            : (VkDescriptorImageInfo *)calloc(cnt, sizeof(*ii));
-         if (!ii) continue;
-         bool any_valid = false;
-         for (uint32_t k = 0; k < cnt; k++) {
-            struct aurora_d3d12_descriptor *slot = heap
-               ? aurora_d3d12_resolve_gpu_desc(
-                    heap, table_gpu_va + (uint64_t)(b->table_offset + k) *
-                                            AURORA_D3D12_DESCRIPTOR_SIZE)
-               : NULL;
-            if (slot && slot->vk_image_view) {
-               ii[k].imageView = aurora_d3d12_view_ref_image_view(
-                  slot->view_ref, slot->vk_image_view, b->image_dim);
-               if (b->vk_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                  ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-               } else if (slot->res && res_is_ds_vk(slot->res)) {
-                  ii[k].imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
-               } else {
-                  ii[k].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-               }
-               alloc_retain_view(alloc, slot->view_ref);
-               any_valid = true;
-            } else if (has_null) {
-               ii[k].imageView = VK_NULL_HANDLE;
-               ii[k].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-               any_valid = true;
-            }
-         }
-         if (any_valid) {
-            w.descriptorCount = cnt;
-            w.pImageInfo = ii;
-            dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
-         }
-         if (ii != stack_ii) free(ii);
-      } else if (b->vk_type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
-                 b->vk_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
-         VkBufferView stack_bv[16];
-         VkBufferView *bv = (cnt <= 16) ? stack_bv
-            : (VkBufferView *)calloc(cnt, sizeof(*bv));
-         if (!bv) continue;
-         bool any_valid = false;
-         for (uint32_t k = 0; k < cnt; k++) {
-            struct aurora_d3d12_descriptor *slot = heap
-               ? aurora_d3d12_resolve_gpu_desc(
-                    heap, table_gpu_va + (uint64_t)(b->table_offset + k) *
-                                            AURORA_D3D12_DESCRIPTOR_SIZE)
-               : NULL;
-            if (slot && slot->vk_buffer_view) {
-               bv[k] = slot->vk_buffer_view;
-               alloc_retain_view(alloc, slot->view_ref);
-               any_valid = true;
-            } else if (has_null) {
-               bv[k] = VK_NULL_HANDLE;
-               any_valid = true;
-            } else if (dev->zero_buf_view_r32u) {
-               bv[k] = dev->zero_buf_view_r32u;
-               any_valid = true;
-            }
-         }
-         if (any_valid) {
-            w.descriptorCount = cnt;
-            w.pTexelBufferView = bv;
-            dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
-         }
-         if (bv != stack_bv) free(bv);
-      } else if (b->vk_type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR &&
-                 dev->vk_caps.ext_accel_struct) {
-         VkAccelerationStructureKHR stack_as[8];
-         VkAccelerationStructureKHR *as_arr = (cnt <= 8) ? stack_as
-            : (VkAccelerationStructureKHR *)calloc(cnt, sizeof(*as_arr));
-         if (!as_arr) continue;
-         for (uint32_t k = 0; k < cnt; k++) {
-            struct aurora_d3d12_descriptor *slot = heap
-               ? aurora_d3d12_resolve_gpu_desc(
-                    heap, table_gpu_va + (uint64_t)(b->table_offset + k) *
-                                            AURORA_D3D12_DESCRIPTOR_SIZE)
-               : NULL;
-            /* Only RTAS SRVs: a heap-indexed AS binding (local root table,
-             * ResourceDescriptorHeap) also sees buffer views' addresses. */
-            as_arr[k] = (slot && slot->gpu_va && slot->kind == AURORA_DESC_SRV &&
-                         slot->dimension ==
-                            D3D12DDI_RD_RAYTRACING_ACCELERATION_STRUCTURE_0042)
-               ? aurora_d3d12_find_accel_struct_by_va(dev, slot->gpu_va)
-               : VK_NULL_HANDLE;
-         }
-         VkWriteDescriptorSetAccelerationStructureKHR as_w = {
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
-            .accelerationStructureCount = cnt,
-            .pAccelerationStructures = as_arr,
-         };
-         w.pNext = &as_w;
-         w.descriptorCount = cnt;
-         dev->vkt->UpdateDescriptorSets(dev->vk_device, 1, &w, 0, NULL);
-         if (as_arr != stack_as) free(as_arr);
-      }
+      materialize_table_binding(dev, alloc, dd->dset, b->vk_binding,
+                                b->vk_type, b->image_dim,
+                                b->is_uav_counter, is_direct_heap,
+                                heap, table_gpu_va, b->table_offset, cnt);
    }
 }
 
@@ -1391,8 +2650,177 @@ aurora_d3d12_flush_deferred_descriptors(struct aurora_d3d12_cmdlist *cmd)
 {
    if (!cmd || !cmd->dev || !cmd->dev->hk_ready)
       return;
+   for (uint32_t i = 0; i < cmd->used_bindless_count; i++) {
+      materialize_bindless_entry(cmd->dev, cmd->alloc,
+                                 cmd->used_bindless[i].heap,
+                                 cmd->used_bindless[i].entry_idx);
+   }
    for (uint32_t i = 0; i < cmd->deferred_dset_count; i++)
       materialize_deferred_dset(cmd->dev, cmd->alloc, &cmd->deferred_dsets[i]);
+}
+
+static void
+cmd_record_used_bindless(struct aurora_d3d12_cmdlist *cmd,
+                         struct aurora_d3d12_desc_heap *heap,
+                         uint32_t idx)
+{
+   for (uint32_t i = 0; i < cmd->used_bindless_count; i++) {
+      if (cmd->used_bindless[i].heap == heap &&
+          cmd->used_bindless[i].entry_idx == idx)
+         return;
+   }
+   if (cmd->used_bindless_count == cmd->used_bindless_cap) {
+      uint32_t ncap = cmd->used_bindless_cap ? cmd->used_bindless_cap * 2u : 8u;
+      struct aurora_d3d12_used_bindless *arr =
+         (struct aurora_d3d12_used_bindless *)realloc(
+            cmd->used_bindless, ncap * sizeof(*arr));
+      if (!arr)
+         return;
+      cmd->used_bindless = arr;
+      cmd->used_bindless_cap = ncap;
+   }
+   cmd->used_bindless[cmd->used_bindless_count++] =
+      (struct aurora_d3d12_used_bindless){ .heap = heap, .entry_idx = idx };
+}
+
+static VkDescriptorSet
+get_or_create_bindless_dset(struct aurora_d3d12_cmdlist *cmd,
+                            const struct aurora_d3d12_pso_binding *b,
+                            struct aurora_d3d12_desc_heap *heap,
+                            uint64_t table_gpu_va,
+                            uint32_t needed_count)
+{
+   struct aurora_d3d12_device *dev = cmd->dev;
+   int bslot = aurora_d3d12_bindless_slot_for_type(b->vk_type);
+   if (bslot < 0 || !dev->bindless_dsl[bslot])
+      return VK_NULL_HANDLE;
+
+   bool is_direct_heap = (b->root_param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP);
+
+   if (!heap) {
+      /* Degenerate fallback when no descriptor heap is bound: 1-slot null set. */
+      struct aurora_dset_type_counts counts;
+      memset(&counts, 0, sizeof(counts));
+      counts.total = 1u;
+      switch (b->vk_type) {
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: counts.ubo = 1u; break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: counts.ssbo = 1u; break;
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: counts.sampled_image = 1u; break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: counts.storage_image = 1u; break;
+      case VK_DESCRIPTOR_TYPE_SAMPLER: counts.sampler = 1u; break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: counts.utb = 1u; break;
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: counts.stb = 1u; break;
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: counts.accel = 1u; break;
+      default: counts.ssbo = 1u; break;
+      }
+      VkDescriptorSet dset = alloc_dset_typed(dev, cmd->alloc, dev->bindless_dsl[bslot],
+                                              true, 1u, &counts);
+      if (dset) {
+         materialize_table_binding(dev, cmd->alloc, dset, 0u, b->vk_type, b->image_dim,
+                                   b->is_uav_counter, is_direct_heap,
+                                   NULL, table_gpu_va, b->table_offset, 1u);
+      }
+      return dset;
+   }
+
+   /* Fast path: shared read lookup in persistent per-heap bindless cache. */
+   AcquireSRWLockShared(&heap->bindless_lock);
+   for (uint32_t i = 0; i < heap->bindless_entry_count; i++) {
+      const struct aurora_d3d12_bindless_entry *e = &heap->bindless_entries[i];
+      if (e->table_gpu_va == table_gpu_va &&
+          e->table_offset == b->table_offset &&
+          e->vk_type == b->vk_type &&
+          e->image_dim == b->image_dim &&
+          e->is_uav_counter == b->is_uav_counter &&
+          e->is_direct_heap == is_direct_heap &&
+          e->var_count >= needed_count &&
+          e->dset != VK_NULL_HANDLE) {
+         VkDescriptorSet found = e->dset;
+         ReleaseSRWLockShared(&heap->bindless_lock);
+         cmd_record_used_bindless(cmd, heap, i);
+         return found;
+      }
+   }
+   ReleaseSRWLockShared(&heap->bindless_lock);
+
+   struct aurora_dset_type_counts counts;
+   memset(&counts, 0, sizeof(counts));
+   counts.total = needed_count;
+   switch (b->vk_type) {
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: counts.ubo = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: counts.ssbo = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: counts.sampled_image = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: counts.storage_image = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_SAMPLER: counts.sampler = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: counts.utb = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: counts.stb = needed_count; break;
+   case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: counts.accel = needed_count; break;
+   default: counts.ssbo = needed_count; break;
+   }
+
+   /* Slow path (runs once per unique bindless table per heap lifetime):
+    * double-check under exclusive lock before allocating from heap pools. */
+   AcquireSRWLockExclusive(&heap->bindless_lock);
+   for (uint32_t i = 0; i < heap->bindless_entry_count; i++) {
+      const struct aurora_d3d12_bindless_entry *e = &heap->bindless_entries[i];
+      if (e->table_gpu_va == table_gpu_va &&
+          e->table_offset == b->table_offset &&
+          e->vk_type == b->vk_type &&
+          e->image_dim == b->image_dim &&
+          e->is_uav_counter == b->is_uav_counter &&
+          e->is_direct_heap == is_direct_heap &&
+          e->var_count >= needed_count &&
+          e->dset != VK_NULL_HANDLE) {
+         VkDescriptorSet found = e->dset;
+         ReleaseSRWLockExclusive(&heap->bindless_lock);
+         cmd_record_used_bindless(cmd, heap, i);
+         return found;
+      }
+   }
+
+   VkDescriptorSet dset = alloc_dset_from_heap_pools_locked(
+      dev, heap, dev->bindless_dsl[bslot], needed_count, &counts);
+   if (!dset) {
+      ReleaseSRWLockExclusive(&heap->bindless_lock);
+      aurora_d3d12_log("AllocateDescriptorSets failed for bindless type=%d cnt=%u",
+                       (int)b->vk_type, needed_count);
+      return VK_NULL_HANDLE;
+   }
+
+   if (heap->bindless_entry_count == heap->bindless_entry_cap) {
+      uint32_t ncap = heap->bindless_entry_cap ? heap->bindless_entry_cap * 2u : 8u;
+      struct aurora_d3d12_bindless_entry *arr =
+         (struct aurora_d3d12_bindless_entry *)realloc(
+            heap->bindless_entries, ncap * sizeof(*arr));
+      if (!arr) {
+         ReleaseSRWLockExclusive(&heap->bindless_lock);
+         materialize_table_binding(dev, cmd->alloc, dset, 0u, b->vk_type, b->image_dim,
+                                   b->is_uav_counter, is_direct_heap,
+                                   heap, table_gpu_va, b->table_offset, needed_count);
+         return dset;
+      }
+      heap->bindless_entries = arr;
+      heap->bindless_entry_cap = ncap;
+   }
+   uint32_t idx = heap->bindless_entry_count;
+   heap->bindless_entries[idx] = (struct aurora_d3d12_bindless_entry){
+      .heap = heap,
+      .table_gpu_va = table_gpu_va,
+      .table_offset = b->table_offset,
+      .vk_type = b->vk_type,
+      .image_dim = b->image_dim,
+      .is_uav_counter = b->is_uav_counter,
+      .is_direct_heap = is_direct_heap,
+      .var_count = needed_count,
+      .dset = dset,
+      .materialized = false,
+      .materialized_gen = 0,
+      .materialized_cnt = 0,
+   };
+   __atomic_store_n(&heap->bindless_entry_count, idx + 1u, __ATOMIC_RELEASE);
+   ReleaseSRWLockExclusive(&heap->bindless_lock);
+   cmd_record_used_bindless(cmd, heap, idx);
+   return dset;
 }
 
 static void
@@ -1424,84 +2852,184 @@ bind_pso_resources_common(struct aurora_d3d12_cmdlist *cmd,
                                  pso->push_constant_bytes, pc_buf);
    }
 
-   /* 2. Allocate descriptor set and defer population until submit time */
-   if (pso->num_bindings == 0 || !pso->vk_dsl)
+   /* 2. Bind Set 0 (small per-draw bindings) and Sets 1..N (cached bindless) */
+   if (pso->num_bindings == 0)
       return;
 
-   bool has_var = false;
-   uint32_t var_count = 0;
-   uint32_t total_descs = 0;
-   for (uint32_t i = 0; i < pso->num_bindings; i++) {
-      const struct aurora_d3d12_pso_binding *b = &pso->bindings[i];
-      if (i == pso->num_bindings - 1 && b->is_unbounded && dev->vk_caps.descriptor_indexing) {
-         has_var = true;
-         struct aurora_d3d12_desc_heap *h =
-            (b->vk_type == VK_DESCRIPTOR_TYPE_SAMPLER) ? cmd->sampler_heap : cmd->cbv_heap;
-         uint64_t gva = (b->root_param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP)
-                           ? (h ? h->gpu_base : 0)
-                           : ((b->root_param_idx < AURORA_D3D12_MAX_ROOT_PARAMS)
-                                 ? roots[b->root_param_idx].gpu_va : 0);
-         var_count = compute_table_elem_count(b, h, gva);
-         total_descs += var_count;
-      } else {
-         total_descs += b->count;
-      }
-   }
+   uint32_t bp_idx = (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE) ? 1u
+                   : (bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR) ? 2u
+                   : 0u;
+   struct aurora_d3d12_bound_dset_state *bs = &cmd->bound_dsets[bp_idx];
 
-   VkDescriptorSet dset = alloc_dset(dev, cmd->alloc, pso->vk_dsl,
-                                     has_var, var_count, total_descs);
-   if (!dset) {
-      aurora_d3d12_log("AllocateDescriptorSets failed for PSO=%p", pso);
-      return;
-   }
-
-   /* Record deferred descriptor set snapshot (materialized right before submit!) */
    uint32_t nroots = rs ? rs->num_params : 0;
    if (nroots > AURORA_D3D12_MAX_ROOT_PARAMS)
       nroots = AURORA_D3D12_MAX_ROOT_PARAMS;
 
-   struct aurora_d3d12_deferred_dset snap = {
-      .dset = dset,
-      .pso = pso,
-      .rs = rs,
-      .cbv_heap = cmd->cbv_heap,
-      .sampler_heap = cmd->sampler_heap,
-      .num_roots = nroots,
-      .roots = NULL,
-   };
-   if (nroots > 0) {
-      snap.roots = (struct aurora_d3d12_root_binding *)malloc(
-         nroots * sizeof(*snap.roots));
-      if (snap.roots)
-         memcpy(snap.roots, roots, nroots * sizeof(*snap.roots));
-      else
-         snap.num_roots = 0;
-   }
+   VkDescriptorSet sets[1u + AURORA_D3D12_MAX_BINDLESS_SETS];
+   uint32_t total_sets = 1u + pso->num_bindless_sets;
 
-   if (dev->vk_caps.descriptor_indexing) {
-      if (cmd->deferred_dset_count == cmd->deferred_dset_cap) {
-         uint32_t ncap = cmd->deferred_dset_cap ? cmd->deferred_dset_cap * 2u : 16u;
-         struct aurora_d3d12_deferred_dset *arr =
-            (struct aurora_d3d12_deferred_dset *)realloc(
-               cmd->deferred_dsets, ncap * sizeof(*arr));
-         if (arr) {
-            cmd->deferred_dsets = arr;
-            cmd->deferred_dset_cap = ncap;
+   /* Set 0: empty_dset if no Set-0 bindings; otherwise deduplicate against last
+    * bound Set-0 snapshot when PSO, referenced root VAs, and heaps match. */
+   if (pso->set0_binding_count == 0) {
+      sets[0] = dev->empty_dset;
+      bs->set0_pso = NULL;
+   } else {
+      bool set0_same = dev->vk_caps.descriptor_indexing &&
+                       (bs->set0_pso == pso && bs->sets[0] != VK_NULL_HANDLE);
+      if (set0_same && pso->set0_uses_cbv_heap && bs->set0_cbv_heap != cmd->cbv_heap)
+         set0_same = false;
+      if (set0_same && pso->set0_uses_sampler_heap && bs->set0_sampler_heap != cmd->sampler_heap)
+         set0_same = false;
+      if (set0_same) {
+         uint64_t mask = pso->set0_root_param_mask;
+         while (mask) {
+            unsigned p = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1u;
+            uint64_t cur_va = (p < nroots) ? roots[p].gpu_va : 0u;
+            if (bs->set0_root_vas[p] != cur_va) {
+               set0_same = false;
+               break;
+            }
          }
       }
-      if (cmd->deferred_dset_count < cmd->deferred_dset_cap) {
-         cmd->deferred_dsets[cmd->deferred_dset_count++] = snap;
+
+      if (set0_same) {
+         sets[0] = bs->sets[0];
       } else {
-         materialize_deferred_dset(dev, cmd->alloc, &snap);
-         free(snap.roots);
+         if (!pso->vk_dsl)
+            return;
+         bool has_var = false;
+         uint32_t var_count = 0;
+         struct aurora_dset_type_counts counts;
+         memset(&counts, 0, sizeof(counts));
+         for (uint32_t i = 0; i < pso->num_bindings; i++) {
+            const struct aurora_d3d12_pso_binding *b = &pso->bindings[i];
+            if (b->vk_set != 0)
+               continue;
+            uint32_t cnt;
+            if (b->vk_binding == pso->set0_binding_count - 1u &&
+                b->is_unbounded && dev->vk_caps.descriptor_indexing) {
+               has_var = true;
+               struct aurora_d3d12_desc_heap *h =
+                  (b->vk_type == VK_DESCRIPTOR_TYPE_SAMPLER) ? cmd->sampler_heap : cmd->cbv_heap;
+               uint64_t gva = (b->root_param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP)
+                                 ? (h ? h->gpu_base : 0)
+                                 : ((b->root_param_idx < AURORA_D3D12_MAX_ROOT_PARAMS)
+                                       ? roots[b->root_param_idx].gpu_va : 0);
+               var_count = compute_table_elem_count(b, h, gva);
+               cnt = var_count;
+            } else {
+               cnt = b->count;
+            }
+            counts.total += cnt;
+            switch (b->vk_type) {
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: counts.ubo += cnt; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: counts.ssbo += cnt; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: counts.sampled_image += cnt; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: counts.storage_image += cnt; break;
+            case VK_DESCRIPTOR_TYPE_SAMPLER: counts.sampler += cnt; break;
+            case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER: counts.utb += cnt; break;
+            case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: counts.stb += cnt; break;
+            case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: counts.accel += cnt; break;
+            default: counts.ssbo += cnt; break;
+            }
+         }
+
+         VkDescriptorSet dset = alloc_dset_typed(dev, cmd->alloc, pso->vk_dsl,
+                                                 has_var, var_count, &counts);
+         if (!dset) {
+            aurora_d3d12_log("AllocateDescriptorSets failed for PSO=%p", pso);
+            return;
+         }
+
+         struct aurora_d3d12_deferred_dset snap = {
+            .dset = dset,
+            .pso = pso,
+            .rs = rs,
+            .cbv_heap = cmd->cbv_heap,
+            .sampler_heap = cmd->sampler_heap,
+            .num_roots = nroots,
+            .roots = NULL,
+         };
+         if (nroots > 0) {
+            snap.roots = (struct aurora_d3d12_root_binding *)malloc(
+               nroots * sizeof(*snap.roots));
+            if (snap.roots)
+               memcpy(snap.roots, roots, nroots * sizeof(*snap.roots));
+            else
+               snap.num_roots = 0;
+         }
+
+         if (dev->vk_caps.descriptor_indexing) {
+            if (cmd->deferred_dset_count == cmd->deferred_dset_cap) {
+               uint32_t ncap = cmd->deferred_dset_cap ? cmd->deferred_dset_cap * 2u : 16u;
+               struct aurora_d3d12_deferred_dset *arr =
+                  (struct aurora_d3d12_deferred_dset *)realloc(
+                     cmd->deferred_dsets, ncap * sizeof(*arr));
+               if (arr) {
+                  cmd->deferred_dsets = arr;
+                  cmd->deferred_dset_cap = ncap;
+               }
+            }
+            if (cmd->deferred_dset_count < cmd->deferred_dset_cap) {
+               cmd->deferred_dsets[cmd->deferred_dset_count++] = snap;
+            } else {
+               materialize_deferred_dset(dev, cmd->alloc, &snap);
+               free(snap.roots);
+            }
+         } else {
+            materialize_deferred_dset(dev, cmd->alloc, &snap);
+            free(snap.roots);
+         }
+
+         sets[0] = dset;
+         bs->set0_pso = pso;
+         bs->set0_cbv_heap = cmd->cbv_heap;
+         bs->set0_sampler_heap = cmd->sampler_heap;
+         uint64_t mask = pso->set0_root_param_mask;
+         while (mask) {
+            unsigned p = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1u;
+            bs->set0_root_vas[p] = (p < nroots) ? roots[p].gpu_va : 0u;
+         }
       }
-   } else {
-      materialize_deferred_dset(dev, cmd->alloc, &snap);
-      free(snap.roots);
    }
 
-   dev->vkt->CmdBindDescriptorSets(
-      cmd->vk_cmd, bind_point, pso->vk_layout, 0, 1, &dset, 0, NULL);
+   /* Sets 1..N: canonical shared bindless descriptor sets cached on cmd->alloc. */
+   for (uint32_t k = 0; k < pso->num_bindless_sets; k++) {
+      const struct aurora_d3d12_pso_binding *b =
+         &pso->bindings[pso->bindless_binding_idx[k]];
+      struct aurora_d3d12_desc_heap *h =
+         (b->vk_type == VK_DESCRIPTOR_TYPE_SAMPLER) ? cmd->sampler_heap : cmd->cbv_heap;
+      bool is_direct_heap = (b->root_param_idx == AURORA_ROOT_PARAM_DIRECT_HEAP);
+      uint64_t table_gpu_va = is_direct_heap
+                                 ? (h ? h->gpu_base : 0u)
+                                 : ((b->root_param_idx < nroots)
+                                       ? roots[b->root_param_idx].gpu_va : 0u);
+      uint32_t needed = compute_bindless_alloc_count(dev, b, h, table_gpu_va);
+      VkDescriptorSet bdset =
+         get_or_create_bindless_dset(cmd, b, h, table_gpu_va, needed);
+      if (!bdset)
+         return;
+      sets[1u + k] = bdset;
+   }
+
+   bool all_same = (bs->layout == pso->vk_layout && bs->num_sets == total_sets);
+   if (all_same) {
+      for (uint32_t s = 0; s < total_sets; s++) {
+         if (bs->sets[s] != sets[s]) {
+            all_same = false;
+            break;
+         }
+      }
+   }
+   if (!all_same) {
+      dev->vkt->CmdBindDescriptorSets(
+         cmd->vk_cmd, bind_point, pso->vk_layout, 0, total_sets, sets, 0, NULL);
+      bs->layout = pso->vk_layout;
+      bs->num_sets = total_sets;
+      memcpy(bs->sets, sets, total_sets * sizeof(VkDescriptorSet));
+   }
 }
 
 static void
@@ -1530,6 +3058,8 @@ void
 aurora_d3d12_cmdlist_end_render_pass(struct aurora_d3d12_cmdlist *cmd)
 {
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
+   flush_pending_uav_barrier_all(cmd);
 }
 
 void
@@ -1562,75 +3092,102 @@ flush_graphics_state_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       return;
 
    begin_render_pass_if_needed_vi(cmd, single_vi);
+   cmd->pending_gfx_uav_for_compute = true;
+   cmd->pending_gfx_uav_for_gfx = true;
 
-   uint32_t view_mask = 0;
-   if (single_vi >= 0 && (uint32_t)single_vi < cmd->pso->view_instance_count)
-      view_mask = 1u << cmd->pso->view_rt_layers[single_vi];
-   else
-      cmd_resolve_view_mask(cmd, &view_mask);
-   VkFormat active_dsv_fmt = (cmd->has_dsv && cmd->dsv.res)
-                                ? cmd->dsv.res->vk_format : VK_FORMAT_UNDEFINED;
-   VkPipeline pipe = aurora_d3d12_pso_get_pipeline(
-      cmd->pso, active_dsv_fmt, view_mask, single_vi);
-   dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+   uint32_t dirty = cmd->gfx_dirty;
+
+   if ((dirty & AURORA_GFX_DIRTY_PIPE) || single_vi >= 0) {
+      uint32_t view_mask = 0;
+      if (single_vi >= 0 && (uint32_t)single_vi < cmd->pso->view_instance_count)
+         view_mask = 1u << cmd->pso->view_rt_layers[single_vi];
+      else
+         cmd_resolve_view_mask(cmd, &view_mask);
+      struct aurora_d3d12_resource *active_dsv_res =
+         cmd->has_dsv ? aurora_d3d12_res_ref_live(cmd->dsv.res_ref) : NULL;
+      VkFormat active_dsv_fmt = active_dsv_res
+                                   ? active_dsv_res->vk_format : VK_FORMAT_UNDEFINED;
+      VkPipeline pipe = aurora_d3d12_pso_get_pipeline(
+         cmd->pso, active_dsv_fmt, view_mask, single_vi);
+      if (pipe != cmd->last_gfx_pipe) {
+         dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+         cmd->last_gfx_pipe = pipe;
+      }
+      if (single_vi < 0)
+         dirty &= ~AURORA_GFX_DIRTY_PIPE;
+   }
 
    /* Dynamic viewports with count */
-   VkViewport vps[AURORA_D3D12_MAX_VIEWPORTS];
-   uint32_t vp_cnt = cmd->num_viewports;
-   if (vp_cnt > 0) {
-      for (uint32_t i = 0; i < vp_cnt; i++) {
-         /* Flip Y to match D3D12 top-left origin */
-         vps[i].x = cmd->viewports[i].TopLeftX;
-         vps[i].y = cmd->viewports[i].TopLeftY + cmd->viewports[i].Height;
-         vps[i].width = cmd->viewports[i].Width;
-         vps[i].height = -cmd->viewports[i].Height;
-         vps[i].minDepth = cmd->viewports[i].MinDepth;
-         vps[i].maxDepth = cmd->viewports[i].MaxDepth;
+   if (dirty & AURORA_GFX_DIRTY_VP) {
+      VkViewport vps[AURORA_D3D12_MAX_VIEWPORTS];
+      uint32_t vp_cnt = cmd->num_viewports;
+      if (vp_cnt > 0) {
+         for (uint32_t i = 0; i < vp_cnt; i++) {
+            /* Flip Y to match D3D12 top-left origin */
+            vps[i].x = cmd->viewports[i].TopLeftX;
+            vps[i].y = cmd->viewports[i].TopLeftY + cmd->viewports[i].Height;
+            vps[i].width = cmd->viewports[i].Width;
+            vps[i].height = -cmd->viewports[i].Height;
+            vps[i].minDepth = cmd->viewports[i].MinDepth;
+            vps[i].maxDepth = cmd->viewports[i].MaxDepth;
+         }
+      } else {
+         vp_cnt = 1;
+         vps[0] = (VkViewport){ 0.0f, 1.0f, 1.0f, -1.0f, 0.0f, 1.0f };
       }
-   } else {
-      vp_cnt = 1;
-      vps[0] = (VkViewport){ 0.0f, 1.0f, 1.0f, -1.0f, 0.0f, 1.0f };
+      dev->vkt->CmdSetViewportWithCount(cmd->vk_cmd, vp_cnt, vps);
+      dirty &= ~AURORA_GFX_DIRTY_VP;
    }
-   dev->vkt->CmdSetViewportWithCount(cmd->vk_cmd, vp_cnt, vps);
 
    /* Dynamic scissors with count */
-   VkRect2D scs[AURORA_D3D12_MAX_SCISSORS];
-   uint32_t sc_cnt = cmd->num_scissors;
-   if (sc_cnt > 0) {
-      for (uint32_t i = 0; i < sc_cnt; i++) {
-         int32_t l = cmd->scissors[i].left;
-         int32_t t = cmd->scissors[i].top;
-         int32_t r = cmd->scissors[i].right;
-         int32_t b = cmd->scissors[i].bottom;
-         if (l < 0) l = 0;
-         if (t < 0) t = 0;
-         scs[i].offset.x = l;
-         scs[i].offset.y = t;
-         scs[i].extent.width = (r > l) ? (uint32_t)(r - l) : 0u;
-         scs[i].extent.height = (b > t) ? (uint32_t)(b - t) : 0u;
+   if (dirty & AURORA_GFX_DIRTY_SCISSOR) {
+      VkRect2D scs[AURORA_D3D12_MAX_SCISSORS];
+      uint32_t sc_cnt = cmd->num_scissors;
+      if (sc_cnt > 0) {
+         for (uint32_t i = 0; i < sc_cnt; i++) {
+            int32_t l = cmd->scissors[i].left;
+            int32_t t = cmd->scissors[i].top;
+            int32_t r = cmd->scissors[i].right;
+            int32_t b = cmd->scissors[i].bottom;
+            if (l < 0) l = 0;
+            if (t < 0) t = 0;
+            scs[i].offset.x = l;
+            scs[i].offset.y = t;
+            scs[i].extent.width = (r > l) ? (uint32_t)(r - l) : 0u;
+            scs[i].extent.height = (b > t) ? (uint32_t)(b - t) : 0u;
+         }
+      } else {
+         sc_cnt = 1;
+         scs[0] = (VkRect2D){ { 0, 0 }, { 16384u, 16384u } };
       }
-   } else {
-      sc_cnt = 1;
-      scs[0] = (VkRect2D){ { 0, 0 }, { 16384u, 16384u } };
+      dev->vkt->CmdSetScissorWithCount(cmd->vk_cmd, sc_cnt, scs);
+      dirty &= ~AURORA_GFX_DIRTY_SCISSOR;
    }
-   dev->vkt->CmdSetScissorWithCount(cmd->vk_cmd, sc_cnt, scs);
 
-   dev->vkt->CmdSetBlendConstants(cmd->vk_cmd, cmd->blend_factor);
-   dev->vkt->CmdSetStencilReference(cmd->vk_cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
-                                    cmd->stencil_ref);
+   if (dirty & AURORA_GFX_DIRTY_BLEND) {
+      dev->vkt->CmdSetBlendConstants(cmd->vk_cmd, cmd->blend_factor);
+      dirty &= ~AURORA_GFX_DIRTY_BLEND;
+   }
+   if (dirty & AURORA_GFX_DIRTY_STENCIL_REF) {
+      dev->vkt->CmdSetStencilReference(cmd->vk_cmd, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                       cmd->stencil_ref);
+      dirty &= ~AURORA_GFX_DIRTY_STENCIL_REF;
+   }
 
    /* Dynamic depth bias: D24_UNORM_S8_UINT is backed by VK_FORMAT_D32_SFLOAT_S8_UINT
     * on Apple Silicon, so request FORCE_UNORM_EXT (exact = TRUE, 2^-24 step) via
     * VK_EXT_depth_bias_control whenever the active DSV is D24 (test_depth_bias_formats). */
-   {
+   if (dirty & AURORA_GFX_DIRTY_DEPTH_BIAS) {
       float db_const = cmd->pso->rast ? (float)cmd->pso->rast->desc.DepthBias : 0.0f;
       float db_clamp = cmd->pso->rast ? cmd->pso->rast->desc.DepthBiasClamp : 0.0f;
       float db_slope = cmd->pso->rast ? cmd->pso->rast->desc.SlopeScaledDepthBias : 0.0f;
       DXGI_FORMAT dsv_dxgi =
          (cmd->has_dsv && cmd->dsv.format != DXGI_FORMAT_UNKNOWN)
             ? cmd->dsv.format : cmd->pso->dsv_format;
-      if (dsv_dxgi == DXGI_FORMAT_UNKNOWN && cmd->has_dsv && cmd->dsv.res)
-         dsv_dxgi = cmd->dsv.res->desc.Format;
+      struct aurora_d3d12_resource *dsv_res =
+         cmd->has_dsv ? aurora_d3d12_res_ref_live(cmd->dsv.res_ref) : NULL;
+      if (dsv_dxgi == DXGI_FORMAT_UNKNOWN && dsv_res)
+         dsv_dxgi = dsv_res->desc.Format;
       bool is_d24_emulated =
          (dsv_dxgi == DXGI_FORMAT_D24_UNORM_S8_UINT ||
           dsv_dxgi == DXGI_FORMAT_R24G8_TYPELESS ||
@@ -1653,12 +3210,13 @@ flush_graphics_state_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       } else {
          dev->vkt->CmdSetDepthBias(cmd->vk_cmd, db_const, db_clamp, db_slope);
       }
+      dirty &= ~AURORA_GFX_DIRTY_DEPTH_BIAS;
    }
 
    /* Depth write enable and stencil write masks are dynamic so a read-only
     * DSV can drop the PSO's writes (test_deferred_clears_dsv_layout). The
     * values otherwise match what compile_graphics_vk_pipeline would bake. */
-   {
+   if (dirty & AURORA_GFX_DIRTY_DS_MASKS) {
       const D3D12DDI_DEPTH_STENCIL_DESC_0025 *dsd =
          cmd->pso->ds ? &cmd->pso->ds->desc : NULL;
       const uint32_t ro = cmd->has_dsv ? cmd->dsv.dsv_flags : 0u;
@@ -1674,108 +3232,135 @@ flush_graphics_state_vi(struct aurora_d3d12_cmdlist *cmd, int single_vi)
       dev->vkt->CmdSetDepthWriteEnable(cmd->vk_cmd, dw);
       dev->vkt->CmdSetStencilWriteMask(cmd->vk_cmd, VK_STENCIL_FACE_FRONT_BIT, front);
       dev->vkt->CmdSetStencilWriteMask(cmd->vk_cmd, VK_STENCIL_FACE_BACK_BIT, back);
+      dirty &= ~AURORA_GFX_DIRTY_DS_MASKS;
    }
 
-   if (dev->vk_caps.ext_sample_locations && dev->vk_caps.ext_eds3) {
-      if (cmd->has_sample_locations) {
-         dev->vkt->CmdSetSampleLocationsEnableEXT(cmd->vk_cmd, VK_TRUE);
-         dev->vkt->CmdSetSampleLocationsEXT(cmd->vk_cmd, &cmd->sample_locations);
-      } else {
-         dev->vkt->CmdSetSampleLocationsEnableEXT(cmd->vk_cmd, VK_FALSE);
+   if (dirty & AURORA_GFX_DIRTY_SAMPLE_LOC) {
+      if (dev->vk_caps.ext_sample_locations && dev->vk_caps.ext_eds3) {
+         if (cmd->has_sample_locations) {
+            dev->vkt->CmdSetSampleLocationsEnableEXT(cmd->vk_cmd, VK_TRUE);
+            dev->vkt->CmdSetSampleLocationsEXT(cmd->vk_cmd, &cmd->sample_locations);
+         } else {
+            dev->vkt->CmdSetSampleLocationsEnableEXT(cmd->vk_cmd, VK_FALSE);
+         }
       }
+      dirty &= ~AURORA_GFX_DIRTY_SAMPLE_LOC;
    }
 
    if (!cmd->pso->is_mesh) {
-      bool is_strip = false;
-      VkPrimitiveTopology topo = conv_topology(cmd->topology, &is_strip);
-      dev->vkt->CmdSetPrimitiveTopology(cmd->vk_cmd, topo);
+      if (dirty & AURORA_GFX_DIRTY_TOPO) {
+         bool is_strip = false;
+         VkPrimitiveTopology topo = conv_topology(cmd->topology, &is_strip);
+         cmd->last_topo_is_strip = is_strip;
+         dev->vkt->CmdSetPrimitiveTopology(cmd->vk_cmd, topo);
 
-      if (cmd->pso->vk_hs && cmd->pso->vk_ds &&
-          dev->vk_caps.ext_eds2_patch_control_points) {
-         uint32_t cp = cmd->pso->patch_control_points
-                          ? cmd->pso->patch_control_points : 3u;
-         if (cmd->topology >= D3D12DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
-             cmd->topology <= D3D12DDI_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST) {
-            cp = (uint32_t)(cmd->topology -
-                            D3D12DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + 1u;
+         if (cmd->pso->vk_hs && cmd->pso->vk_ds &&
+             dev->vk_caps.ext_eds2_patch_control_points) {
+            uint32_t cp = cmd->pso->patch_control_points
+                             ? cmd->pso->patch_control_points : 3u;
+            if (cmd->topology >= D3D12DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST &&
+                cmd->topology <= D3D12DDI_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST) {
+               cp = (uint32_t)(cmd->topology -
+                               D3D12DDI_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST) + 1u;
+            }
+            dev->vkt->CmdSetPatchControlPointsEXT(cmd->vk_cmd, cp);
          }
-         dev->vkt->CmdSetPatchControlPointsEXT(cmd->vk_cmd, cp);
+         dirty &= ~AURORA_GFX_DIRTY_TOPO;
       }
 
-      /* Determine which VB slots the active input layout consumes */
-      uint32_t layout_slots = 0;
-      if (cmd->pso->input_layout) {
-         for (uint32_t i = 0; i < cmd->pso->input_layout->count; i++) {
-            uint32_t s = cmd->pso->input_layout->elements[i].InputSlot;
-            if (s < AURORA_D3D12_MAX_VBS)
-               layout_slots |= (1u << s);
-         }
-      }
-
-      /* Bind vertex buffers (32 slots, binding zero_buf with stride=0 for null VBVs!) */
-      for (uint32_t s = 0; s < AURORA_D3D12_MAX_VBS; s++) {
-         bool bound_valid = (cmd->vb_mask & (1u << s)) != 0;
-         bool need_null = ((cmd->vb_null_mask | layout_slots) & (1u << s)) != 0;
-         if (!bound_valid && !need_null)
-            continue;
-
-         if (bound_valid) {
-            uint64_t off = 0;
-            struct aurora_d3d12_resource *res =
-               aurora_d3d12_find_resource_by_va(dev, cmd->vbs[s].BufferLocation, &off);
-            if (res && res->vk_buffer) {
-               VkDeviceSize vk_off = off;
-               VkDeviceSize vk_sz = cmd->vbs[s].SizeInBytes;
-               if (res->vk_buffer_size > off && off + vk_sz > res->vk_buffer_size)
-                  vk_sz = res->vk_buffer_size - off;
-               VkDeviceSize vk_stride = cmd->vbs[s].StrideInBytes;
-               dev->vkt->CmdBindVertexBuffers2(cmd->vk_cmd, s, 1, &res->vk_buffer,
-                                               &vk_off, &vk_sz, &vk_stride);
-               continue;
+      if (dirty & AURORA_GFX_DIRTY_VB) {
+         /* Determine which VB slots the active input layout consumes */
+         uint32_t layout_slots = 0;
+         if (cmd->pso->input_layout) {
+            for (uint32_t i = 0; i < cmd->pso->input_layout->count; i++) {
+               uint32_t s = cmd->pso->input_layout->elements[i].InputSlot;
+               if (s < AURORA_D3D12_MAX_VBS)
+                  layout_slots |= (1u << s);
             }
          }
 
-         /* Null / unbound VB slot -> bind zeroed dummy buffer with stride 0 */
-         if (dev->zero_buf) {
-            VkDeviceSize z_off = 0, z_sz = 256, z_stride = 0;
-            dev->vkt->CmdBindVertexBuffers2(cmd->vk_cmd, s, 1, &dev->zero_buf,
-                                            &z_off, &z_sz, &z_stride);
+         /* Only re-bind slots whose VB changed or that a newly-selected layout
+          * requires for the first time on this command buffer. */
+         uint32_t active_slots = cmd->vb_mask | cmd->vb_null_mask | layout_slots;
+         uint32_t vb_to_bind =
+            (cmd->vb_dirty_mask & active_slots) |
+            (layout_slots & ~cmd->last_vb_layout_slots);
+         uint32_t bound_now = vb_to_bind;
+
+         while (vb_to_bind) {
+            uint32_t s = (uint32_t)__builtin_ctz(vb_to_bind);
+            vb_to_bind &= vb_to_bind - 1u;
+
+            if ((cmd->vb_mask & (1u << s)) != 0) {
+               uint64_t off = 0;
+               struct aurora_d3d12_resource *res =
+                  aurora_d3d12_find_resource_by_va(dev, cmd->vbs[s].BufferLocation, &off);
+               if (res && res->vk_buffer) {
+                  VkDeviceSize vk_off = off;
+                  VkDeviceSize vk_sz = cmd->vbs[s].SizeInBytes;
+                  if (res->vk_buffer_size > off && off + vk_sz > res->vk_buffer_size)
+                     vk_sz = res->vk_buffer_size - off;
+                  VkDeviceSize vk_stride = cmd->vbs[s].StrideInBytes;
+                  dev->vkt->CmdBindVertexBuffers2(cmd->vk_cmd, s, 1, &res->vk_buffer,
+                                                  &vk_off, &vk_sz, &vk_stride);
+                  continue;
+               }
+            }
+
+            /* Null / unbound VB slot -> bind zeroed dummy buffer with stride 0 */
+            if (dev->zero_buf) {
+               VkDeviceSize z_off = 0, z_sz = 256, z_stride = 0;
+               dev->vkt->CmdBindVertexBuffers2(cmd->vk_cmd, s, 1, &dev->zero_buf,
+                                               &z_off, &z_sz, &z_stride);
+            }
          }
+         cmd->vb_dirty_mask &= ~bound_now;
+         cmd->last_vb_layout_slots |= layout_slots;
+         dirty &= ~AURORA_GFX_DIRTY_VB;
       }
 
-      /* Bind index buffer: DXGI_FORMAT_UNKNOWN behaves as R16_UINT, and a
-       * null/unbound IB reads all-zero indices from dev->zero_buf
-       * (test_index_buffer_edge_case_stream_output). */
-      VkIndexType active_it = VK_INDEX_TYPE_UINT16;
-      bool ib_bound = false;
-      if (cmd->has_ib) {
-         uint64_t off = 0;
-         struct aurora_d3d12_resource *res =
-            aurora_d3d12_find_resource_by_va(dev, cmd->ib.BufferLocation, &off);
-         if (res && res->vk_buffer) {
-            active_it = (cmd->ib.Format == DXGI_FORMAT_R32_UINT)
-                           ? VK_INDEX_TYPE_UINT32
-                           : VK_INDEX_TYPE_UINT16;
-            dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, res->vk_buffer, off, active_it);
-            ib_bound = true;
+      if (dirty & AURORA_GFX_DIRTY_IB) {
+         /* Bind index buffer: DXGI_FORMAT_UNKNOWN behaves as R16_UINT, and a
+          * null/unbound IB reads all-zero indices from dev->zero_buf
+          * (test_index_buffer_edge_case_stream_output). */
+         VkIndexType active_it = VK_INDEX_TYPE_UINT16;
+         bool ib_bound = false;
+         if (cmd->has_ib) {
+            uint64_t off = 0;
+            struct aurora_d3d12_resource *res =
+               aurora_d3d12_find_resource_by_va(dev, cmd->ib.BufferLocation, &off);
+            if (res && res->vk_buffer) {
+               active_it = (cmd->ib.Format == DXGI_FORMAT_R32_UINT)
+                              ? VK_INDEX_TYPE_UINT32
+                              : VK_INDEX_TYPE_UINT16;
+               dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, res->vk_buffer, off, active_it);
+               ib_bound = true;
+            }
          }
-      }
-      if (!ib_bound && dev->zero_buf) {
-         active_it = VK_INDEX_TYPE_UINT16;
-         dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, dev->zero_buf, 0, active_it);
+         if (!ib_bound && dev->zero_buf) {
+            active_it = VK_INDEX_TYPE_UINT16;
+            dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, dev->zero_buf, 0, active_it);
+         }
+         cmd->last_ib_type = active_it;
+         dirty &= ~AURORA_GFX_DIRTY_IB;
       }
 
-      /* D3D12 cuts only strips and only when IBStripCutValue matches the bound
-       * index width (0xFFFF with UINT16, 0xFFFFFFFF with UINT32; test_primitive_restart). */
-      bool cut_matches =
-         (cmd->pso->ib_strip_cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF &&
-          active_it == VK_INDEX_TYPE_UINT16) ||
-         (cmd->pso->ib_strip_cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF &&
-          active_it == VK_INDEX_TYPE_UINT32);
-      VkBool32 prim_restart = (cut_matches && is_strip) ? VK_TRUE : VK_FALSE;
-      dev->vkt->CmdSetPrimitiveRestartEnable(cmd->vk_cmd, prim_restart);
+      if (dirty & AURORA_GFX_DIRTY_PRIM_RESTART) {
+         /* D3D12 cuts only strips and only when IBStripCutValue matches the bound
+          * index width (0xFFFF with UINT16, 0xFFFFFFFF with UINT32; test_primitive_restart). */
+         bool cut_matches =
+            (cmd->pso->ib_strip_cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF &&
+             cmd->last_ib_type == VK_INDEX_TYPE_UINT16) ||
+            (cmd->pso->ib_strip_cut == D3D12DDI_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF &&
+             cmd->last_ib_type == VK_INDEX_TYPE_UINT32);
+         VkBool32 prim_restart =
+            (cut_matches && cmd->last_topo_is_strip) ? VK_TRUE : VK_FALSE;
+         dev->vkt->CmdSetPrimitiveRestartEnable(cmd->vk_cmd, prim_restart);
+         dirty &= ~AURORA_GFX_DIRTY_PRIM_RESTART;
+      }
    }
 
+   cmd->gfx_dirty = dirty;
    flush_bindings_and_push_constants(cmd, false);
 }
 
@@ -1809,6 +3394,8 @@ begin_xfb_if_needed(struct aurora_d3d12_cmdlist *cmd)
          aurora_d3d12_find_resource_by_va(cmd->dev, cmd->so_targets[i].BufferLocation, &off);
       if (!r || !r->vk_buffer)
          break;
+      if (r->heap)
+         aurora_d3d12_heap_disable_write_watch(r->heap);
       bufs[i] = r->vk_buffer;
       offs[i] = off;
       sizes[i] = cmd->so_targets[i].SizeInBytes;
@@ -1819,6 +3406,8 @@ begin_xfb_if_needed(struct aurora_d3d12_cmdlist *cmd)
          struct aurora_d3d12_resource *cr = aurora_d3d12_find_resource_by_va(
             cmd->dev, cmd->so_targets[i].BufferFilledSizeLocation, &coff);
          if (cr && cr->vk_buffer) {
+            if (cr->heap)
+               aurora_d3d12_heap_disable_write_watch(cr->heap);
             cnt_bufs[i] = cr->vk_buffer;
             cnt_offs[i] = coff;
             has_cnt = true;
@@ -2072,6 +3661,22 @@ reset_cmdlist_state(struct aurora_d3d12_cmdlist *cmd)
    memset(cmd->cs_roots, 0, sizeof(cmd->cs_roots));
    cmd->rp_resolve_count = 0;
    cmd->copy_alias_count = 0;
+   cmd->num_pending_clears = 0;
+   bool may_have_prior_gfx = (cmd->qclass != AURORA_QCLASS_COMPUTE);
+   cmd->uav_bar_src_for_compute = 0;
+   cmd->uav_bar_src_for_gfx = 0;
+   cmd->pending_gfx_uav_for_compute = may_have_prior_gfx;
+   cmd->pending_gfx_uav_for_gfx = may_have_prior_gfx;
+   cmd->pending_compute_uav_write = false;
+   cmd->is_present_cmd = false;
+   cmd->used_bindless_count = 0;
+   memset(cmd->bound_dsets, 0, sizeof(cmd->bound_dsets));
+   cmd->gfx_dirty = AURORA_GFX_DIRTY_ALL;
+   cmd->vb_dirty_mask = ~0u;
+   cmd->last_vb_layout_slots = 0;
+   cmd->last_gfx_pipe = VK_NULL_HANDLE;
+   cmd->last_ib_type = VK_INDEX_TYPE_UINT16;
+   cmd->last_topo_is_strip = false;
    clear_deferred_dsets(cmd);
 }
 
@@ -2214,6 +3819,10 @@ aurora_d3d12_DestroyCommandList(D3D12DDI_HDEVICE hDevice,
    free(cmd->deferred_dsets);
    cmd->deferred_dsets = NULL;
    cmd->deferred_dset_cap = 0;
+   free(cmd->used_bindless);
+   cmd->used_bindless = NULL;
+   cmd->used_bindless_count = 0;
+   cmd->used_bindless_cap = 0;
    free(cmd->bundle_ops);
    cmd->bundle_ops = NULL;
    cmd->bundle_op_cap = 0;
@@ -2242,6 +3851,8 @@ aurora_d3d12_CloseCommandList(D3D12DDI_HCOMMANDLIST hCmd)
       cmd->in_render_pass = false;
       cmd->in_explicit_render_pass = false;
    }
+   flush_pending_clears(cmd);
+   flush_pending_uav_barrier_all(cmd);
    if (cmd->conditional_active && cmd->dev->vk_caps.ext_conditional_rendering) {
       cmd->dev->vkt->CmdEndConditionalRenderingEXT(cmd->vk_cmd);
       cmd->conditional_active = false;
@@ -2449,6 +4060,8 @@ d24_convert_region(struct aurora_d3d12_cmdlist *cmd, VkBuffer buf,
                              dev->uav_clear.pipe_d24_convert);
    dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    dev->uav_clear.layout_buf, 0, 1, &dset, 0, NULL);
+   cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
    dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
    dev->vkt->CmdDispatch(cmd->vk_cmd, (row_texels + 7u) / 8u, (rows + 7u) / 8u,
@@ -2546,8 +4159,13 @@ aurora_d3d12_CopyBufferRegion(D3D12DDI_HCOMMANDLIST hCmd,
       (struct aurora_d3d12_resource *)Src.BaseAddress.UMD.hResource.pDrvPrivate;
    if (!dst_res || !src_res || !dst_res->vk_buffer || !src_res->vk_buffer)
       return;
+   if (src_res->heap)
+      aurora_d3d12_heap_promote_cpu_write(src_res->heap);
+   if (dst_res->heap)
+      aurora_d3d12_heap_disable_write_watch(dst_res->heap);
 
    end_render_pass_if_active(cmd);
+   flush_pending_uav_barrier_all(cmd);
    VkBufferCopy region = {
       .srcOffset = Src.BaseAddress.UMD.Offset,
       .dstOffset = Dst.BaseAddress.UMD.Offset,
@@ -2580,8 +4198,15 @@ aurora_d3d12_CopyTextureRegion(
       (struct aurora_d3d12_resource *)pSrc->BaseAddress.UMD.hResource.pDrvPrivate;
    if (!dst || !src)
       return;
+   if (src->heap)
+      aurora_d3d12_heap_promote_cpu_write(src->heap);
+   if (dst->heap)
+      aurora_d3d12_heap_disable_write_watch(dst->heap);
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, src);
+   flush_pending_clears_for_res(cmd, dst);
+   flush_pending_uav_barrier_all(cmd);
 
    /* Buffer -> Texture */
    if (src->is_buffer && !dst->is_buffer && src->vk_buffer && dst->vk_image) {
@@ -2835,8 +4460,15 @@ aurora_d3d12_ResourceCopy(D3D12DDI_HCOMMANDLIST hCmd,
       (struct aurora_d3d12_resource *)hSrc.pDrvPrivate;
    if (!cmd || !cmd->vk_cmd || !dst || !src)
       return;
+   if (src->heap)
+      aurora_d3d12_heap_promote_cpu_write(src->heap);
+   if (dst->heap)
+      aurora_d3d12_heap_disable_write_watch(dst->heap);
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, src);
+   flush_pending_clears_for_res(cmd, dst);
+   flush_pending_uav_barrier_all(cmd);
    if (dst->is_buffer && src->is_buffer && dst->vk_buffer && src->vk_buffer) {
       uint64_t copy_sz =
          src->desc.Width < dst->desc.Width ? src->desc.Width : dst->desc.Width;
@@ -3010,6 +4642,9 @@ resolve_subresource_common(struct aurora_d3d12_cmdlist *cmd,
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, src);
+   flush_pending_clears_for_res(cmd, dst);
+   flush_pending_uav_barrier_all(cmd);
 
    uint32_t smip = 0, slayer = 0, splane = 0;
    uint32_t dmip = 0, dlayer = 0, dplane = 0;
@@ -3424,22 +5059,76 @@ aurora_d3d12_ClearRenderTargetView(D3D12DDI_HCOMMANDLIST hCmd,
 {
    struct aurora_d3d12_cmdlist *cmd =
       (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
-   struct aurora_d3d12_descriptor *d =
+   struct aurora_d3d12_descriptor *slot =
       (struct aurora_d3d12_descriptor *)(uintptr_t)ViewCPU.ptr;
-   if (!cmd || !cmd->vk_cmd || !d || !d->res || !d->res->vk_image || !d->vk_image_view)
+   if (!cmd || !cmd->vk_cmd || !slot)
       return;
 
    end_render_pass_if_active(cmd);
-   alloc_retain_view(cmd->alloc, d->view_ref);
 
-   VkImageLayout prev = d->res->current_layout;
-   transition_image(cmd, d->res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   AcquireSRWLockShared(&cmd->dev->desc_lock);
+   struct aurora_d3d12_descriptor snap = *slot;
+   if (snap.view_ref)
+      alloc_retain_view(cmd->alloc, snap.view_ref);
+   if (snap.res_ref)
+      alloc_retain_res_ref(cmd->alloc, snap.res_ref);
+   ReleaseSRWLockShared(&cmd->dev->desc_lock);
+
+   struct aurora_d3d12_descriptor *d = &snap;
+   struct aurora_d3d12_resource *rt_res = aurora_d3d12_res_ref_live(d->res_ref);
+   if (!rt_res || !rt_res->vk_image || !d->vk_image_view) {
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      return;
+   }
 
    VkClearColorValue cv;
    aurora_d3d12_convert_rtv_clear_color((DXGI_FORMAT)d->format, ColorRGBA, &cv);
 
-   uint32_t mw = mip_dim(d->res->desc.Width, d->mip_slice);
-   uint32_t mh = mip_dim(d->res->desc.Height, d->mip_slice);
+   /* Defer full-surface unpredicated clears so the next render pass folds them
+    * into LOAD_OP_CLEAR, eliminating a standalone TBDR pass + RAM round-trip. */
+   if (NumRects == 0 && !cmd->conditional_active && !cmd->in_explicit_render_pass) {
+      for (uint32_t i = 0; i < cmd->num_pending_clears; i++) {
+         struct aurora_d3d12_pending_clear *p = &cmd->pending_clears[i];
+         if (!p->is_dsv && p->desc.vk_image_view == d->vk_image_view) {
+            p->color = cv;
+            ReleaseSRWLockShared(&cmd->dev->res_lock);
+            cmd->has_commands = true;
+            return;
+         }
+      }
+      bool conflict = (cmd->num_pending_clears >= AURORA_D3D12_MAX_PENDING_CLEARS);
+      for (uint32_t i = 0; !conflict && i < cmd->num_pending_clears; i++) {
+         if (aurora_d3d12_res_ref_live(cmd->pending_clears[i].desc.res_ref) == rt_res)
+            conflict = true;
+      }
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      if (conflict)
+         flush_pending_clears(cmd);
+      struct aurora_d3d12_pending_clear *p =
+         &cmd->pending_clears[cmd->num_pending_clears++];
+      memset(p, 0, sizeof(*p));
+      p->is_dsv = false;
+      p->desc = *d;
+      p->color = cv;
+      cmd->has_commands = true;
+      return;
+   }
+
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
+   flush_pending_clears_for_res(cmd, rt_res);
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   rt_res = aurora_d3d12_res_ref_live(d->res_ref);
+   if (!rt_res || !rt_res->vk_image || !d->vk_image_view) {
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      return;
+   }
+
+   VkImageLayout prev = rt_res->current_layout;
+   transition_image(cmd, rt_res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+
+   uint32_t mw = mip_dim(rt_res->desc.Width, d->mip_slice);
+   uint32_t mh = mip_dim(rt_res->desc.Height, d->mip_slice);
    uint32_t layers = d->array_size ? d->array_size : 1u;
 
    /* Predication (SetPredication -> conditional rendering) covers
@@ -3506,7 +5195,8 @@ aurora_d3d12_ClearRenderTargetView(D3D12DDI_HCOMMANDLIST hCmd,
 
    if (prev != VK_IMAGE_LAYOUT_UNDEFINED &&
        prev != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
-      transition_image(cmd, d->res, prev);
+      transition_image(cmd, rt_res, prev);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
    cmd->has_commands = true;
 }
 
@@ -3518,25 +5208,86 @@ aurora_d3d12_ClearDepthStencilView(D3D12DDI_HCOMMANDLIST hCmd,
 {
    struct aurora_d3d12_cmdlist *cmd =
       (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
-   struct aurora_d3d12_descriptor *d =
+   struct aurora_d3d12_descriptor *slot =
       (struct aurora_d3d12_descriptor *)(uintptr_t)ViewCPU.ptr;
-   if (!cmd || !cmd->vk_cmd || !d || !d->res || !d->res->vk_image || !d->vk_image_view)
-      return;
-
-   bool clr_d = (ClearFlags & 0x1u) != 0;
-   bool has_s = res_has_stencil_vk(d->res);
-   bool clr_s = has_s && ((ClearFlags & 0x2u) != 0);
-   if (!clr_d && !clr_s)
+   if (!cmd || !cmd->vk_cmd || !slot)
       return;
 
    end_render_pass_if_active(cmd);
-   alloc_retain_view(cmd->alloc, d->view_ref);
 
-   VkImageLayout prev = d->res->current_layout;
-   transition_image(cmd, d->res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   AcquireSRWLockShared(&cmd->dev->desc_lock);
+   struct aurora_d3d12_descriptor snap = *slot;
+   if (snap.view_ref)
+      alloc_retain_view(cmd->alloc, snap.view_ref);
+   if (snap.res_ref)
+      alloc_retain_res_ref(cmd->alloc, snap.res_ref);
+   ReleaseSRWLockShared(&cmd->dev->desc_lock);
 
-   uint32_t mw = mip_dim(d->res->desc.Width, d->mip_slice);
-   uint32_t mh = mip_dim(d->res->desc.Height, d->mip_slice);
+   struct aurora_d3d12_descriptor *d = &snap;
+   struct aurora_d3d12_resource *ds_res = aurora_d3d12_res_ref_live(d->res_ref);
+   if (!ds_res || !ds_res->vk_image || !d->vk_image_view) {
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      return;
+   }
+
+   bool clr_d = (ClearFlags & 0x1u) != 0;
+   bool has_s = res_has_stencil_vk(ds_res);
+   bool clr_s = has_s && ((ClearFlags & 0x2u) != 0);
+   if (!clr_d && !clr_s) {
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      return;
+   }
+
+   /* Defer full-surface unpredicated depth/stencil clears to fold into
+    * LOAD_OP_CLEAR on the next render pass (merging separate depth+stencil
+    * clears against the same DSV). */
+   if (NumRects == 0 && !cmd->conditional_active && !cmd->in_explicit_render_pass) {
+      for (uint32_t i = 0; i < cmd->num_pending_clears; i++) {
+         struct aurora_d3d12_pending_clear *p = &cmd->pending_clears[i];
+         if (p->is_dsv && p->desc.vk_image_view == d->vk_image_view) {
+            if (clr_d) { p->clear_depth = true; p->depth = Depth; }
+            if (clr_s) { p->clear_stencil = true; p->stencil = Stencil; }
+            ReleaseSRWLockShared(&cmd->dev->res_lock);
+            cmd->has_commands = true;
+            return;
+         }
+      }
+      bool conflict = (cmd->num_pending_clears >= AURORA_D3D12_MAX_PENDING_CLEARS);
+      for (uint32_t i = 0; !conflict && i < cmd->num_pending_clears; i++) {
+         if (aurora_d3d12_res_ref_live(cmd->pending_clears[i].desc.res_ref) == ds_res)
+            conflict = true;
+      }
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      if (conflict)
+         flush_pending_clears(cmd);
+      struct aurora_d3d12_pending_clear *p =
+         &cmd->pending_clears[cmd->num_pending_clears++];
+      memset(p, 0, sizeof(*p));
+      p->is_dsv = true;
+      p->desc = *d;
+      p->clear_depth = clr_d;
+      p->clear_stencil = clr_s;
+      p->depth = Depth;
+      p->stencil = Stencil;
+      cmd->has_commands = true;
+      return;
+   }
+
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
+   flush_pending_clears_for_res(cmd, ds_res);
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   ds_res = aurora_d3d12_res_ref_live(d->res_ref);
+   if (!ds_res || !ds_res->vk_image || !d->vk_image_view) {
+      ReleaseSRWLockShared(&cmd->dev->res_lock);
+      return;
+   }
+
+   VkImageLayout prev = ds_res->current_layout;
+   transition_image(cmd, ds_res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+   uint32_t mw = mip_dim(ds_res->desc.Width, d->mip_slice);
+   uint32_t mh = mip_dim(ds_res->desc.Height, d->mip_slice);
    uint32_t layers = d->array_size ? d->array_size : 1u;
 
    /* Predication (SetPredication -> conditional rendering) covers
@@ -3613,7 +5364,8 @@ aurora_d3d12_ClearDepthStencilView(D3D12DDI_HCOMMANDLIST hCmd,
 
    if (prev != VK_IMAGE_LAYOUT_UNDEFINED &&
        prev != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-      transition_image(cmd, d->res, prev);
+      transition_image(cmd, ds_res, prev);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
    cmd->has_commands = true;
 }
 
@@ -3653,6 +5405,9 @@ clear_uav_common(struct aurora_d3d12_cmdlist *cmd,
    }
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears_for_res(cmd, res);
+   flush_pending_uav_barrier_for_compute(cmd);
+   cmd->pending_compute_uav_write = true;
 
    if (res->desc.ResourceType == D3D12DDI_RT_BUFFER) {
       aurora_d3d12_log("ClearUAV buf res=%p vkbuf=%p bufsz=%llu d=%p off=%llu sz=%llu "
@@ -3723,6 +5478,8 @@ clear_uav_common(struct aurora_d3d12_cmdlist *cmd,
                                 dev->uav_clear.pipe_buf);
       dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                       dev->uav_clear.layout_buf, 0, 1, &dset, 0, NULL);
+      cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
       dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf,
                                  VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
       dev->vkt->CmdDispatch(cmd->vk_cmd, (pc.elem_count + 63u) / 64u, 1, 1);
@@ -3805,6 +5562,8 @@ clear_uav_common(struct aurora_d3d12_cmdlist *cmd,
    dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
    dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    dev->uav_clear.layout_img, 0, 1, &dset, 0, NULL);
+   cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
 
    D3D12DDI_RECT full_rect = { 0, 0, (LONG)mw, (LONG)mh };
    UINT rc = (NumRects > 0 && pRects) ? NumRects : 1u;
@@ -3883,9 +5642,21 @@ aurora_d3d12_ResourceBarrier(
    if (!cmd || !cmd->vk_cmd || !pBarriers || Count == 0)
       return;
 
-   end_render_pass_if_active(cmd);
+   VkImageMemoryBarrier2 stack_imbs[16];
+   VkImageMemoryBarrier2 *imbs =
+      (Count <= 16u) ? stack_imbs
+                     : (VkImageMemoryBarrier2 *)malloc(Count * sizeof(*imbs));
+   if (!imbs)
+      imbs = stack_imbs;
+   uint32_t imb_cap = (imbs == stack_imbs) ? 16u : Count;
+   uint32_t imb_cnt = 0;
 
+   VkPipelineStageFlags2 mem_src_stage = 0, mem_dst_stage = 0;
+   VkAccessFlags2 mem_src_access = 0, mem_dst_access = 0;
    bool need_mem_barrier = false;
+   bool has_uav_barrier = false;
+   bool has_aliasing_barrier = false;
+
    for (UINT i = 0; i < Count; i++) {
       const D3D12DDIARG_RESOURCE_BARRIER_0022 *b = &pBarriers[i];
       if (b->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
@@ -3893,21 +5664,190 @@ aurora_d3d12_ResourceBarrier(
             continue;
          struct aurora_d3d12_resource *res =
             (struct aurora_d3d12_resource *)b->Transition.hResource.pDrvPrivate;
+         if (res && res->heap) {
+            if (b->Transition.StateAfter != D3D12DDI_RESOURCE_STATE_COPY_DEST)
+               aurora_d3d12_heap_promote_cpu_write(res->heap);
+            if (b->Transition.StateAfter &
+                (D3D12DDI_RESOURCE_STATE_RENDER_TARGET |
+                 D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS |
+                 D3D12DDI_RESOURCE_STATE_DEPTH_WRITE |
+                 D3D12DDI_RESOURCE_STATE_STREAM_OUT |
+                 D3D12DDI_RESOURCE_STATE_COPY_DEST |
+                 D3D12DDI_RESOURCE_STATE_RESOLVE_DEST)) {
+               aurora_d3d12_heap_disable_write_watch(res->heap);
+            }
+         }
          if (res && res->vk_image) {
+            if (cmd->num_pending_clears > 0)
+               flush_pending_clears_for_res(cmd, res);
+            bool is_ds = res_is_ds_vk(res);
+            VkImageLayout ol = d3d12_state_to_vk_layout(
+               b->Transition.StateBefore, is_ds);
+            if (ol == VK_IMAGE_LAYOUT_UNDEFINED)
+               ol = VK_IMAGE_LAYOUT_GENERAL;
             VkImageLayout nl = d3d12_state_to_vk_layout(
-               b->Transition.StateAfter, res_is_ds_vk(res));
-            transition_image(cmd, res, nl);
+               b->Transition.StateAfter, is_ds);
+            if (nl == VK_IMAGE_LAYOUT_UNDEFINED)
+               nl = VK_IMAGE_LAYOUT_GENERAL;
+            bool pure_rar =
+               (ol == nl) &&
+               (nl != VK_IMAGE_LAYOUT_GENERAL) &&
+               d3d12_state_is_read_only(b->Transition.StateBefore) &&
+               d3d12_state_is_read_only(b->Transition.StateAfter);
+            if (pure_rar)
+               continue;
+
+            VkPipelineStageFlags2 ss = 0, ds = 0;
+            VkAccessFlags2 sa = 0, da = 0;
+            d3d12_state_to_vk_stage_access(cmd, b->Transition.StateBefore, true,
+                                           &ss, &sa);
+            d3d12_state_to_vk_stage_access(cmd, b->Transition.StateAfter, false,
+                                           &ds, &da);
+            VkImageAspectFlags aspect = is_ds
+                                           ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : VK_IMAGE_ASPECT_COLOR_BIT;
+            if (res_has_stencil_vk(res))
+               aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+
+            if (imb_cnt == imb_cap) {
+               end_render_pass_if_active(cmd);
+               flush_pending_uav_barrier_all(cmd);
+               VkDependencyInfo dep = {
+                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                  .imageMemoryBarrierCount = imb_cnt,
+                  .pImageMemoryBarriers = imbs,
+               };
+               cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+               imb_cnt = 0;
+            }
+            imbs[imb_cnt++] = (VkImageMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = ss,
+               .srcAccessMask = sa,
+               .dstStageMask = ds,
+               .dstAccessMask = da,
+               .oldLayout = ol,
+               .newLayout = nl,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = res->vk_image,
+               .subresourceRange = {
+                  .aspectMask = aspect,
+                  .baseMipLevel = 0,
+                  .levelCount = VK_REMAINING_MIP_LEVELS,
+                  .baseArrayLayer = 0,
+                  .layerCount = VK_REMAINING_ARRAY_LAYERS,
+               },
+            };
+            res->current_layout = nl;
          } else {
+            /* Buffer transition: skip pure read->read transitions completely. */
+            if (d3d12_state_is_read_only(b->Transition.StateBefore) &&
+                d3d12_state_is_read_only(b->Transition.StateAfter))
+               continue;
+            VkPipelineStageFlags2 ss = 0, ds = 0;
+            VkAccessFlags2 sa = 0, da = 0;
+            d3d12_state_to_vk_stage_access(cmd, b->Transition.StateBefore, true,
+                                           &ss, &sa);
+            d3d12_state_to_vk_stage_access(cmd, b->Transition.StateAfter, false,
+                                           &ds, &da);
+            mem_src_stage |= ss;
+            mem_src_access |= sa;
+            mem_dst_stage |= ds;
+            mem_dst_access |= da;
             need_mem_barrier = true;
          }
+      } else if (b->Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
+         has_uav_barrier = true;
       } else {
+         /* Aliasing or ranged barrier */
+         has_aliasing_barrier = true;
+         mem_src_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         mem_src_access = VK_ACCESS_2_MEMORY_WRITE_BIT;
+         mem_dst_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         mem_dst_access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
          need_mem_barrier = true;
       }
    }
 
-   if (need_mem_barrier)
-      emit_full_memory_barrier(cmd);
-   cmd->has_commands = true;
+   if (has_aliasing_barrier)
+      flush_pending_clears(cmd);
+
+   /* Pure UAV-only barrier call: record lazily so consecutive compute
+    * dispatches emit narrow COMPUTE -> COMPUTE (keeping Borealis's CDM
+    * stream open via AGX_CAP_CDM_PURE_SSBO_WEAK) while later graphics/transfer
+    * work still receives a full src -> consumer barrier. */
+   if (has_uav_barrier && !need_mem_barrier && imb_cnt == 0) {
+      if (cmd->in_render_pass) {
+         end_render_pass_if_active(cmd);
+         cmd->pending_gfx_uav_for_compute = true;
+         cmd->pending_gfx_uav_for_gfx = true;
+      }
+      VkPipelineStageFlags2 uav_src_compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+      if (cmd->qclass != AURORA_QCLASS_COMPUTE && cmd->pending_gfx_uav_for_compute)
+         uav_src_compute |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+      cmd->uav_bar_src_for_compute |= uav_src_compute;
+      if (cmd->qclass != AURORA_QCLASS_COMPUTE) {
+         VkPipelineStageFlags2 uav_src_gfx = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+         if (cmd->pending_gfx_uav_for_gfx)
+            uav_src_gfx |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+         cmd->uav_bar_src_for_gfx |= uav_src_gfx;
+      }
+      if (imbs != stack_imbs)
+         free(imbs);
+      cmd->has_commands = true;
+      return;
+   }
+
+   if (has_uav_barrier) {
+      VkPipelineStageFlags2 uav_src =
+         (cmd->qclass == AURORA_QCLASS_COMPUTE)
+            ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            : (VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+               VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT);
+      mem_src_stage |= uav_src;
+      mem_src_access |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      mem_dst_stage |= uav_src;
+      mem_dst_access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      need_mem_barrier = true;
+   }
+
+   if (imb_cnt > 0 || need_mem_barrier) {
+      end_render_pass_if_active(cmd);
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         mem_src_stage |= cmd->uav_bar_src_for_compute | cmd->uav_bar_src_for_gfx;
+         mem_src_access |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+         mem_dst_stage |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         mem_dst_access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+         need_mem_barrier = true;
+         cmd->uav_bar_src_for_compute = 0;
+         cmd->uav_bar_src_for_gfx = 0;
+      }
+      VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = mem_src_stage,
+         .srcAccessMask = mem_src_access,
+         .dstStageMask = mem_dst_stage,
+         .dstAccessMask = mem_dst_access,
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = need_mem_barrier ? 1u : 0u,
+         .pMemoryBarriers = need_mem_barrier ? &mb : NULL,
+         .imageMemoryBarrierCount = imb_cnt,
+         .pImageMemoryBarriers = imb_cnt ? imbs : NULL,
+      };
+      cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+      if (need_mem_barrier) {
+         retire_pending_uav_writers(cmd, mem_src_stage, mem_src_access,
+                                    mem_dst_stage, mem_dst_access);
+      }
+      cmd->has_commands = true;
+   }
+
+   if (imbs != stack_imbs)
+      free(imbs);
 }
 
 static VOID APIENTRY
@@ -3920,28 +5860,161 @@ aurora_d3d12_Barrier_0094(D3D12DDI_HCOMMANDLIST hCmd,
    if (!cmd || !cmd->vk_cmd || !pBarriers || NumBarriers == 0)
       return;
 
-   end_render_pass_if_active(cmd);
+   VkImageMemoryBarrier2 stack_imbs[16];
+   VkImageMemoryBarrier2 *imbs =
+      (NumBarriers <= 16u) ? stack_imbs
+                           : (VkImageMemoryBarrier2 *)malloc(NumBarriers * sizeof(*imbs));
+   if (!imbs)
+      imbs = stack_imbs;
+   uint32_t imb_cap = (imbs == stack_imbs) ? 16u : NumBarriers;
+   uint32_t imb_cnt = 0;
 
+   VkPipelineStageFlags2 mem_src_stage = 0, mem_dst_stage = 0;
+   VkAccessFlags2 mem_src_access = 0, mem_dst_access = 0;
    bool need_mem_barrier = false;
+
    for (UINT32 i = 0; i < NumBarriers; i++) {
       const D3D12DDIARG_BARRIER_0094 *b = &pBarriers[i];
       if (b->Type == D3D12DDI_BARRIER_TYPE_TEXTURE) {
          struct aurora_d3d12_resource *res =
             (struct aurora_d3d12_resource *)b->TextureBarrier.hResource.pDrvPrivate;
+         VkPipelineStageFlags2 ss = d3d12_barrier_sync_to_vk(cmd, b->TextureBarrier.SyncBefore);
+         VkPipelineStageFlags2 ds = d3d12_barrier_sync_to_vk(cmd, b->TextureBarrier.SyncAfter);
+         VkAccessFlags2 sa = d3d12_barrier_access_to_vk(cmd, b->TextureBarrier.AccessBefore, true);
+         VkAccessFlags2 da = d3d12_barrier_access_to_vk(cmd, b->TextureBarrier.AccessAfter, false);
          if (res && res->vk_image) {
+            if (cmd->num_pending_clears > 0)
+               flush_pending_clears_for_res(cmd, res);
+            bool is_ds = res_is_ds_vk(res);
+            VkImageLayout ol = d3d12_barrier_layout_to_vk(
+               b->TextureBarrier.LayoutBefore, is_ds);
             VkImageLayout nl = d3d12_barrier_layout_to_vk(
-               b->TextureBarrier.LayoutAfter, res_is_ds_vk(res));
-            transition_image(cmd, res, nl);
+               b->TextureBarrier.LayoutAfter, is_ds);
+            if (nl == VK_IMAGE_LAYOUT_UNDEFINED)
+               nl = VK_IMAGE_LAYOUT_GENERAL;
+            if (ol == nl && ol != VK_IMAGE_LAYOUT_UNDEFINED &&
+                nl != VK_IMAGE_LAYOUT_GENERAL &&
+                sa == 0 && (da & AURORA_VK_WRITE_ACCESS_MASK) == 0)
+               continue;
+            VkImageAspectFlags aspect = is_ds
+                                           ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : VK_IMAGE_ASPECT_COLOR_BIT;
+            if (res_has_stencil_vk(res))
+               aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (imb_cnt == imb_cap) {
+               end_render_pass_if_active(cmd);
+               flush_pending_uav_barrier_all(cmd);
+               VkDependencyInfo dep = {
+                  .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                  .imageMemoryBarrierCount = imb_cnt,
+                  .pImageMemoryBarriers = imbs,
+               };
+               cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+               imb_cnt = 0;
+            }
+            imbs[imb_cnt++] = (VkImageMemoryBarrier2){
+               .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+               .srcStageMask = ss,
+               .srcAccessMask = sa,
+               .dstStageMask = ds,
+               .dstAccessMask = da,
+               .oldLayout = ol,
+               .newLayout = nl,
+               .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+               .image = res->vk_image,
+               .subresourceRange = {
+                  .aspectMask = aspect,
+                  .baseMipLevel = 0,
+                  .levelCount = VK_REMAINING_MIP_LEVELS,
+                  .baseArrayLayer = 0,
+                  .layerCount = VK_REMAINING_ARRAY_LAYERS,
+               },
+            };
+            res->current_layout = nl;
          } else {
+            mem_src_stage |= ss;
+            mem_src_access |= sa;
+            mem_dst_stage |= ds;
+            mem_dst_access |= da;
             need_mem_barrier = true;
          }
+      } else if (b->Type == D3D12DDI_BARRIER_TYPE_BUFFER) {
+         struct aurora_d3d12_resource *res =
+            (struct aurora_d3d12_resource *)b->BufferBarrier.hResource.pDrvPrivate;
+         if (res && res->heap) {
+            if (b->BufferBarrier.AccessAfter != D3D12DDI_BARRIER_ACCESS_COPY_DEST &&
+                b->BufferBarrier.AccessAfter != D3D12DDI_BARRIER_ACCESS_NO_ACCESS) {
+               aurora_d3d12_heap_promote_cpu_write(res->heap);
+            }
+            if (b->BufferBarrier.AccessAfter &
+                (D3D12DDI_BARRIER_ACCESS_UNORDERED_ACCESS |
+                 D3D12DDI_BARRIER_ACCESS_STREAM_OUTPUT |
+                 D3D12DDI_BARRIER_ACCESS_COPY_DEST |
+                 D3D12DDI_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE)) {
+               aurora_d3d12_heap_disable_write_watch(res->heap);
+            }
+         }
+         VkPipelineStageFlags2 ss = d3d12_barrier_sync_to_vk(cmd, b->BufferBarrier.SyncBefore);
+         VkPipelineStageFlags2 ds = d3d12_barrier_sync_to_vk(cmd, b->BufferBarrier.SyncAfter);
+         VkAccessFlags2 sa = d3d12_barrier_access_to_vk(cmd, b->BufferBarrier.AccessBefore, true);
+         VkAccessFlags2 da = d3d12_barrier_access_to_vk(cmd, b->BufferBarrier.AccessAfter, false);
+         if (sa == 0 && (da & AURORA_VK_WRITE_ACCESS_MASK) == 0)
+            continue;
+         mem_src_stage |= ss;
+         mem_src_access |= sa;
+         mem_dst_stage |= ds;
+         mem_dst_access |= da;
+         need_mem_barrier = true;
       } else {
+         flush_pending_clears(cmd);
+         VkPipelineStageFlags2 ss = d3d12_barrier_sync_to_vk(cmd, b->GlobalBarrier.SyncBefore);
+         VkPipelineStageFlags2 ds = d3d12_barrier_sync_to_vk(cmd, b->GlobalBarrier.SyncAfter);
+         VkAccessFlags2 sa = d3d12_barrier_access_to_vk(cmd, b->GlobalBarrier.AccessBefore, true);
+         VkAccessFlags2 da = d3d12_barrier_access_to_vk(cmd, b->GlobalBarrier.AccessAfter, false);
+         mem_src_stage |= ss;
+         mem_src_access |= sa;
+         mem_dst_stage |= ds;
+         mem_dst_access |= da;
          need_mem_barrier = true;
       }
    }
-   if (need_mem_barrier)
-      emit_full_memory_barrier(cmd);
-   cmd->has_commands = true;
+
+   if (imb_cnt > 0 || need_mem_barrier) {
+      end_render_pass_if_active(cmd);
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         mem_src_stage |= cmd->uav_bar_src_for_compute | cmd->uav_bar_src_for_gfx;
+         mem_src_access |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+         mem_dst_stage |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+         mem_dst_access |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+         need_mem_barrier = true;
+         cmd->uav_bar_src_for_compute = 0;
+         cmd->uav_bar_src_for_gfx = 0;
+      }
+      VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = mem_src_stage,
+         .srcAccessMask = mem_src_access,
+         .dstStageMask = mem_dst_stage,
+         .dstAccessMask = mem_dst_access,
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = need_mem_barrier ? 1u : 0u,
+         .pMemoryBarriers = need_mem_barrier ? &mb : NULL,
+         .imageMemoryBarrierCount = imb_cnt,
+         .pImageMemoryBarriers = imb_cnt ? imbs : NULL,
+      };
+      cmd->dev->vkt->CmdPipelineBarrier2(cmd->vk_cmd, &dep);
+      if (need_mem_barrier) {
+         retire_pending_uav_writers(cmd, mem_src_stage, mem_src_access,
+                                    mem_dst_stage, mem_dst_access);
+      }
+      cmd->has_commands = true;
+   }
+
+   if (imbs != stack_imbs)
+      free(imbs);
 }
 
 /* =========================================================================
@@ -3964,10 +6037,12 @@ aurora_d3d12_Dispatch(D3D12DDI_HCOMMANDLIST hCmd, UINT X, UINT Y, UINT Z)
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_uav_barrier_for_compute(cmd);
    cmd->dev->vkt->CmdBindPipeline(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                   cmd->pso->vk_pipeline);
    flush_bindings_and_push_constants(cmd, true);
    cmd->dev->vkt->CmdDispatch(cmd->vk_cmd, X, Y, Z);
+   cmd->pending_compute_uav_write = true;
    cmd->has_commands = true;
 }
 
@@ -4094,6 +6169,7 @@ aurora_d3d12_DrawIndexedInstanced(D3D12DDI_HCOMMANDLIST hCmd,
             cmd->dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, remapped_ib, 0,
                                               VK_INDEX_TYPE_UINT32);
             cmd->dev->vkt->CmdSetPrimitiveRestartEnable(cmd->vk_cmd, VK_TRUE);
+            cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
          }
          begin_xfb_if_needed(cmd);
          cmd->dev->vkt->CmdDrawIndexed(cmd->vk_cmd, IndexCountPerInstance,
@@ -4107,6 +6183,7 @@ aurora_d3d12_DrawIndexedInstanced(D3D12DDI_HCOMMANDLIST hCmd,
          cmd->dev->vkt->CmdBindIndexBuffer(cmd->vk_cmd, remapped_ib, 0,
                                            VK_INDEX_TYPE_UINT32);
          cmd->dev->vkt->CmdSetPrimitiveRestartEnable(cmd->vk_cmd, VK_TRUE);
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
       }
       begin_xfb_if_needed(cmd);
       cmd->dev->vkt->CmdDrawIndexed(cmd->vk_cmd, IndexCountPerInstance,
@@ -4227,6 +6304,8 @@ clamp_indirect_args_by_count(struct aurora_d3d12_cmdlist *cmd,
                              dev->uav_clear.pipe_indirect_clamp);
    dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    dev->uav_clear.layout_buf, 0, 1, &dset, 0, NULL);
+   cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
    dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
    dev->vkt->CmdDispatch(cmd->vk_cmd, (max_count + 63u) / 64u, 1, 1);
@@ -4279,12 +6358,15 @@ clear_indirect_modified_state(struct aurora_d3d12_cmdlist *cmd,
             memset(&cmd->vbs[slot], 0, sizeof(cmd->vbs[slot]));
             cmd->vb_mask &= ~(1u << slot);
             cmd->vb_null_mask |= (1u << slot);
+            cmd->vb_dirty_mask |= (1u << slot);
+            cmd->gfx_dirty |= AURORA_GFX_DIRTY_VB;
          }
          break;
       }
       case D3D12DDI_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
          memset(&cmd->ib, 0, sizeof(cmd->ib));
          cmd->has_ib = false;
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
          break;
       default:
          break;
@@ -4472,6 +6554,8 @@ execute_indirect_state_cpu(D3D12DDI_HCOMMANDLIST hCmd,
                   cmd->vb_mask &= ~(1u << slot);
                   cmd->vb_null_mask |= (1u << slot);
                }
+               cmd->vb_dirty_mask |= (1u << slot);
+               cmd->gfx_dirty |= AURORA_GFX_DIRTY_VB;
             }
             pos += 16u;
             break;
@@ -4486,6 +6570,7 @@ execute_indirect_state_cpu(D3D12DDI_HCOMMANDLIST hCmd,
             cmd->ib.SizeInBytes = sz;
             cmd->ib.Format = (DXGI_FORMAT)fmt;
             cmd->has_ib = (loc != 0 && sz != 0);
+            cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
             pos += 16u;
             break;
          }
@@ -4614,10 +6699,118 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       if (execute_indirect_state_cpu(hCmd, cmd, sig, op_type, op_off, MaxCount,
                                      arg_res, arg_off, cnt_res, cnt_off, has_cnt))
          return;
+
+      if ((op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW ||
+           op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) &&
+          cmd->pso && !cmd->pso->is_compute && cmd->pso->vk_pipeline) {
+         struct aurora_d3d12_rootsig *rs =
+            cmd->gfx_rs ? cmd->gfx_rs : cmd->pso->rootsig;
+         const uint32_t op_bytes =
+            (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) ? 20u : 16u;
+         const uint32_t min_rec_bytes = op_off + op_bytes;
+         const uint32_t stride =
+            sig->byte_stride >= min_rec_bytes ? sig->byte_stride : min_rec_bytes;
+
+         struct hk_indirect_state_info info;
+         memset(&info, 0, sizeof(info));
+         bool all_const_only = (rs != NULL);
+         uint32_t pos = 0;
+         for (uint32_t i = 0; i < sig->num_args && all_const_only; i++) {
+            const D3D12DDI_INDIRECT_ARGUMENT_DESC *a = &sig->args[i];
+            if (a->Type == op_type) {
+               pos += op_bytes;
+            } else if (a->Type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_CONSTANT) {
+               uint32_t p = a->Constant.RootParameterIndex;
+               uint32_t dst_off = a->Constant.DestOffsetIn32BitValues;
+               uint32_t n = a->Constant.Num32BitValuesToSet;
+               if (p >= rs->num_params ||
+                   rs->params[p].type != D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS ||
+                   n == 0 ||
+                   info.num_push_copies >= HK_INDIRECT_STATE_MAX_PUSH_COPIES) {
+                  all_const_only = false;
+                  break;
+               }
+               uint32_t dst_byte = (rs->params[p].push_offset_dwords + dst_off) * 4u;
+               uint32_t sz_byte = n * 4u;
+               if (dst_byte + sz_byte > HK_MAX_PUSH_SIZE ||
+                   pos > UINT16_MAX || dst_byte > UINT16_MAX || sz_byte > UINT16_MAX) {
+                  all_const_only = false;
+                  break;
+               }
+               info.push_copies[info.num_push_copies++] =
+                  (struct hk_indirect_push_copy){
+                     .src_off_B = (uint16_t)pos,
+                     .dst_off_B = (uint16_t)dst_byte,
+                     .size_B = (uint16_t)sz_byte,
+                  };
+               pos += sz_byte;
+            } else {
+               all_const_only = false;
+            }
+         }
+
+         if (all_const_only && info.num_push_copies > 0) {
+            uint32_t max_cnt = MaxCount;
+            if (arg_res->vk_buffer_size > arg_off) {
+               uint64_t avail = arg_res->vk_buffer_size - arg_off;
+               uint64_t fit = avail >= min_rec_bytes
+                  ? 1u + (avail - min_rec_bytes) / (uint64_t)stride : 0u;
+               if (fit < max_cnt)
+                  max_cnt = (uint32_t)fit;
+            } else {
+               max_cnt = 0;
+            }
+
+            if (max_cnt == 0) {
+               clear_indirect_modified_state(cmd, sig, false);
+               return;
+            }
+
+            uint32_t vm = 0;
+            if (!cmd_resolve_view_mask(cmd, &vm)) {
+               clear_indirect_modified_state(cmd, sig, false);
+               return;
+            }
+
+            if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+               end_render_pass_if_active(cmd);
+               flush_pending_uav_barrier_all(cmd);
+            }
+            flush_graphics_state(cmd);
+            begin_xfb_if_needed(cmd);
+            info.arg_buffer = arg_res->vk_buffer;
+            info.arg_offset = arg_off;
+            info.count_buffer = has_cnt ? cnt_res->vk_buffer : VK_NULL_HANDLE;
+            info.count_offset = has_cnt ? cnt_off : 0;
+            info.max_draw_count = max_cnt;
+            info.stride = stride;
+            info.draw_op_offset = op_off;
+            info.indexed =
+               (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED);
+            uint32_t fail_line = 0;
+            bool ok = hk_CmdDrawIndirectStateAURORA(cmd->vk_cmd, &info, &fail_line);
+            end_xfb_if_active(cmd);
+            if (ok) {
+               cmd->has_commands = true;
+               clear_indirect_modified_state(cmd, sig, false);
+               return;
+            }
+            static volatile LONG warned_hk_state_fail;
+            if (InterlockedIncrement(&warned_hk_state_fail) <= 8) {
+               aurora_d3d12_log(
+                  "ExecuteIndirect: hk_CmdDrawIndirectStateAURORA refused "
+                  "(line=%u op=%d max=%u stride=%u op_off=%u copies=%u cnt=%u vm=0x%x)",
+                  fail_line, (int)op_type, max_cnt, stride, op_off, info.num_push_copies,
+                  has_cnt ? 1u : 0u, vm);
+            }
+         }
+      }
+
       static volatile LONG warned_gpu_dgc;
       if (InterlockedExchange(&warned_gpu_dgc, 1) == 0)
          aurora_d3d12_log("ExecuteIndirect: GPU-written state-changing indirect "
-                          "buffer not supported without DGC; skipping");
+                          "buffer not supported without DGC; skipping (op=%d args=%u stride=%u)",
+                          (int)op_type, sig->num_args, sig->byte_stride);
       const bool is_compute_op =
          (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
           op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS);
@@ -4630,6 +6823,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       /* Indirect draws feed stream output like direct ones (test_vertex_id). */
       begin_xfb_if_needed(cmd);
@@ -4648,6 +6845,10 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       begin_xfb_if_needed(cmd);
       if (has_cnt && dev->vk_caps.draw_indirect_count) {
@@ -4666,6 +6867,7 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
       if (!cmd->pso || !cmd->pso->is_compute || !cmd->pso->vk_pipeline)
          return;
       end_render_pass_if_active(cmd);
+      flush_pending_uav_barrier_for_compute(cmd);
       /* Vulkan has no DispatchIndirectCount: honor the count buffer by
        * zeroing the commands past it in a copy of the arguments. */
       VkBuffer disp_buf = arg_res->vk_buffer;
@@ -4687,12 +6889,17 @@ aurora_d3d12_ExecuteIndirect(D3D12DDI_HCOMMANDLIST hCmd,
          dev->vkt->CmdDispatchIndirect(cmd->vk_cmd, disp_buf,
                                        disp_off + (uint64_t)i * sig->byte_stride);
       }
+      cmd->pending_compute_uav_write = true;
       cmd->has_commands = true;
    } else if (op_type == D3D12DDI_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH &&
               dev->vk_caps.ext_mesh_shader) {
       uint32_t vm = 0;
       if (!cmd_resolve_view_mask(cmd, &vm))
          return;
+      if (cmd->uav_bar_src_for_compute || cmd->uav_bar_src_for_gfx) {
+         end_render_pass_if_active(cmd);
+         flush_pending_uav_barrier_all(cmd);
+      }
       flush_graphics_state(cmd);
       if (has_cnt && dev->vk_caps.draw_indirect_count) {
          dev->vkt->CmdDrawMeshTasksIndirectCountEXT(
@@ -4725,6 +6932,8 @@ query_reset_before_use(struct aurora_d3d12_cmdlist *cmd,
    if (cmd->in_explicit_render_pass)
       return false;
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
+   flush_pending_uav_barrier_all(cmd);
    cmd->dev->vkt->CmdResetQueryPool(cmd->vk_cmd, qh->vk_pool, Index, 1);
    if (qh->vk_mesh_prims_pool)
       cmd->dev->vkt->CmdResetQueryPool(cmd->vk_cmd, qh->vk_mesh_prims_pool,
@@ -4849,6 +7058,8 @@ collapse_binary_occlusion(struct aurora_d3d12_cmdlist *cmd,
                              dev->uav_clear.pipe_query_binary);
    dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                    dev->uav_clear.layout_buf, 0, 1, &dset, 0, NULL);
+   cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
    dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf,
                               VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
    dev->vkt->CmdDispatch(cmd->vk_cmd, (Count + 63u) / 64u, 1, 1);
@@ -4869,8 +7080,12 @@ aurora_d3d12_ResolveQueryData(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HQUERYHEAP hQ
    if (!cmd || !cmd->vk_cmd || !qh || !qh->vk_pool || !dst || !dst->vk_buffer ||
        Count == 0 || Start >= qh->count || Count > qh->count - Start)
       return;
+   if (dst->heap)
+      aurora_d3d12_heap_disable_write_watch(dst->heap);
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
+   flush_pending_uav_barrier_all(cmd);
 
    VkDeviceSize stride = 8;
    if (Type == D3D12DDI_QUERY_TYPE_PIPELINE_STATISTICS)
@@ -4972,6 +7187,7 @@ aurora_d3d12_SetPredication(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hBuf,
    struct aurora_d3d12_resource *buf =
       (struct aurora_d3d12_resource *)hBuf.pDrvPrivate;
    if (buf && buf->vk_buffer) {
+      flush_pending_uav_barrier_all(cmd);
       struct aurora_d3d12_device *dev = cmd->dev;
       VkBuffer cr_buf = buf->vk_buffer;
       uint64_t cr_off = Off;
@@ -5028,6 +7244,8 @@ aurora_d3d12_SetPredication(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HRESOURCE hBuf,
                                       dev->uav_clear.pipe_query_binary);
             dev->vkt->CmdBindDescriptorSets(cmd->vk_cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
                                             dev->uav_clear.layout_buf, 0, 1, &dset, 0, NULL);
+            cmd->bound_dsets[1].layout = VK_NULL_HANDLE;
+   cmd->bound_dsets[1].set0_pso = NULL;
             dev->vkt->CmdPushConstants(cmd->vk_cmd, dev->uav_clear.layout_buf,
                                        VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             dev->vkt->CmdDispatch(cmd->vk_cmd, 1, 1, 1);
@@ -5069,6 +7287,7 @@ aurora_d3d12_SetSamplePositions_0027(D3D12DDI_HCOMMANDLIST hCmd,
       return;
    if (NumSamplesPerPixel == 0 || NumPixels == 0 || !pSamplePositions) {
       cmd->has_sample_locations = false;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_SAMPLE_LOC;
       return;
    }
    uint32_t total = NumSamplesPerPixel * NumPixels;
@@ -5086,6 +7305,7 @@ aurora_d3d12_SetSamplePositions_0027(D3D12DDI_HCOMMANDLIST hCmd,
       .pSampleLocations = cmd->sample_loc_coords,
    };
    cmd->has_sample_locations = true;
+   cmd->gfx_dirty |= AURORA_GFX_DIRTY_SAMPLE_LOC;
 }
 
 static VOID APIENTRY
@@ -5101,6 +7321,7 @@ aurora_d3d12_WriteBufferImmediate_0032(
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_uav_barrier_all(cmd);
    struct aurora_d3d12_device *dev = cmd->dev;
    for (UINT i = 0; i < Count; i++) {
       uint64_t off = 0;
@@ -5108,6 +7329,8 @@ aurora_d3d12_WriteBufferImmediate_0032(
          aurora_d3d12_find_resource_by_va(dev, pParams[i].Dst, &off);
       if (!res || !res->vk_buffer)
          continue;
+      if (res->heap)
+         aurora_d3d12_heap_disable_write_watch(res->heap);
       if (dev->vk_caps.ext_buffer_marker) {
          D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_0032 mode =
             pModes ? pModes[i] : D3D12DDI_WRITEBUFFERIMMEDIATE_MODE_DEFAULT;
@@ -5139,6 +7362,7 @@ aurora_d3d12_SetViewInstanceMask_0033(D3D12DDI_HCOMMANDLIST hCmd, UINT Mask)
       return;
    }
    cmd->view_instance_mask = Mask & 0xFu;
+   cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE;
 }
 
 static void
@@ -5190,6 +7414,8 @@ aurora_d3d12_BeginRenderPass_0053(
       return;
 
    end_render_pass_if_active(cmd);
+   flush_pending_clears(cmd);
+   flush_pending_uav_barrier_all(cmd);
    cmd->rp_resolve_count = 0;
 
    uint32_t n = NumRenderTargets < AURORA_D3D12_MAX_RTVS
@@ -5199,17 +7425,46 @@ aurora_d3d12_BeginRenderPass_0053(
    VkRenderingAttachmentInfo colors[AURORA_D3D12_MAX_RTVS];
    memset(colors, 0, sizeof(colors));
 
+   AcquireSRWLockShared(&cmd->dev->res_lock);
+   AcquireSRWLockShared(&cmd->dev->desc_lock);
+   for (uint32_t i = 0; i < n; i++) {
+      const struct aurora_d3d12_descriptor *slot =
+         (const struct aurora_d3d12_descriptor *)(uintptr_t)pRTs[i].cpuDescriptor.ptr;
+      if (slot) {
+         cmd->rtvs[i] = *slot;
+         if (slot->view_ref)
+            alloc_retain_view(cmd->alloc, slot->view_ref);
+         if (slot->res_ref)
+            alloc_retain_res_ref(cmd->alloc, slot->res_ref);
+      } else {
+         memset(&cmd->rtvs[i], 0, sizeof(cmd->rtvs[i]));
+      }
+   }
+   cmd->has_dsv = false;
+   if (pDS && pDS->cpuDescriptor.ptr) {
+      const struct aurora_d3d12_descriptor *slot =
+         (const struct aurora_d3d12_descriptor *)(uintptr_t)pDS->cpuDescriptor.ptr;
+      cmd->dsv = *slot;
+      if (slot->view_ref)
+         alloc_retain_view(cmd->alloc, slot->view_ref);
+      if (slot->res_ref)
+         alloc_retain_res_ref(cmd->alloc, slot->res_ref);
+      cmd->has_dsv = true;
+   }
+   ReleaseSRWLockShared(&cmd->dev->desc_lock);
+   cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
+                     AURORA_GFX_DIRTY_DS_MASKS;
+
    for (uint32_t i = 0; i < n; i++) {
       colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-      const struct aurora_d3d12_descriptor *d =
-         (const struct aurora_d3d12_descriptor *)(uintptr_t)pRTs[i].cpuDescriptor.ptr;
-      if (d && d->res && d->vk_image_view) {
-         cmd->rtvs[i] = *d;
-         transition_image(cmd, d->res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-         alloc_retain_view(cmd->alloc, d->view_ref);
+      const struct aurora_d3d12_descriptor *d = &cmd->rtvs[i];
+      struct aurora_d3d12_resource *rt_res =
+         d->res_ref ? aurora_d3d12_res_ref_live(d->res_ref) : NULL;
+      if (rt_res && d->vk_image_view) {
+         transition_image(cmd, rt_res, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
          if (w == 0) {
-            w = mip_dim(d->res->desc.Width, d->mip_slice);
-            h = mip_dim(d->res->desc.Height, d->mip_slice);
+            w = mip_dim(rt_res->desc.Width, d->mip_slice);
+            h = mip_dim(rt_res->desc.Height, d->mip_slice);
             layers = d->array_size ? d->array_size : 1u;
          }
          colors[i].imageView = d->vk_image_view;
@@ -5253,18 +7508,15 @@ aurora_d3d12_BeginRenderPass_0053(
    memset(&d_att, 0, sizeof(d_att));
    memset(&s_att, 0, sizeof(s_att));
    bool bind_d = false, bind_s = false;
-   cmd->has_dsv = false;
-   if (pDS && pDS->cpuDescriptor.ptr) {
-      const struct aurora_d3d12_descriptor *d =
-         (const struct aurora_d3d12_descriptor *)(uintptr_t)pDS->cpuDescriptor.ptr;
-      if (d && d->res && d->vk_image_view) {
-         cmd->dsv = *d;
-         cmd->has_dsv = true;
-         transition_image(cmd, d->res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-         alloc_retain_view(cmd->alloc, d->view_ref);
+   if (cmd->has_dsv) {
+      const struct aurora_d3d12_descriptor *d = &cmd->dsv;
+      struct aurora_d3d12_resource *ds_res =
+         d->res_ref ? aurora_d3d12_res_ref_live(d->res_ref) : NULL;
+      if (ds_res && d->vk_image_view) {
+         transition_image(cmd, ds_res, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
          if (w == 0) {
-            w = mip_dim(d->res->desc.Width, d->mip_slice);
-            h = mip_dim(d->res->desc.Height, d->mip_slice);
+            w = mip_dim(ds_res->desc.Width, d->mip_slice);
+            h = mip_dim(ds_res->desc.Height, d->mip_slice);
             layers = d->array_size ? d->array_size : 1u;
          }
          d_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
@@ -5291,7 +7543,7 @@ aurora_d3d12_BeginRenderPass_0053(
          bind_d = (pDS->DepthBeginningAccess.Type !=
                    D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS);
 
-         if (res_has_stencil_vk(d->res) &&
+         if (res_has_stencil_vk(ds_res) &&
              pDS->StencilBeginningAccess.Type !=
                 D3D12DDI_RENDER_PASS_BEGINNING_ACCESS_TYPE_0053_NO_ACCESS) {
             s_att = d_att;
@@ -5310,6 +7562,8 @@ aurora_d3d12_BeginRenderPass_0053(
                pDS->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil;
             bind_s = true;
          }
+      } else {
+         cmd->has_dsv = false;
       }
    }
 
@@ -5325,6 +7579,7 @@ aurora_d3d12_BeginRenderPass_0053(
       .pStencilAttachment = bind_s ? &s_att : NULL,
    };
    cmd->dev->vkt->CmdBeginRendering(cmd->vk_cmd, &ri);
+   ReleaseSRWLockShared(&cmd->dev->res_lock);
    cmd->in_render_pass = true;
    cmd->in_explicit_render_pass = true;
    cmd->has_commands = true;
@@ -5423,11 +7678,18 @@ aurora_d3d12_Present_0003(D3D12DDI_HCOMMANDLIST hCmd,
          pOut->hSrcAllocation = src->km_alloc;
          if (cmd && cmd->vk_cmd && src->vk_image) {
             end_render_pass_if_active(cmd);
+            flush_pending_clears(cmd);
+            flush_pending_uav_barrier_all(cmd);
             transition_image(cmd, src, VK_IMAGE_LAYOUT_GENERAL);
             cmd->has_commands = true;
+            cmd->is_present_cmd = true;
             pOut->AddedGpuWork = TRUE;
          }
       }
+   }
+   if (!pOut->AddedGpuWork && q) {
+      aurora_d3d12_queue_sync_pending(q);
+      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -5461,11 +7723,18 @@ aurora_d3d12_Present_0028(D3D12DDI_HCOMMANDLIST hCmd,
          pOut->hSrcAllocation = src->km_alloc;
          if (cmd && cmd->vk_cmd && src->vk_image) {
             end_render_pass_if_active(cmd);
+            flush_pending_clears(cmd);
+            flush_pending_uav_barrier_all(cmd);
             transition_image(cmd, src, VK_IMAGE_LAYOUT_GENERAL);
             cmd->has_commands = true;
+            cmd->is_present_cmd = true;
             pOut->AddedGpuWork = TRUE;
          }
       }
+   }
+   if (!pOut->AddedGpuWork && q) {
+      aurora_d3d12_queue_sync_pending(q);
+      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -5505,11 +7774,18 @@ aurora_d3d12_Present_0051(D3D12DDI_HCOMMANDLIST hCmd,
          pOut->BroadcastSrcAllocation[0] = src->km_alloc;
          if (cmd && cmd->vk_cmd && src->vk_image) {
             end_render_pass_if_active(cmd);
+            flush_pending_clears(cmd);
+            flush_pending_uav_barrier_all(cmd);
             transition_image(cmd, src, VK_IMAGE_LAYOUT_GENERAL);
             cmd->has_commands = true;
+            cmd->is_present_cmd = true;
             pOut->AddedGpuWork = TRUE;
          }
       }
+   }
+   if (!pOut->AddedGpuWork && q) {
+      aurora_d3d12_queue_sync_pending(q);
+      InterlockedExchange(&q->has_pending_wddm_wait, 1);
    }
    if (pArgs->hDstResource.pDrvPrivate) {
       struct aurora_d3d12_resource *dst =
@@ -5534,7 +7810,12 @@ aurora_d3d12_SetPipelineState(D3D12DDI_HCOMMANDLIST hCmd,
       push_bundle_op(cmd, &op);
       return;
    }
-   cmd->pso = pso;
+   if (cmd->pso != pso) {
+      cmd->pso = pso;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
+                        AURORA_GFX_DIRTY_DS_MASKS | AURORA_GFX_DIRTY_TOPO |
+                        AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART;
+   }
 }
 
 static VOID APIENTRY
@@ -5775,7 +8056,10 @@ aurora_d3d12_IASetTopology(D3D12DDI_HCOMMANDLIST hCmd,
       push_bundle_op(cmd, &op);
       return;
    }
-   cmd->topology = topo;
+   if (cmd->topology != topo) {
+      cmd->topology = topo;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_TOPO | AURORA_GFX_DIRTY_PRIM_RESTART;
+   }
 }
 
 static VOID APIENTRY
@@ -5785,10 +8069,20 @@ aurora_d3d12_RSSetViewports(D3D12DDI_HCOMMANDLIST hCmd, UINT Count,
    struct aurora_d3d12_cmdlist *cmd =
       (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
    if (!cmd) return;
-   if (!pVPs || Count == 0) { cmd->num_viewports = 0; return; }
+   if (!pVPs || Count == 0) {
+      if (cmd->num_viewports != 0) {
+         cmd->num_viewports = 0;
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_VP;
+      }
+      return;
+   }
    UINT n = Count < AURORA_D3D12_MAX_VIEWPORTS ? Count : AURORA_D3D12_MAX_VIEWPORTS;
-   memcpy(cmd->viewports, pVPs, n * sizeof(*pVPs));
-   cmd->num_viewports = n;
+   if (cmd->num_viewports != n ||
+       memcmp(cmd->viewports, pVPs, n * sizeof(*pVPs)) != 0) {
+      memcpy(cmd->viewports, pVPs, n * sizeof(*pVPs));
+      cmd->num_viewports = n;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_VP;
+   }
 }
 
 static VOID APIENTRY
@@ -5798,10 +8092,20 @@ aurora_d3d12_RSSetScissorRects(D3D12DDI_HCOMMANDLIST hCmd, UINT Count,
    struct aurora_d3d12_cmdlist *cmd =
       (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
    if (!cmd) return;
-   if (!pRects || Count == 0) { cmd->num_scissors = 0; return; }
+   if (!pRects || Count == 0) {
+      if (cmd->num_scissors != 0) {
+         cmd->num_scissors = 0;
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_SCISSOR;
+      }
+      return;
+   }
    UINT n = Count < AURORA_D3D12_MAX_SCISSORS ? Count : AURORA_D3D12_MAX_SCISSORS;
-   memcpy(cmd->scissors, pRects, n * sizeof(*pRects));
-   cmd->num_scissors = n;
+   if (cmd->num_scissors != n ||
+       memcmp(cmd->scissors, pRects, n * sizeof(*pRects)) != 0) {
+      memcpy(cmd->scissors, pRects, n * sizeof(*pRects));
+      cmd->num_scissors = n;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_SCISSOR;
+   }
 }
 
 static VOID APIENTRY
@@ -5817,7 +8121,10 @@ aurora_d3d12_OMSetBlendFactor(D3D12DDI_HCOMMANDLIST hCmd, CONST FLOAT f[4])
       push_bundle_op(cmd, &op);
       return;
    }
-   memcpy(cmd->blend_factor, f, 16);
+   if (memcmp(cmd->blend_factor, f, 16) != 0) {
+      memcpy(cmd->blend_factor, f, 16);
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_BLEND;
+   }
 }
 
 static VOID APIENTRY
@@ -5831,7 +8138,10 @@ aurora_d3d12_OMSetStencilRef(D3D12DDI_HCOMMANDLIST hCmd, UINT ref)
       push_bundle_op(cmd, &op);
       return;
    }
-   cmd->stencil_ref = ref;
+   if (cmd->stencil_ref != ref) {
+      cmd->stencil_ref = ref;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_STENCIL_REF;
+   }
 }
 
 static VOID APIENTRY
@@ -5851,10 +8161,17 @@ aurora_d3d12_IASetIndexBuffer(D3D12DDI_HCOMMANDLIST hCmd,
       return;
    }
    if (pDesc && pDesc->BufferLocation && pDesc->SizeInBytes > 0) {
-      cmd->ib = *pDesc;
-      cmd->has_ib = true;
-   } else {
+      if (!cmd->has_ib ||
+          cmd->ib.BufferLocation != pDesc->BufferLocation ||
+          cmd->ib.SizeInBytes != pDesc->SizeInBytes ||
+          cmd->ib.Format != pDesc->Format) {
+         cmd->ib = *pDesc;
+         cmd->has_ib = true;
+         cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
+      }
+   } else if (cmd->has_ib) {
       cmd->has_ib = false;
+      cmd->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
    }
 }
 
@@ -5881,13 +8198,25 @@ aurora_d3d12_IASetVertexBuffers(D3D12DDI_HCOMMANDLIST hCmd,
 
    for (UINT i = 0; i < NumViews && StartSlot + i < AURORA_D3D12_MAX_VBS; i++) {
       uint32_t s = StartSlot + i;
+      uint32_t bit = 1u << s;
       if (pViews[i].BufferLocation != 0 && pViews[i].SizeInBytes > 0) {
-         cmd->vbs[s] = pViews[i];
-         cmd->vb_mask |= (1u << s);
-         cmd->vb_null_mask &= ~(1u << s);
+         if (!(cmd->vb_mask & bit) ||
+             cmd->vbs[s].BufferLocation != pViews[i].BufferLocation ||
+             cmd->vbs[s].SizeInBytes != pViews[i].SizeInBytes ||
+             cmd->vbs[s].StrideInBytes != pViews[i].StrideInBytes) {
+            cmd->vbs[s] = pViews[i];
+            cmd->vb_mask |= bit;
+            cmd->vb_null_mask &= ~bit;
+            cmd->vb_dirty_mask |= bit;
+            cmd->gfx_dirty |= AURORA_GFX_DIRTY_VB;
+         }
       } else {
-         cmd->vb_mask &= ~(1u << s);
-         cmd->vb_null_mask |= (1u << s);
+         if ((cmd->vb_mask & bit) || !(cmd->vb_null_mask & bit)) {
+            cmd->vb_mask &= ~bit;
+            cmd->vb_null_mask |= bit;
+            cmd->vb_dirty_mask |= bit;
+            cmd->gfx_dirty |= AURORA_GFX_DIRTY_VB;
+         }
       }
    }
 }
@@ -5922,10 +8251,14 @@ aurora_d3d12_OMSetRenderTargets(
       (struct aurora_d3d12_cmdlist *)hCmd.pDrvPrivate;
    if (!cmd) return;
 
-   end_render_pass_if_active(cmd);
-
    UINT n = NumRTVs < AURORA_D3D12_MAX_RTVS ? NumRTVs : AURORA_D3D12_MAX_RTVS;
-   cmd->num_rtvs = n;
+   struct aurora_d3d12_descriptor new_rtvs[AURORA_D3D12_MAX_RTVS];
+   struct aurora_d3d12_descriptor new_dsv;
+   bool new_has_dsv = false;
+   memset(new_rtvs, 0, sizeof(new_rtvs));
+   memset(&new_dsv, 0, sizeof(new_dsv));
+
+   AcquireSRWLockShared(&cmd->dev->desc_lock);
    for (UINT i = 0; i < n; i++) {
       const struct aurora_d3d12_descriptor *src = NULL;
       if (pRTVs) {
@@ -5939,16 +8272,46 @@ aurora_d3d12_OMSetRenderTargets(
             src = (const struct aurora_d3d12_descriptor *)(uintptr_t)pRTVs[i].ptr;
          }
       }
-      if (src) cmd->rtvs[i] = *src;
-      else memset(&cmd->rtvs[i], 0, sizeof(cmd->rtvs[i]));
+      if (src) {
+         new_rtvs[i] = *src;
+         if (src->view_ref)
+            alloc_retain_view(cmd->alloc, src->view_ref);
+         if (src->res_ref)
+            alloc_retain_res_ref(cmd->alloc, src->res_ref);
+      }
    }
-
    if (pDSV && pDSV->ptr) {
-      cmd->dsv = *(const struct aurora_d3d12_descriptor *)(uintptr_t)pDSV->ptr;
-      cmd->has_dsv = true;
-   } else {
-      cmd->has_dsv = false;
+      new_dsv = *(const struct aurora_d3d12_descriptor *)(uintptr_t)pDSV->ptr;
+      if (new_dsv.view_ref)
+         alloc_retain_view(cmd->alloc, new_dsv.view_ref);
+      if (new_dsv.res_ref)
+         alloc_retain_res_ref(cmd->alloc, new_dsv.res_ref);
+      new_has_dsv = true;
    }
+   ReleaseSRWLockShared(&cmd->dev->desc_lock);
+
+   /* Avoid splitting an active TBDR render pass when the application re-binds
+    * the exact same render targets and depth/stencil view. */
+   bool same_targets = (n == cmd->num_rtvs) && (new_has_dsv == cmd->has_dsv);
+   for (UINT i = 0; same_targets && i < n; i++) {
+      if (new_rtvs[i].vk_image_view != cmd->rtvs[i].vk_image_view)
+         same_targets = false;
+   }
+   if (same_targets && new_has_dsv &&
+       new_dsv.vk_image_view != cmd->dsv.vk_image_view)
+      same_targets = false;
+   if (same_targets)
+      return;
+
+   end_render_pass_if_active(cmd);
+
+   cmd->num_rtvs = n;
+   for (UINT i = 0; i < n; i++)
+      cmd->rtvs[i] = new_rtvs[i];
+   cmd->dsv = new_dsv;
+   cmd->has_dsv = new_has_dsv;
+   cmd->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
+                     AURORA_GFX_DIRTY_DS_MASKS;
 }
 
 static VOID APIENTRY
@@ -5983,7 +8346,12 @@ aurora_d3d12_ExecuteBundle(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HCOMMANDLIST hB)
       const struct aurora_d3d12_bundle_op *op = &b->bundle_ops[i];
       switch (op->kind) {
       case AURORA_BOP_SET_PSO:
-         dst->pso = op->pso.pso;
+         if (dst->pso != op->pso.pso) {
+            dst->pso = op->pso.pso;
+            dst->gfx_dirty |= AURORA_GFX_DIRTY_PIPE | AURORA_GFX_DIRTY_DEPTH_BIAS |
+                              AURORA_GFX_DIRTY_DS_MASKS | AURORA_GFX_DIRTY_TOPO |
+                              AURORA_GFX_DIRTY_VB | AURORA_GFX_DIRTY_PRIM_RESTART;
+         }
          break;
       case AURORA_BOP_SET_PSO1:
          aurora_d3d12_rt_set_pso1(dst, op->pso1.so);
@@ -6043,11 +8411,15 @@ aurora_d3d12_ExecuteBundle(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HCOMMANDLIST hB)
          }
          break;
       case AURORA_BOP_IA_SET_TOPO:
-         dst->topology = op->topo.topo;
+         if (dst->topology != op->topo.topo) {
+            dst->topology = op->topo.topo;
+            dst->gfx_dirty |= AURORA_GFX_DIRTY_TOPO | AURORA_GFX_DIRTY_PRIM_RESTART;
+         }
          break;
       case AURORA_BOP_IA_SET_IB:
          dst->has_ib = op->ib.has_ib;
          if (op->ib.has_ib) dst->ib = op->ib.ib;
+         dst->gfx_dirty |= AURORA_GFX_DIRTY_IB | AURORA_GFX_DIRTY_PRIM_RESTART;
          break;
       case AURORA_BOP_IA_SET_VBS:
          if (op->vbs.has_views) {
@@ -6057,9 +8429,11 @@ aurora_d3d12_ExecuteBundle(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HCOMMANDLIST hB)
          break;
       case AURORA_BOP_OM_SET_BLEND:
          memcpy(dst->blend_factor, op->blend.f, 16);
+         dst->gfx_dirty |= AURORA_GFX_DIRTY_BLEND;
          break;
       case AURORA_BOP_OM_SET_STENCIL_REF:
          dst->stencil_ref = op->stencil.ref;
+         dst->gfx_dirty |= AURORA_GFX_DIRTY_STENCIL_REF;
          break;
       case AURORA_BOP_DRAW:
          aurora_d3d12_DrawInstanced(hCmd, op->draw.vc, op->draw.ic,
@@ -6082,6 +8456,7 @@ aurora_d3d12_ExecuteBundle(D3D12DDI_HCOMMANDLIST hCmd, D3D12DDI_HCOMMANDLIST hB)
          break;
       case AURORA_BOP_SET_VIEW_INSTANCE_MASK:
          dst->view_instance_mask = op->view_mask.mask & 0xFu;
+         dst->gfx_dirty |= AURORA_GFX_DIRTY_PIPE;
          break;
       case AURORA_BOP_CLEAR_ROOT_ARGS:
          memset(dst->gfx_roots, 0, sizeof(dst->gfx_roots));

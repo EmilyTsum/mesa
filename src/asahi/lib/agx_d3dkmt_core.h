@@ -199,6 +199,7 @@ struct agx_d3dkmt_allocation_record {
    agx_kmt_handle global_share;
    enum agx_d3dkmt_external_memory_type external_type;
    bool borrowed;
+   bool made_resident;
    /* Validated KMD metadata, never an importer-provided mapping hint. */
    bool cpu_mapping_forbidden;
    bool is_primary;
@@ -266,6 +267,8 @@ bool agx_d3dkmt_pool_release_record(
 #define AGX_D3DKMT_BO_SHAREABLE (1u << 4)
 #define AGX_D3DKMT_BO_READONLY  (1u << 5)
 #define AGX_D3DKMT_BO_SCANOUT_DONOR (1u << 9)
+#define AGX_D3DKMT_BO_NO_CPU_MAP    (1u << 11)
+#define AGX_D3DKMT_BO_EXPLICIT_CPU_SYNC (1u << 12)
 
 /* A drm_asahi_gem_bind_op with the GEM handle already resolved to D3DKMT. */
 struct agx_d3dkmt_bind {
