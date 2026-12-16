@@ -2792,7 +2792,8 @@ hk_dispatch_precomp_m5(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    if (!hk_cmd_publish_ioto_program(cmd, &reservation, program.length))
       return;
    hk_cmd_buffer_retain_bo(cmd, prog->bo);
-   hk_agx3_prepare_cdm_dispatch(cmd, cs, true);
+   hk_agx3_prepare_cdm_dispatch_ex(cmd, cs, true,
+                                   !cmd->state.xfer_global_store_recording);
    hk_ensure_cs_has_space(cmd, cs, 0x2000);
    struct agx3_compute_dispatch_sink sink = {
       .data = (uint8_t *)cs->current,
