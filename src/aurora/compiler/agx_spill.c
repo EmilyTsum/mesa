@@ -634,6 +634,18 @@ can_repeat_collect(const agx_context *ctx, const agx_instr *I)
 }
 
 static bool
+can_repeat_ldcf(const agx_context *ctx, const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_LDCF && ctx->key &&
+          agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+          I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
+          !I->dest[0].memory && I->dest[0].size == AGX_SIZE_32 &&
+          agx_channels(I->dest[0]) == 3 && I->nr_srcs == 1 &&
+          I->src[0].type == AGX_INDEX_IMMEDIATE && I->channels == 1;
+}
+
+static bool
 can_repeat_split(const agx_context *ctx, const agx_instr *I)
 {
    return I->op == AGX_OPCODE_SPLIT && ctx->key &&
@@ -1755,6 +1767,12 @@ is_source_free_repeat_load(struct spill_ctx *ctx, unsigned v, dist_t dist)
       return 0;
 
    const struct spill_block *sb = spill_block(ctx, ctx->block);
+   if ((!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
+       (L->op == AGX_OPCODE_LDCF ||
+        (L->op == AGX_OPCODE_SPLIT && ctx->repeat[L->src[0].value] &&
+         ctx->repeat[L->src[0].value]->op == AGX_OPCODE_LDCF)))
+      return 1;
+
    if ((!sb->in_loop || dist >= AGX_SPILL_LOOP_EXIT_PENALTY) &&
        L->op != AGX_OPCODE_DEVICE_LOAD && L->op != AGX_OPCODE_COLLECT &&
        is_remat_alu_tree(ctx, v))
@@ -5233,6 +5251,30 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    BITSET_WORD *preloaded =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
 
+   /* On AGX3B, the first fragment-input instruction carries the entry marker
+    * (f63/f48). If the entry block already has a non-LDCF fragment input, every
+    * LDCF can safely be repeated on demand; otherwise pin the first LDCF in the
+    * entry block so the entry marker remains unconditional. */
+   const agx_instr *pinned_entry_ldcf = NULL;
+   if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble && ctx->key &&
+       agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      bool has_entry_non_ldcf_input = false;
+      const agx_instr *first_entry_ldcf = NULL;
+      agx_foreach_instr_in_block(agx_start_block(ctx), I) {
+         if (I->op == AGX_OPCODE_ITER || I->op == AGX_OPCODE_ITERPROJ ||
+             I->op == AGX_OPCODE_INTERP_AGX3 ||
+             I->op == AGX_OPCODE_RHW_INTERP_AGX3 ||
+             I->op == AGX_OPCODE_ITRCOORDS_AGX3) {
+            has_entry_non_ldcf_input = true;
+            break;
+         }
+         if (!first_entry_ldcf && can_repeat_ldcf(ctx, I))
+            first_entry_ldcf = I;
+      }
+      if (!has_entry_non_ldcf_input)
+         pinned_entry_ldcf = first_entry_ldcf;
+   }
+
    agx_foreach_instr_global(ctx, I) {
       if (I->op == AGX_OPCODE_PRELOAD && I->dest[0].type == AGX_INDEX_NORMAL) {
          BITSET_SET(preloaded, I->dest[0].value);
@@ -5272,7 +5314,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.
        */
-      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
+      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) ||
+          can_repeat_collect(ctx, I) ||
+          (I != pinned_entry_ldcf && can_repeat_ldcf(ctx, I))) {
          repeat[I->dest[0].value] = I;
       } else if (can_repeat_split(ctx, I)) {
          const bool is_load_split =
@@ -5463,7 +5507,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
       (!remat_only || allow_remat_only_repeat) &&
       (ctx->stage != MESA_SHADER_VERTEX || ctx->has_preamble) &&
-      (!ctx->sampled_cap_applied || !has_loop);
+      (!ctx->sampled_cap_applied || ctx->agx3b_heavy_tex_cap || !has_loop);
 
    agx_foreach_block(ctx, block) {
       bool use_hdr_keep = false;

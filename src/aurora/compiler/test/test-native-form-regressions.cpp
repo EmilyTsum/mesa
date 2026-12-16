@@ -9303,7 +9303,8 @@ TEST(NativeForms, G16CapturedBlend)
    agx_shader_part part={};
    ASSERT_TRUE(agx_compile_shader_nir(b.shader,&key,&part));
    EXPECT_EQ(part.info.stats.instrs, 22u);
-   EXPECT_EQ(part.info.binary_size, 170u);
+   /* Compact 4-byte f32fma ep0/ep1 encodings save 8 bytes across the 4 blend FMAs. */
+   EXPECT_EQ(part.info.binary_size, 162u);
    fprintf(stderr,"G16 CAPTURED: instructions=%u bytes=%u gprs=%u spills=%u\n",
       part.info.stats.instrs,part.info.binary_size,part.info.nr_gprs,part.info.stats.spills);
    free(part.binary);

@@ -117,8 +117,13 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * reads it. nir_opt_varyings marks the fixed-function-only case with
     * no_varying; emitting both stores there disagrees with Apple's native UVS
     * layout and overstates the VertexProgramVariant output size. */
+   const bool clip_no_varying =
+      (sem.location == VARYING_SLOT_CLIP_DIST0 ||
+       sem.location == VARYING_SLOT_CLIP_DIST1) &&
+      sem.no_varying && b->shader->info.cull_distance_array_size == 0;
    if ((sem.location != VARYING_SLOT_LAYER || ctx->layer_as_varying) &&
-       (sem.location != VARYING_SLOT_VIEWPORT || !sem.no_varying))
+       (sem.location != VARYING_SLOT_VIEWPORT || !sem.no_varying) &&
+       !clip_no_varying)
       nir_store_uvs_agx(b, value, index);
 
    /* Insert clip distance sysval writes, and gather layer/viewport writes so we
@@ -227,6 +232,10 @@ gather_components(nir_builder *b, nir_intrinsic_instr *intr, void *data)
     * next shader. In that case only the packed layer/viewport scalar below is
     * allocated; it is not also a user varying. */
    if (sem.location == VARYING_SLOT_VIEWPORT && sem.no_varying)
+      return false;
+   if ((sem.location == VARYING_SLOT_CLIP_DIST0 ||
+        sem.location == VARYING_SLOT_CLIP_DIST1) &&
+       sem.no_varying && b->shader->info.cull_distance_array_size == 0)
       return false;
 
    if (nir_src_is_const(intr->src[1])) {

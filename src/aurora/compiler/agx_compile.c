@@ -15396,6 +15396,304 @@ agx_nir_fuse_all_imul_adds(nir_shader *nir)
    return progress;
 }
 
+static bool
+agx_nir_is_uniform_broadcast_safe_instr(nir_instr *instr, bool m5)
+{
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->def.divergent)
+         return false;
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+         if (alu->src[i].src.ssa->divergent)
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_tex: {
+      /* On M5 (no_textures=true in preamble), hoisting tex out of lid==0 would
+       * execute the texture op on every thread instead of the preamble. */
+      if (m5)
+         return false;
+      nir_tex_instr *tex = nir_instr_as_tex(instr);
+      if (tex->def.divergent)
+         return false;
+      if (tex->op != nir_texop_txf && tex->op != nir_texop_txl &&
+          tex->op != nir_texop_txs && tex->op != nir_texop_query_levels &&
+          tex->op != nir_texop_texture_samples)
+         return false;
+      for (unsigned i = 0; i < tex->num_srcs; i++) {
+         if (tex->src[i].src.ssa->divergent)
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_store_shared ||
+          intr->intrinsic == nir_intrinsic_load_shared)
+         return true;
+      if (!nir_intrinsic_infos[intr->intrinsic].has_dest ||
+          intr->def.divergent)
+         return false;
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs; i++) {
+         if (intr->src[i].ssa->divergent)
+            return false;
+      }
+      switch (intr->intrinsic) {
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_push_constant:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_workgroup_size:
+      case nir_intrinsic_load_descriptor_set_agx:
+      case nir_intrinsic_bindless_image_agx:
+      case nir_intrinsic_bindless_sampler_agx:
+      case nir_intrinsic_as_uniform:
+      case nir_intrinsic_convert_alu_types:
+      case nir_intrinsic_load_ubo:
+      case nir_intrinsic_load_global_constant:
+      case nir_intrinsic_load_constant_agx:
+         return true;
+      default:
+         return false;
+      }
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+agx_nir_is_lane0_cond(nir_def *cond, const nir_shader *nir)
+{
+   nir_scalar s = nir_scalar_resolved(cond, 0);
+   if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ieq)
+      return false;
+   nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+   nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+   if (nir_scalar_is_const(a) && !nir_scalar_is_const(b)) {
+      nir_scalar tmp = a;
+      a = b;
+      b = tmp;
+   }
+   if (!nir_scalar_is_const(b) || nir_scalar_as_uint(b) != 0)
+      return false;
+   nir_intrinsic_instr *intr = nir_def_as_intrinsic_or_null(a.def);
+   if (!intr)
+      return false;
+   if (intr->intrinsic == nir_intrinsic_load_local_invocation_index)
+      return true;
+   if (intr->intrinsic == nir_intrinsic_load_local_invocation_id && a.comp == 0 &&
+       !nir->info.workgroup_size_variable &&
+       nir->info.workgroup_size[1] == 1 && nir->info.workgroup_size[2] == 1)
+      return true;
+   return false;
+}
+
+/* Promote `if (gl_LocalInvocationIndex == 0) { shared_var = uniform_expr; ... }
+ * barrier(); use(shared_var);` when the entire shared memory usage of a compute
+ * shader is a workgroup-uniform broadcast of up to 16 32-bit words (64 bytes).
+ * Hoisting the uniform expressions unconditionally lets agx_nir_opt_preamble
+ * compute them once per dispatch and eliminates the workgroup barrier and
+ * shared memory allocation. */
+static bool
+agx_nir_opt_uniform_shared_broadcast(nir_shader *nir, bool m5)
+{
+   if (nir->info.stage != MESA_SHADER_COMPUTE || nir->info.shared_size == 0 ||
+       nir->info.shared_size > 64 || nir->info.internal)
+      return false;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return false;
+
+   nir_if *target_if = NULL;
+   nir_block *then_blk = NULL;
+   nir_intrinsic_instr *bar_intr = NULL;
+   unsigned total_shared_stores = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_shared) {
+            total_shared_stores++;
+            if (!then_blk)
+               then_blk = block;
+            else if (then_blk != block)
+               return false;
+         } else if (intr->intrinsic == nir_intrinsic_shared_atomic ||
+                    intr->intrinsic == nir_intrinsic_shared_atomic_swap) {
+            return false;
+         }
+      }
+   }
+
+   if (total_shared_stores == 0 || total_shared_stores > 16 || !then_blk)
+      return false;
+
+   if (!then_blk->cf_node.parent ||
+       then_blk->cf_node.parent->type != nir_cf_node_if)
+      return false;
+   target_if = nir_cf_node_as_if(then_blk->cf_node.parent);
+   if (target_if->cf_node.parent != &impl->cf_node ||
+       !nir_cf_list_is_empty_block(&target_if->else_list) ||
+       !exec_list_is_singular(&target_if->then_list) ||
+       nir_if_first_then_block(target_if) != then_blk)
+      return false;
+
+   if (!agx_nir_is_lane0_cond(target_if->condition.ssa, nir))
+      return false;
+
+   /* Dry-run verify every instruction in then_blk and track which 32-bit shared
+    * words are written before any read. */
+   bool word_written[16] = {false};
+   nir_foreach_instr(instr, then_blk) {
+      if (!agx_nir_is_uniform_broadcast_safe_instr(instr, m5))
+         return false;
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_store_shared) {
+         if (!nir_src_is_const(intr->src[1]) ||
+             intr->src[0].ssa->bit_size != 32)
+            return false;
+         unsigned ncomp = intr->src[0].ssa->num_components;
+         unsigned wrmask = nir_intrinsic_write_mask(intr);
+         if (wrmask != BITFIELD_MASK(ncomp) || ncomp > 4)
+            return false;
+         uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
+                        nir_src_as_uint(intr->src[1]);
+         if ((off & 3u) != 0 || (off / 4u) + ncomp > 16u)
+            return false;
+         for (unsigned c = 0; c < ncomp; c++)
+            word_written[off / 4u + c] = true;
+      } else if (intr->intrinsic == nir_intrinsic_load_shared) {
+         if (!nir_src_is_const(intr->src[0]) || intr->def.bit_size != 32)
+            return false;
+         unsigned ncomp = intr->def.num_components;
+         uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
+                        nir_src_as_uint(intr->src[0]);
+         if ((off & 3u) != 0 || ncomp > 4 || (off / 4u) + ncomp > 16u)
+            return false;
+         for (unsigned c = 0; c < ncomp; c++) {
+            if (!word_written[off / 4u + c])
+               return false;
+         }
+      }
+   }
+
+   nir_cf_node *next_node = nir_cf_node_next(&target_if->cf_node);
+   if (!next_node || next_node->type != nir_cf_node_block)
+      return false;
+   nir_block *after_blk = nir_cf_node_as_block(next_node);
+   nir_foreach_instr(instr, after_blk) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_shared)
+         return false;
+      if (intr->intrinsic == nir_intrinsic_barrier &&
+          nir_intrinsic_execution_scope(intr) >= SCOPE_WORKGROUP &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_mem_shared)) {
+         bar_intr = intr;
+         break;
+      }
+   }
+   if (!bar_intr)
+      return false;
+
+   bool seen_bar = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr == &bar_intr->instr) {
+            seen_bar = true;
+            continue;
+         }
+         if (block == then_blk)
+            continue;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_shared)
+            continue;
+         if (!seen_bar || !nir_src_is_const(intr->src[0]) ||
+             intr->def.bit_size != 32)
+            return false;
+         unsigned ncomp = intr->def.num_components;
+         uint64_t ld_off = (uint64_t)nir_intrinsic_base(intr) +
+                           nir_src_as_uint(intr->src[0]);
+         if ((ld_off & 3u) != 0 || ncomp > 4 || (ld_off / 4u) + ncomp > 16u)
+            return false;
+         for (unsigned c = 0; c < ncomp; c++) {
+            if (!word_written[ld_off / 4u + c])
+               return false;
+         }
+      }
+   }
+
+   nir_def *words[16] = {NULL};
+   nir_block *before_blk =
+      nir_cf_node_as_block(nir_cf_node_prev(&target_if->cf_node));
+   nir_builder b = nir_builder_at(nir_after_block(before_blk));
+
+   nir_foreach_instr_safe(instr, then_blk) {
+      if (instr->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_store_shared) {
+            uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
+                           nir_src_as_uint(intr->src[1]);
+            unsigned ncomp = intr->src[0].ssa->num_components;
+            b.cursor = nir_after_block(before_blk);
+            for (unsigned c = 0; c < ncomp; c++)
+               words[off / 4u + c] = nir_channel(&b, intr->src[0].ssa, c);
+            nir_instr_remove(instr);
+            continue;
+         } else if (intr->intrinsic == nir_intrinsic_load_shared) {
+            uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
+                           nir_src_as_uint(intr->src[0]);
+            unsigned ncomp = intr->def.num_components;
+            b.cursor = nir_after_block(before_blk);
+            nir_def *rep = ncomp == 1 ? words[off / 4u]
+                                      : nir_vec(&b, &words[off / 4u], ncomp);
+            nir_def_replace(&intr->def, rep);
+            continue;
+         }
+      }
+      nir_instr_move(nir_after_block(before_blk), instr);
+   }
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_shared) {
+            uint64_t off = (uint64_t)nir_intrinsic_base(intr) +
+                           nir_src_as_uint(intr->src[0]);
+            unsigned ncomp = intr->def.num_components;
+            b.cursor = nir_before_instr(instr);
+            nir_def *rep = ncomp == 1 ? words[off / 4u]
+                                      : nir_vec(&b, &words[off / 4u], ncomp);
+            nir_def_replace(&intr->def, rep);
+         }
+      }
+   }
+
+   if (nir_intrinsic_memory_modes(bar_intr) == nir_var_mem_shared)
+      nir_instr_remove(&bar_intr->instr);
+
+   nir_cf_node_remove(&target_if->cf_node);
+   nir->info.shared_size = 0;
+   nir_progress(true, impl, nir_metadata_none);
+   return true;
+}
+
 static void
 agx_run_pre_unroll_nir(nir_shader *nir, bool byte_indices, bool m5,
                        bool g18_scans, bool *shared_sort_opt_out)
@@ -16106,6 +16404,16 @@ pre_preamble:
    }
 
    if (preamble_size && agx_preamble_allowed(nir)) {
+      if (nir->info.stage == MESA_SHADER_COMPUTE && nir->info.shared_size > 0) {
+         nir_divergence_analysis(nir);
+         bool promoted_shared = false;
+         NIR_PASS(promoted_shared, nir, agx_nir_opt_uniform_shared_broadcast, m5);
+         if (promoted_shared) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_dce);
+            nir_divergence_analysis(nir);
+         }
+      }
       /* AGX3 (byte_indices: the AGX3B encoding) has no texture/sampler
        * state-store encoding: its descriptor lowering uses immediate native
        * state slots, so a bindless handle hoisted into the image/sampler
@@ -26004,7 +26312,8 @@ agx_m5_sampled_sched_better(const struct agx_shader_info *base,
    const unsigned air_slack = MAX2(8u, base->stats.instrs / 32);
    const unsigned native_slack = MAX2(8u, base->stats.native / 32);
    const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8);
-   const unsigned cf_drain_slack = improved_spills ? 1u : 0u;
+   const unsigned cf_drain_slack =
+      (base_spills >= cand_spills + 16u) ? 2u : (improved_spills ? 1u : 0u);
 
    if (cand->stats.instrs > base->stats.instrs + air_slack ||
        cand->stats.native > base->stats.native + native_slack ||
@@ -26785,7 +27094,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       (agx3b_in_register_cliff_band(out->nr_gprs) ||
        agx3b_should_try_cliff_rescue(out));
    const bool retry_unhoist_spill =
-      try_unhoisted && can_retry && (agx3b_main || g18g_main) &&
+      try_unhoisted && can_retry &&
+      (agx3b_main || g18g_main || (m5_main && m5_fragment)) &&
       (agx_spill_ops(&out->stats) != 0 || agx_effective_scratch_B(out) != 0);
    if ((try_unhoisted && !compiled) || check_compute_hoist ||
        check_m5_fs_hoist || check_agx3b_cliff_hoist || retry_unhoist_spill) {
@@ -27230,7 +27540,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool compute_spill_remat =
          step == 0 && m5_compute && spilling;
       const bool agx3b_gfx_spill_remat =
-         step == 0 && agx3b_main && (m5_fragment || m5_vertex) && spilling;
+         step == 0 && (agx3b_main || (m5_main && m5_fragment)) &&
+         (m5_fragment || m5_vertex) && spilling;
       if (spilling && !compute_spill_remat && !agx3b_gfx_spill_remat &&
           !m5_rt_fixed_frame_remat)
          break;
@@ -27318,6 +27629,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           compute_spill_remat && !g18g_main &&
              selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
           true, false, false, false},
+         {0, true,
+          compute_spill_remat && hoist_window != 0 && agx3b_main &&
+             selected_sched_mode != AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+          true, true, false, false},
          {0, true, agx3b_gfx_spill_remat, false, false, false, false},
          {0, true, agx3b_gfx_spill_remat && hoist_window != 0, false, true, false, true},
          {0, true,
@@ -29054,6 +29369,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        * no shared store, so this holds for every chip. */
       if (nir->info.shared_size) {
          NIR_PASS(_, nir, agx_nir_opt_shared_phase_cse);
+         NIR_PASS(_, nir, agx_nir_opt_shared_readonly_suffix);
 
          /* Take aligned constant displacements out of AGX2 shared addresses
           * while loop structure is still visible, so stencil taps such as
@@ -29154,6 +29470,63 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
         !key->secondary)) {
       NIR_PASS(_, nir, agx_nir_narrow_single_subgroup_barriers);
       NIR_PASS(_, nir, agx_nir_narrow_subgroup0_barriers);
+      /* Merge back-to-back barriers in the same basic block separated only by
+       * pure register/ALU/const/preamble/invocation-ID instructions when the
+       * second barrier is fully subsumed by the first. Never skip across any
+       * memory read/write or side-effecting intrinsic. */
+      nir_foreach_function_impl(bimpl, nir) {
+         bool bprog = false;
+         nir_foreach_block(bblock, bimpl) {
+            nir_intrinsic_instr *prev_bar = NULL;
+            nir_foreach_instr_safe(binstr, bblock) {
+               if (binstr->type == nir_instr_type_alu ||
+                   binstr->type == nir_instr_type_load_const ||
+                   binstr->type == nir_instr_type_undef ||
+                   binstr->type == nir_instr_type_phi) {
+                  continue;
+               }
+               if (binstr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *bi = nir_instr_as_intrinsic(binstr);
+                  if (bi->intrinsic == nir_intrinsic_barrier) {
+                     if (prev_bar &&
+                         nir_intrinsic_execution_scope(bi) <=
+                            nir_intrinsic_execution_scope(prev_bar) &&
+                         nir_intrinsic_memory_scope(bi) <=
+                            nir_intrinsic_memory_scope(prev_bar) &&
+                         (nir_intrinsic_memory_modes(bi) &
+                          ~nir_intrinsic_memory_modes(prev_bar)) == 0 &&
+                         (nir_intrinsic_memory_semantics(bi) &
+                          ~nir_intrinsic_memory_semantics(prev_bar)) == 0) {
+                        nir_instr_remove(binstr);
+                        bprog = true;
+                        continue;
+                     }
+                     prev_bar = bi;
+                     continue;
+                  }
+                  switch (bi->intrinsic) {
+                  case nir_intrinsic_load_preamble:
+                  case nir_intrinsic_load_local_invocation_id:
+                  case nir_intrinsic_load_local_invocation_index:
+                  case nir_intrinsic_load_workgroup_id:
+                  case nir_intrinsic_load_global_invocation_id:
+                  case nir_intrinsic_load_num_workgroups:
+                  case nir_intrinsic_load_workgroup_size:
+                  case nir_intrinsic_load_subgroup_invocation:
+                  case nir_intrinsic_load_subgroup_id:
+                  case nir_intrinsic_as_uniform:
+                  case nir_intrinsic_convert_alu_types:
+                     continue;
+                  default:
+                     break;
+                  }
+               }
+               prev_bar = NULL;
+            }
+         }
+         if (bprog)
+            nir_progress(true, bimpl, nir_metadata_control_flow);
+      }
    }
 
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
@@ -29164,6 +29537,166 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    if (uses_scs && agx_nir_dce_unused_scs_loads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
+   }
+
+   /* Sink flat fragment coefficient loads (load_coefficients_agx with
+    * INTERP_MODE_FLAT and constant offset) to the lowest common dominator of
+    * their uses without entering deeper loops. Flat varyings are per-primitive
+    * constants (never require quad derivatives), and sinking dozens of hoisted
+    * entry-block coefficient loads drastically shrinks live ranges before RA
+    * and spilling across all AGX generations. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       !key->secondary && !nir->info.fs.uses_fbfetch_output) {
+      bool any_cf_sunk = false;
+      nir_foreach_function_with_impl(cfunc, cimpl, nir) {
+         if (cfunc->is_preamble)
+            continue;
+         nir_metadata_require(cimpl, nir_metadata_dominance |
+                                        nir_metadata_dominance_lca |
+                                        nir_metadata_block_index);
+         nir_index_instrs(cimpl);
+         nir_block *start_blk = nir_start_block(cimpl);
+
+         /* AGX3 requires at least one unconditional fragment-input instruction
+          * in the entry block to carry the entry marker. If start_blk already
+          * has a non-flat fragment input, every flat LDCF can sink freely;
+          * otherwise pin the first flat LDCF in start_blk. */
+         bool has_non_flat_entry_input = false;
+         nir_intrinsic_instr *pinned_flat = NULL;
+         nir_foreach_instr(ci, start_blk) {
+            if (ci->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ci);
+            if (intr->intrinsic == nir_intrinsic_load_interpolated_input ||
+                intr->intrinsic == nir_intrinsic_load_frag_coord ||
+                intr->intrinsic == nir_intrinsic_load_sample_pos ||
+                intr->intrinsic == nir_intrinsic_load_barycentric_pixel ||
+                intr->intrinsic == nir_intrinsic_load_barycentric_centroid ||
+                intr->intrinsic == nir_intrinsic_load_barycentric_sample ||
+                intr->intrinsic == nir_intrinsic_load_barycentric_at_sample ||
+                intr->intrinsic == nir_intrinsic_load_barycentric_at_offset ||
+                intr->intrinsic == nir_intrinsic_load_input) {
+               has_non_flat_entry_input = true;
+               break;
+            }
+            if (intr->intrinsic == nir_intrinsic_load_coefficients_agx) {
+               if (nir_intrinsic_interp_mode(intr) != INTERP_MODE_FLAT) {
+                  has_non_flat_entry_input = true;
+                  break;
+               }
+               if (!pinned_flat)
+                  pinned_flat = intr;
+            }
+         }
+         if (has_non_flat_entry_input)
+            pinned_flat = NULL;
+
+         struct util_dynarray cands;
+         util_dynarray_init(&cands, NULL);
+         nir_foreach_block(blk, cimpl) {
+            if (nir_block_is_unreachable(blk))
+               continue;
+            nir_foreach_instr(ci, blk) {
+               if (ci->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ci);
+               if (intr->intrinsic != nir_intrinsic_load_coefficients_agx ||
+                   intr == pinned_flat ||
+                   nir_intrinsic_interp_mode(intr) != INTERP_MODE_FLAT ||
+                   !nir_src_is_const(intr->src[0]) ||
+                   list_is_empty(&intr->def.uses))
+                  continue;
+               util_dynarray_append(&cands, intr);
+            }
+         }
+
+         bool cprog = false;
+         util_dynarray_foreach(&cands, nir_intrinsic_instr *, cand_ptr) {
+            nir_intrinsic_instr *intr = *cand_ptr;
+            nir_block *def_blk = intr->instr.block;
+            nir_block *lcd = NULL;
+            nir_foreach_use_including_if(use, &intr->def) {
+               nir_block *ublk = NULL;
+               if (nir_src_is_if(use)) {
+                  nir_cf_node *prev =
+                     nir_cf_node_prev(&nir_src_use_if(use)->cf_node);
+                  ublk = nir_cf_node_as_block(prev);
+               } else {
+                  nir_instr *ui = nir_src_use_instr(use);
+                  if (ui->type == nir_instr_type_phi) {
+                     nir_phi_instr *phi = nir_instr_as_phi(ui);
+                     nir_foreach_phi_src(ps, phi) {
+                        if (&ps->src == use) {
+                           ublk = ps->pred;
+                           break;
+                        }
+                     }
+                  } else {
+                     ublk = ui->block;
+                  }
+               }
+               if (!ublk || nir_block_is_unreachable(ublk)) {
+                  lcd = NULL;
+                  break;
+               }
+               lcd = lcd ? nir_dominance_lca(lcd, ublk) : ublk;
+            }
+            if (!lcd || !nir_block_dominates(def_blk, lcd))
+               continue;
+
+            unsigned def_ld = 0;
+            for (nir_cf_node *p = def_blk->cf_node.parent; p; p = p->parent)
+               if (p->type == nir_cf_node_loop)
+                  def_ld++;
+            while (lcd && lcd != def_blk) {
+               unsigned lcd_ld = 0;
+               for (nir_cf_node *p = lcd->cf_node.parent; p; p = p->parent)
+                  if (p->type == nir_cf_node_loop)
+                     lcd_ld++;
+               if (lcd_ld <= def_ld)
+                  break;
+               lcd = lcd->imm_dom;
+            }
+            if (!lcd || !nir_block_dominates(def_blk, lcd))
+               continue;
+
+            nir_instr *earliest_use = NULL;
+            nir_foreach_use(use, &intr->def) {
+               nir_instr *ui = nir_src_use_instr(use);
+               if (ui->type == nir_instr_type_phi || ui->block != lcd)
+                  continue;
+               if (!earliest_use || ui->index < earliest_use->index)
+                  earliest_use = ui;
+            }
+
+            if (earliest_use) {
+               if (lcd == def_blk &&
+                   (earliest_use->index <= intr->instr.index ||
+                    nir_instr_next(&intr->instr) == earliest_use))
+                  continue;
+               nir_instr_move(nir_before_instr(earliest_use), &intr->instr);
+               cprog = true;
+            } else {
+               nir_cursor cur = nir_after_block_before_jump(lcd);
+               if (lcd == def_blk) {
+                  nir_instr *last = nir_block_last_instr(lcd);
+                  if (last && last->type == nir_instr_type_jump)
+                     last = nir_instr_prev(last);
+                  if (last == &intr->instr)
+                     continue;
+               }
+               nir_instr_move(cur, &intr->instr);
+               cprog = true;
+            }
+         }
+         util_dynarray_fini(&cands);
+         if (cprog) {
+            nir_progress(true, cimpl, nir_metadata_control_flow);
+            any_cf_sunk = true;
+         }
+      }
+      if (any_cf_sunk)
+         nir_divergence_analysis(nir);
    }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))

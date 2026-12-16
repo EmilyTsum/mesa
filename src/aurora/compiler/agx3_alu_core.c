@@ -1009,16 +1009,17 @@ agx3_alu_fadd_abs_negzero(enum agx_isa_encoding enc, uint16_t dest,
    return false;
 }
 
-bool
-agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
-                     uint16_t dest, const uint16_t src[3],
-                     const enum agx3_alu_hint hints[3], uint16_t wait_mask,
-                     uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+static bool
+agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
+                            uint16_t dest, const uint16_t src_in[3],
+                            const enum agx3_alu_hint hints_in[3],
+                            bool dest_cache, uint16_t wait_mask,
+                            uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const unsigned column = enc == AGX_ISA_ENCODING_AGX3C ? 1 : 0;
    const uint16_t slots = enc == AGX_ISA_ENCODING_AGX3C ? 0xff : 0x3f;
    if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
-       !src || !hints || !out || !len ||
+       !src_in || !hints_in || !out || !len ||
        (op != AGX3_ALU_FADD && op != AGX3_ALU_FMUL && op != AGX3_ALU_FMA) ||
        (wait_mask & ~slots))
       return false;
@@ -1029,9 +1030,25 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
    if (dest >= limit || (dest & 1))
       return false;
    for (unsigned i = 0; i < count; ++i)
-      if (src[i] >= limit || (src[i] & 1) ||
-          (unsigned)hints[i] > AGX3_ALU_HINT_CACHE)
+      if (src_in[i] >= limit || (src_in[i] & 1) ||
+          (unsigned)hints_in[i] > AGX3_ALU_HINT_CACHE)
          return false;
+
+   uint16_t src[3] = {src_in[0], src_in[1], count == 3 ? src_in[2] : 0};
+   enum agx3_alu_hint hints[3] = {
+      hints_in[0], hints_in[1], count == 3 ? hints_in[2] : AGX3_ALU_HINT_NONE,
+   };
+   /* f32fma ep1 (4 bytes) requires dest == f35 (src[0]) with discard.
+    * Commute src[0] <-> src[1] when src[1] is the discarded accumulator. */
+   if (op == AGX3_ALU_FMA && wait_mask == 0 && dest == src[1] &&
+       hints[1] == AGX3_ALU_HINT_DISCARD && dest != src[0] && dest != src[2]) {
+      uint16_t ts = src[0];
+      src[0] = src[1];
+      src[1] = ts;
+      enum agx3_alu_hint th = hints[0];
+      hints[0] = hints[1];
+      hints[1] = th;
+   }
 
    /* Retain the qualified operand classes, not a specimen's liveness or
     * unconditional waits. In Mesa order src0/src1/src2 map to f35/f18/f52.
@@ -1039,17 +1056,18 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
     * all_ops additionally witnesses independently cached/discarded sources.
     */
    const struct agx3_alu_form *f = &agx3_alu_forms[op][column];
-   struct agx3_field_kv base[20], ov[1 + 3 * 3 + 8];
+   struct agx3_field_kv base[20], ov[2 + 3 * 3 + 8];
    unsigned nb = 0, n = 0;
    for (unsigned i = 0; i < f->nbase; ++i) {
       unsigned field = f->base[i].f;
       bool wait_field = false;
       for (unsigned w = 0; w < f->nwait; ++w)
          wait_field |= field == f->wait[w];
-      if (field != 29 && field != 46 && field != 63 && !wait_field)
+      if (field != 11 && field != 29 && field != 46 && field != 63 && !wait_field)
          base[nb++] = (struct agx3_field_kv){field, f->base[i].v};
    }
    ov[n++] = (struct agx3_field_kv){2, dest};
+   ov[n++] = (struct agx3_field_kv){11, dest_cache};
    const unsigned operands[] = {35, 18, 52};
    const unsigned cache[] = {44, 27, 61};
    const unsigned discard[] = {46, 29, 63};
@@ -1077,12 +1095,36 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
       return false;
    }
 
-   const unsigned first = op == AGX3_ALU_FMA ? 2 : 0;
+   /* On AGX3B, f32fma ep0/ep1 (4 bytes) require wait_mask == 0 and dest ==
+    * discarded src[2]/src[0]; ep2 (6 bytes) and ep3 (8 bytes) handle general
+    * register and wait forms. */
+   const unsigned first = (op == AGX3_ALU_FMA && wait_mask != 0) ? 2 : 0;
    const unsigned last = op == AGX3_ALU_FMA ? 3 : 1;
    for (unsigned ep = first; ep <= last; ++ep)
       if (agx3_bind_compose(enc, f->mnemonic, ep, base, nb, ov, n, out, len))
          return true;
    return false;
+}
+
+bool
+agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
+                   uint16_t dest, const uint16_t src[3],
+                   const enum agx3_alu_hint hints[3], uint16_t wait_mask,
+                   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+{
+   return agx3_alu_float_reg_internal(enc, op, dest, src, hints, false,
+                                      wait_mask, out, len);
+}
+
+bool
+agx3_alu_float_reg_cached(enum agx_isa_encoding enc, enum agx3_alu_op op,
+                          uint16_t dest, const uint16_t src[3],
+                          const enum agx3_alu_hint hints[3], bool dest_cache,
+                          uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                          uint8_t *len)
+{
+   return agx3_alu_float_reg_internal(enc, op, dest, src, hints, dest_cache,
+                                      wait_mask, out, len);
 }
 
 bool
@@ -6495,22 +6537,33 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
        (unsigned)hints[2] > AGX3_ALU_HINT_CACHE)
       return false;
 
+   uint16_t s0 = src[0], s1 = src[1], s2 = src[2];
+   enum agx3_alu_hint h0 = hints[0], h1 = hints[1], h2 = hints[2];
+   /* f16fma ep1 (4 bytes) encodes dest == src[1] (f34) with discard.
+    * Commute multiplicative operands src[0] <-> src[1] when src[0] is the
+    * discarded accumulator (valid even with product_neg). */
+   if (wait_mask == 0 && dest == s0 && h0 == AGX3_ALU_HINT_DISCARD &&
+       dest != s1 && dest != s2) {
+      uint16_t ts = s0; s0 = s1; s1 = ts;
+      enum agx3_alu_hint th = h0; h0 = h1; h1 = th;
+   }
+
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 1}, {24, 2}, {25, 1},
       {41, 2}, {42, 1}, {58, 2}, {59, 1},
    };
    struct agx3_field_kv fields[24] = {
       {2, dest},
-      {17, src[0]},
-      {34, src[1]},
-      {51, src[2]},
+      {17, s0},
+      {34, s1},
+      {51, s2},
       {11, dest_cache},
-      {26, hints[0] == AGX3_ALU_HINT_CACHE},
-      {28, hints[0] == AGX3_ALU_HINT_DISCARD},
-      {43, hints[1] == AGX3_ALU_HINT_CACHE},
-      {45, hints[1] == AGX3_ALU_HINT_DISCARD},
-      {60, hints[2] == AGX3_ALU_HINT_CACHE},
-      {62, hints[2] == AGX3_ALU_HINT_DISCARD},
+      {26, h0 == AGX3_ALU_HINT_CACHE},
+      {28, h0 == AGX3_ALU_HINT_DISCARD},
+      {43, h1 == AGX3_ALU_HINT_CACHE},
+      {45, h1 == AGX3_ALU_HINT_DISCARD},
+      {60, h2 == AGX3_ALU_HINT_CACHE},
+      {62, h2 == AGX3_ALU_HINT_DISCARD},
       {47, product_neg},
       {64, src2_neg},
       {14, saturate},
@@ -6524,12 +6577,13 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
       fields[n++] =
          (struct agx3_field_kv){68 + i, !!(wait_mask & (1u << i))};
 
-   /* G17G has native ep2 witnesses and an ep5 slot-8 dependency witness.
-    * G17P's compact ep3 tail is a one-of-six wait selector. ep4 and ep5 carry
-    * the six fields independently, so dependency sets with several producers
-    * must begin there instead of aliasing to a different compact selector. */
+   /* When wait_mask == 0, try compact 4-byte ep0/ep1 and 6-byte ep2 first on
+    * both AGX3B and AGX3C (2x instruction fetch density over 8-byte ep3).
+    * When wait_mask != 0 on AGX3B, compact ep3 carries a one-of-six wait
+    * selector so multi-producer sets begin at ep4. */
    const unsigned first_ep =
-      m5 ? 2 : (wait_mask && (wait_mask & (wait_mask - 1)) ? 4 : 3);
+      wait_mask == 0 ? 0
+                     : (m5 ? 2 : ((wait_mask & (wait_mask - 1)) ? 4 : 3));
    for (unsigned ep = first_ep; ep < 6; ++ep) {
       if (agx3_bind_compose(enc, AGX3_MN_f16fma, ep, base, 8, fields, n, out,
                             len))

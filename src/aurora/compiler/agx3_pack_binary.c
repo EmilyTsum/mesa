@@ -14219,6 +14219,7 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
    bool has_packed_array_layer = false;
    bool has_g18_ms_array = false;
    unsigned observed_max_reg = ctx->max_reg;
+   BITSET_DECLARE(gpr_touched, AGX_NUM_REGS) = {0};
    unsigned count = 0;
    bool cprog_imports = false;
 
@@ -14394,15 +14395,18 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                has_packed_array_layer = true;
          }
          agx_foreach_reg_dest(scan_I, d) {
-            observed_max_reg = MAX2(
-               observed_max_reg,
-               scan_I->dest[d].value +
-                  agx_index_size_16(scan_I->dest[d]) - 1);
+            const unsigned base = scan_I->dest[d].value;
+            const unsigned nr = agx_index_size_16(scan_I->dest[d]);
+            observed_max_reg = MAX2(observed_max_reg, base + nr - 1);
+            if (base < AGX_NUM_REGS)
+               BITSET_SET_COUNT(gpr_touched, base, MIN2(nr, AGX_NUM_REGS - base));
          }
          agx_foreach_reg_src(scan_I, s) {
-            observed_max_reg = MAX2(
-               observed_max_reg,
-               scan_I->src[s].value + agx_index_size_16(scan_I->src[s]) - 1);
+            const unsigned base = scan_I->src[s].value;
+            const unsigned nr = agx_index_size_16(scan_I->src[s]);
+            observed_max_reg = MAX2(observed_max_reg, base + nr - 1);
+            if (base < AGX_NUM_REGS)
+               BITSET_SET_COUNT(gpr_touched, base, MIN2(nr, AGX_NUM_REGS - base));
          }
          /* Native keeps the fragment-input start marker clear in every
           * sampled or derivative fragment in the corpus, including explicit
@@ -14500,6 +14504,15 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
          /* M5's low CEM bank may sit below the current allocation. */
          ctx->max_reg = MAX2(ctx->max_reg, base + AGX3C_CEM_LOW_SCRATCH_SIZE - 1);
       }
+      if (cem_scratch[0] < AGX_NUM_REGS)
+         BITSET_SET_COUNT(gpr_touched, cem_scratch[0],
+                          MIN2(4u, AGX_NUM_REGS - cem_scratch[0]));
+      if (cem_scratch[1] < AGX_NUM_REGS)
+         BITSET_SET_COUNT(gpr_touched, cem_scratch[1],
+                          MIN2(2u, AGX_NUM_REGS - cem_scratch[1]));
+      if (cem_scratch[2] < AGX_NUM_REGS)
+         BITSET_SET_COUNT(gpr_touched, cem_scratch[2],
+                          MIN2(2u, AGX_NUM_REGS - cem_scratch[2]));
    }
 
    /* MS-array reads and runtime-offset array gathers merge a normalized
@@ -14510,16 +14523,44 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
       /* Array staging follows both CEM finalizers, so their first axis word
        * is dead and can hold the packed layer/LOD on M5. On G18G, MS-array
        * loads reserve the same low scratch bank even without cube samples so
-       * both scratch words stay below half 128 without capping the file. */
-      const unsigned base =
-         ctx->agx3_cem_low_scratch
-            ? (has_cube_sample
-                  ? cem_scratch[1]
-                  : (AGX3C_CEM_LOW_SCRATCH_BASE +
-                     AGX3C_CEM_LOW_SCRATCH_AXIS1_OFF))
-            : (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
-      if (base > (enc == AGX_ISA_ENCODING_AGX3C ? 254 : 190) ||
-          (has_g18_ms_array && base + 3 >= 128))
+       * both scratch words stay below half 128 without capping the file. When
+       * no low CEM bank is reserved and placing the 2-half transient word above
+       * the allocated span would cross an occupancy tier or exceed the encoding
+       * limit, prefer an untouched aligned GPR pair already inside the
+       * allocated span (r >= 4, preserving r0 for CF/wait-carrier and r1 for
+       * FIN_SAMPLE_MASK/quad-shuffle). */
+      unsigned base = 0;
+      const unsigned max_base = enc == AGX_ISA_ENCODING_AGX3C ? 254u : 190u;
+      if (ctx->agx3_cem_low_scratch) {
+         base = has_cube_sample
+                   ? cem_scratch[1]
+                   : (AGX3C_CEM_LOW_SCRATCH_BASE +
+                      AGX3C_CEM_LOW_SCRATCH_AXIS1_OFF);
+      } else {
+         const unsigned span_max = MAX2(observed_max_reg, ctx->max_reg);
+         const unsigned default_base = (span_max + 2u) & ~1u;
+         const bool would_cross_tier =
+            default_base > max_base ||
+            agx_occupancy_for_register_count(MIN2(default_base + 2u, 256u))
+                  .max_threads <
+               agx_occupancy_for_register_count(MIN2(span_max + 1u, 256u))
+                  .max_threads;
+         if (!has_g18_ms_array && !ctx->is_preamble && !ctx->key->is_helper &&
+             would_cross_tier) {
+            const unsigned limit =
+               MIN2(span_max, enc == AGX_ISA_ENCODING_AGX3C ? 255u : 191u);
+            for (unsigned r = 4; r + 1 <= limit; r += 2) {
+               if (!BITSET_TEST(gpr_touched, r) &&
+                   !BITSET_TEST(gpr_touched, r + 1)) {
+                  base = r;
+                  break;
+               }
+            }
+         }
+         if (!base)
+            base = default_base;
+      }
+      if (base > max_base || (has_g18_ms_array && base + 3 >= 128))
          AGX3_PACK_FAIL();
       ms_array_scratch = base;
       ctx->max_reg = MAX2(ctx->max_reg, base + (has_g18_ms_array ? 3 : 1));
@@ -25118,8 +25159,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                   ? AGX3_ALU_FADD : I->op == AGX_OPCODE_FMUL
                   ? AGX3_ALU_FMUL : AGX3_ALU_FMA;
                uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len = 0;
-               bool encoded = agx3_alu_float_reg(enc, op, I->dest[0].value, src,
-                                                 hints, wait, bytes, &len);
+               bool encoded = agx3_alu_float_reg_cached(
+                  enc, op, I->dest[0].value, src, hints, I->dest[0].cache, wait,
+                  bytes, &len);
                if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev)) {
                   /* When the compact float composer cannot carry this wait mask
                    * or lifetime combination, try the full runtime float encoder
@@ -25155,8 +25197,9 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
                    * Independent outstanding work remains in flight. */
                   if (wait == 0 ||
                       !agx3_retire_result_wait(emission, enc, I, wait) ||
-                      !agx3_alu_float_reg(enc, op, I->dest[0].value, src,
-                                           hints, 0, bytes, &len))
+                      !agx3_alu_float_reg_cached(enc, op, I->dest[0].value, src,
+                                                 hints, I->dest[0].cache, 0,
+                                                 bytes, &len))
                      AGX3_REFUSE(I);
                }
                if (!agx3_append(emission, bytes, len))

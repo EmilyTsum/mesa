@@ -2171,15 +2171,10 @@ agx_chip_has_descriptor_buffer(enum agx_chip chip)
 }
 
 /* Gen9 2D depth compression is enabled on all admitted Gen9 (native AGX3)
- * chips. On Windows WDDM, G15S (M3 Pro) is enabled alongside G15G/G16G/G17P
- * while G15C stays off until measured on WDDM. */
+ * chips, including G15C alongside G15S/G15G/G16G/G17P on Windows WDDM. */
 static inline bool
 agx_chip_gen9_depth_compression(enum agx_chip chip)
 {
-#ifdef _WIN32
-   if (chip == AGX_CHIP_G15C)
-      return false;
-#endif
    return agx_chip_native_agx3(chip);
 }
 
