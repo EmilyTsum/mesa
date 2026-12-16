@@ -485,7 +485,8 @@ lower_rq_proceed(nir_builder *b, nir_def *index, struct ray_query_vars *vars)
 {
    nir_variable *inv_dir =
       nir_local_variable_create(b->impl, glsl_vector_type(GLSL_TYPE_FLOAT, 3), "inv_dir");
-   nir_store_var(b, inv_dir, nir_frcp(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
+   nir_store_var(b, inv_dir,
+                 hk_safe_inv_dir(b, rq_load_var(b, index, vars->trav.direction)), 0x7);
 
    struct hk_ray_traversal_vars trav_vars = {
       .tmax = rq_deref_var(b, index, vars->closest.t),
