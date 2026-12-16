@@ -6,7 +6,9 @@
 #include "hk_gpu_waits.h"
 
 #include <string.h>
+#ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
 
 #include "util/macros.h"
 #include "vk_drm_syncobj.h"
@@ -14,6 +16,7 @@
 #include "hk_device.h"
 #include "hk_physical_device.h"
 #include "hk_queue.h"
+#include "hk_syncobj.h"
 
 static VkResult gw_signal(struct vk_device *vk, struct vk_sync *sync,
                           uint64_t value);
@@ -1219,7 +1222,7 @@ hk_gpu_waits_is_gpu_submitted(struct hk_device *dev,
       uint32_t handle =
          container_of(sync, const struct vk_drm_syncobj, base)->syncobj;
       uint64_t done = 0;
-      if (drmSyncobjQuery(dev->dev.fd, &handle, &done, 1) != 0 ||
+      if (hk_syncobj_query(dev, &handle, &done, 1, 0) != 0 ||
           done < ext_val)
          return false;
 

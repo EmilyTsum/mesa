@@ -52,6 +52,8 @@
 #include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
+#else
+#include "aurora/lib/agx_device_d3dkmt.h"
 #endif
 #ifdef HAVE_LIBDRM
 #include <xf86drm.h>
@@ -713,24 +715,60 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
    switch (hk_empty_submit_path(hk_device_physical(dev)->d3dkmt,
                                 submit->wait_count, submit->signal_count)) {
    case HK_EMPTY_SUBMIT_CPU_SIGNAL:
+   case HK_EMPTY_SUBMIT_CPU_WAIT_SIGNAL: {
+      /* Offload same-queue empty wait+signal (notably WSI vkQueuePresentKHR's
+       * render-done semaphore -> present-fence bridge) onto the winsys async
+       * worker so the main thread returns immediately and overlaps Frame N+1
+       * CPU recording with Frame N GPU execution. */
+      if (submit->wait_count <= 7 && submit->signal_count > 0 &&
+          submit->signal_count <= 8) {
+         uint32_t wh[7], sh[8];
+         uint64_t wp[7], sp[8];
+         bool ok = true;
+         for (unsigned i = 0; i < submit->wait_count; ++i) {
+            if (!vk_sync_type_is_drm_syncobj(submit->waits[i].sync->type)) {
+               ok = false;
+               break;
+            }
+            wh[i] = vk_sync_as_drm_syncobj(submit->waits[i].sync)->syncobj;
+            wp[i] = (submit->waits[i].sync->flags & VK_SYNC_IS_TIMELINE)
+                       ? submit->waits[i].wait_value
+                       : 0;
+         }
+         for (unsigned i = 0; ok && i < submit->signal_count; ++i) {
+            if (!vk_sync_type_is_drm_syncobj(submit->signals[i].sync->type)) {
+               ok = false;
+               break;
+            }
+            sh[i] = vk_sync_as_drm_syncobj(submit->signals[i].sync)->syncobj;
+            sp[i] = (submit->signals[i].sync->flags & VK_SYNC_IS_TIMELINE)
+                       ? submit->signals[i].signal_value
+                       : 0;
+         }
+         if (ok &&
+             agx_d3dkmt_async_empty_submit(
+                &dev->dev, p_atomic_read(&queue->drm.id),
+                queue->drm.syncobj, queue->drm.timeline_value,
+                wh, wp, submit->wait_count,
+                sh, sp, submit->signal_count) == 0) {
+            hk_gpu_waits_forget_signals(dev, submit->signal_count,
+                                        submit->signals);
+            return VK_SUCCESS;
+         }
+      }
+      if (submit->wait_count > 0) {
+         if (vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
+                               VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS)
+            return vk_error(dev, VK_ERROR_DEVICE_LOST);
+      }
       return queue_signal_empty_on_cpu(dev, queue, submit);
+   }
 
    case HK_EMPTY_SUBMIT_CPU_WAIT:
-   case HK_EMPTY_SUBMIT_CPU_WAIT_SIGNAL:
-      /* An empty submit with waits (a present's semaphore waits, a D3D12
-       * queue Wait) has the same problem: its waits would become the same
-       * GPU wait/signal pair. Wait for them on the CPU, then publish any
-       * outputs as the signal-only submit does. A wait whose signal this
-       * thread has yet to submit blocks here. */
       if (vk_sync_wait_many(&dev->vk, submit->wait_count, submit->waits,
                             VK_SYNC_WAIT_COMPLETE, UINT64_MAX) != VK_SUCCESS)
          return vk_error(dev, VK_ERROR_DEVICE_LOST);
-      if (submit->signal_count == 0) {
-         /* A wait satisfied by a refused submit's retirement is a refusal
-          * too; the signalling path asks after its own wait. */
-         return vk_device_check_status(&dev->vk);
-      }
-      return queue_signal_empty_on_cpu(dev, queue, submit);
+      return vk_device_check_status(&dev->vk);
 
    case HK_EMPTY_SUBMIT_TIMELINE:
       break;
@@ -1114,9 +1152,13 @@ hk_apply_zls_depth_only(const struct agx_device *dev, const struct hk_cs *cs,
        cs->m5_shader_writes_memory || hk_render_has_color_attachments(cs))
       return;
 
-   /* Older Classic-submission (G15/G16) kernels reject bit 0 even for eligible
-    * passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised. */
+   /* Older Classic-submission (G15/G16) Linux kernels reject bit 0 even for
+    * eligible passes unless DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY is advertised.
+    * Windows AppleAgxWddm (d3dkmt) passes ZLS_CONTROL bit 0 straight through. */
    if (agx_chip_submission_model(dev->chip) == AGX_SUBMISSION_MODEL_CLASSIC &&
+#ifdef _WIN32
+       !dev->is_d3dkmt &&
+#endif
        !(dev->params.features & DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY))
       return;
 
@@ -3099,6 +3141,8 @@ hk_QueueWaitIdle(VkQueue _queue)
       hk_host_qcopy_worker_wait_idle(dev, queue);
 
 #ifdef _WIN32
+   if (hk_device_physical(dev)->d3dkmt)
+      agx_d3dkmt_async_empty_drain(&dev->dev);
    const int64_t prof_cs0 = gb7_prof ? os_time_get_nano() : 0;
    VkResult status = vk_device_check_status_after_wait(&dev->vk);
    if (gb7_prof) {
@@ -3507,7 +3551,7 @@ hk_host_qcopy_execute_ops(struct hk_device *dev,
                      next_status_check = now + 50000000ull;
                   }
                   struct timespec ts = {0, (long)sleep_ns};
-                  nanosleep(&ts, NULL);
+                  thrd_sleep(&ts, NULL);
                   sleep_ns = MIN2(sleep_ns * 2, 1000000u);
                }
                val = __atomic_load_n(src, __ATOMIC_ACQUIRE);
@@ -17342,6 +17386,10 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
 {
    /* Stop/join the submit worker before releasing anything it can use. */
    vk_queue_finish(&queue->vk);
+#ifdef _WIN32
+   if (hk_device_physical(dev)->d3dkmt)
+      agx_d3dkmt_async_empty_drain(&dev->dev);
+#endif
    hk_g17p_storage_queue_finish(dev, queue);
    hk_host_qcopy_worker_finish(dev, queue);
    hk_gpu_waits_clear_queue(dev, queue);

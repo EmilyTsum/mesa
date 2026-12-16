@@ -835,7 +835,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * textures do not permanently occupy the cached_mappable_wc budget. */
       if (!handle_types &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-         flags |= AGX_BO_NO_AMBIENT_CPU_READ;
+         flags |= AGX_BO_NO_AMBIENT_CPU_READ | AGX_BO_NO_CONSERVATIVE_WRITE;
       /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
        * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
        * and WSI scanout allocations always stay uncached. */

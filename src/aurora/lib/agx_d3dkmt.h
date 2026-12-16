@@ -490,6 +490,10 @@ struct agx_kmt_submitcommand { /* D3DKMT_SUBMITCOMMAND */
 /* D3DDDI_SYNCHRONIZATIONOBJECT_TYPE */
 #define AGX_KMT_SYNC_MONITORED_FENCE 5
 
+/* D3DDDI_SYNCHRONIZATIONOBJECT_FLAGS */
+#define AGX_KMT_SYNC_FLAG_SHARED              (1u << 0)
+#define AGX_KMT_SYNC_FLAG_NT_SECURITY_SHARING (1u << 1)
+
 struct agx_kmt_syncobjinfo2 { /* D3DDDI_SYNCHRONIZATIONOBJECTINFO2 */
    int32_t Type;
    uint32_t Flags;

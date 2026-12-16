@@ -32,6 +32,8 @@
 /* Two G17P render stream roots, or one compute root. */
 #define HK_CMD_STREAM_SPAN_SIZE (64 * 1024)
 #define HK_CMD_SLAB_MAX_SIZE (4 * 1024 * 1024)
+#define HK_CMD_GPU_SLAB_MAX_SIZE (32u * 1024u * 1024u)
+#define HK_CMD_IOTO_GPU_SLAB_MAX_SIZE (128u * 1024u * 1024u)
 
 enum hk_cmd_span_bucket {
    HK_CMD_SPAN_BUCKET_SMALL,

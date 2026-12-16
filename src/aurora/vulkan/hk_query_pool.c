@@ -43,6 +43,16 @@
 #include "util/os_time.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include "aurora/lib/agx_device_d3dkmt.h"
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+#endif
 
 struct hk_query_report {
    uint64_t value;
@@ -3303,15 +3313,21 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
    uint32_t spins = 0;
    uint64_t sleep_ns = 10000; /* 10 us initial backoff, capped at 250 us */
    uint64_t next_idle_check_ns = 0;
+   VkResult res = VK_SUCCESS;
+#ifdef _WIN32
+   HANDLE hr_timer = NULL;
+#endif
 
    *never = false;
    for (;;) {
       if (hk_query_is_available(dev, pool, query))
-         return VK_SUCCESS;
+         goto out;
 
       VkResult status = vk_device_check_status(&dev->vk);
-      if (status != VK_SUCCESS)
-         return status;
+      if (status != VK_SUCCESS) {
+         res = status;
+         goto out;
+      }
 
       const uint64_t now_ns = os_time_get_nano();
       if (now_ns >= abs_timeout_ns)
@@ -3323,16 +3339,18 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
          if (hk_queues_idle(dev)) {
             /* The last producer may have retired after the check above. */
             if (hk_query_is_available(dev, pool, query))
-               return VK_SUCCESS;
+               goto out;
             status = vk_device_check_status(&dev->vk);
-            if (status != VK_SUCCESS)
-               return status;
+            if (status != VK_SUCCESS) {
+               res = status;
+               goto out;
+            }
 
             mesa_logw_once("query %u became unavailable for good: all submitted "
                            "work completed without writing it (a command the "
                            "kernel failed as a recovery victim)", query);
             *never = true;
-            return VK_SUCCESS;
+            goto out;
          }
          next_idle_check_ns = now_ns + 500000; /* 500 us */
       }
@@ -3343,19 +3361,45 @@ hk_query_wait_for_available(struct hk_device *dev, struct hk_query_pool *pool,
       } else {
          const uint64_t rem_ns = abs_timeout_ns - now_ns;
          const uint64_t delay_ns = MIN2(sleep_ns, rem_ns);
+#ifdef _WIN32
+         if (hr_timer == NULL) {
+            hr_timer = CreateWaitableTimerExW(
+               NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+               TIMER_ALL_ACCESS);
+         }
+         if (hr_timer != NULL) {
+            LARGE_INTEGER due;
+            due.QuadPart = -(LONGLONG)MAX2(delay_ns / 100ull, 100ull);
+            if (SetWaitableTimer(hr_timer, &due, 0, NULL, NULL, FALSE)) {
+               WaitForSingleObject(hr_timer, 5);
+            } else {
+               SwitchToThread();
+            }
+         } else {
+            SwitchToThread();
+         }
+#else
          struct timespec ts = {
             .tv_sec = (time_t)(delay_ns / 1000000000ull),
             .tv_nsec = (long)(delay_ns % 1000000000ull),
          };
          thrd_sleep(&ts, NULL);
+#endif
          sleep_ns = MIN2(sleep_ns * 2, (uint64_t)250000);
       }
    }
 
    if (hk_query_is_available(dev, pool, query))
-      return VK_SUCCESS;
+      goto out;
 
-   return vk_device_set_lost(&dev->vk, "query timeout");
+   res = vk_device_set_lost(&dev->vk, "query timeout");
+
+out:
+#ifdef _WIN32
+   if (hr_timer != NULL)
+      CloseHandle(hr_timer);
+#endif
+   return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -3390,11 +3434,21 @@ hk_GetQueryPoolResults(VkDevice device, VkQueryPool queryPool,
        (queryCount > 1 && stride > (dataSize - tuple_size) / (queryCount - 1)))
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+#ifdef _WIN32
+   bool flushed_deferred = false;
+#endif
    VkResult status = VK_SUCCESS;
    for (uint32_t i = 0; i < queryCount; i++) {
       const uint32_t query = firstQuery + i;
 
       bool available = hk_query_is_available(dev, pool, query);
+#ifdef _WIN32
+      if (!available && !flushed_deferred) {
+         flushed_deferred = true;
+         agx_d3dkmt_flush_queue(&dev->dev, 0);
+         available = hk_query_is_available(dev, pool, query);
+      }
+#endif
       bool never = false;
       bool sub_waited = false;
       if (!available && wait) {

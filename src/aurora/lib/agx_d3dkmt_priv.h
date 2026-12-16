@@ -16,7 +16,7 @@
 
 #include "agx_d3dkmt.h"
 #include "agx_d3dkmt_core.h"
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 #include "agx_primary_write.h"
 
 /* Wave C/D: per-context deferred multi-command coalescing bounds.
@@ -75,6 +75,7 @@ struct agx_d3dkmt_ctx {
    agx_kmt_handle fence;
    const volatile uint64_t *fence_cpu;
    uint64_t fence_next;
+   bool fence_shared;
    bool submit_failed;
    bool completion_unknown;
    uint32_t submit_refs;
@@ -254,6 +255,17 @@ struct agx_d3dkmt_winsys {
    struct agxw_submit_read_range *cached_writable_cpu;
    uint32_t cached_writable_cpu_count;
    uint32_t cached_writable_cpu_cap;
+   /* Pre-coalesced ambient WB+WC read_ranges snapshot built once per
+    * bo_table_gen (valid when bo_cache_valid && wb_track_cap == 0). */
+   bool cached_ambient_valid;
+   struct agxw_submit_read_range
+      cached_ambient_ranges[AGXW_MAX_READ_RANGES_PER_SUBMIT];
+   uint32_t cached_ambient_count;
+   uint64_t cached_ambient_pages;
+   uint32_t cached_ambient_dropped_wb;
+   uint32_t cached_ambient_dropped_wc;
+   uint64_t cached_ambient_wc_pages;
+   uint32_t cached_ambient_named;
 
    /* Coalescing dirty-range tracker for AGX_BO_EXPLICIT_CPU_SYNC BOs (shader
     * code, descriptor pools/tables, rodata) and freshly-unmapped BOs so only
@@ -273,6 +285,40 @@ struct agx_d3dkmt_winsys {
    uint64_t explicit_dirty_submitted_gen;
    uint64_t explicit_dirty_retired_gen;
    uint64_t explicit_dirty_overflow_gen;
+
+   /* Non-blocking empty-submit bridge: offloads wait-then-CPU-signal for
+    * empty VkQueueSubmits (such as WSI present fence plumbing) onto one
+    * per-winsys worker thread so vkQueuePresentKHR never stalls the main
+    * thread waiting for in-flight GPU work. */
+#define AGX_D3DKMT_ASYNC_EMPTY_CAP 64u
+#define AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS 8u
+#define AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS 8u
+#define AGX_D3DKMT_ASYNC_PIN_CAP 128u
+   struct agx_d3dkmt_async_empty_job {
+      uint32_t n_wait;
+      uint32_t n_sig;
+      agx_kmt_handle wait_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
+      const volatile uint64_t *wait_cpu[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
+      uint64_t wait_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS];
+      agx_kmt_handle sig_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+      const volatile uint64_t *sig_cpu[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+      uint64_t sig_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+   } async_empty_ring[AGX_D3DKMT_ASYNC_EMPTY_CAP];
+   SRWLOCK async_empty_lock; /* leaf lock (never acquires ws->lock) */
+   CONDITION_VARIABLE async_empty_cv;
+   CONDITION_VARIABLE async_empty_idle_cv;
+   HANDLE async_empty_thread;
+   uint32_t async_empty_head;
+   uint32_t async_empty_count;
+   uint32_t async_empty_inflight;
+   bool async_empty_stop;
+   /* Pinned kmt handles referenced by in-flight async empty jobs (ws->lock). */
+   struct {
+      agx_kmt_handle kmt;
+      uint32_t refs;
+      bool retired;
+   } async_kmt_pins[AGX_D3DKMT_ASYNC_PIN_CAP];
+   uint32_t async_kmt_pin_count;
 };
 
 /* First-of-kind refusal lines of the version-6 path. */
@@ -384,6 +430,9 @@ agx_d3dkmt_hcontext_has_deferred_locked(const struct agx_d3dkmt_winsys *ws,
    }
    return false;
 }
+
+/* Tear down the async empty-submit worker before destroying contexts/syncs. */
+void agx_d3dkmt_async_empty_shutdown(struct agx_d3dkmt_winsys *ws);
 
 /* Map an NTSTATUS onto the errno a drmIoctl() caller would have seen, and
  * store it in errno. Returns -1 so call sites can `return

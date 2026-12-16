@@ -966,6 +966,7 @@ typedef struct {
     * max_possible_regs on this attempt, with the level it applied. */
    bool sampled_cap_applied;
    unsigned sampled_cap_applied_level;
+   bool agx3b_heavy_tex_cap;
    /* Halves taken off the spill budget after a failed allocation, so the
     * live-range shuffle gets free room (agx_compile_function_nir retries). */
    unsigned ra_budget_cut;
@@ -2033,6 +2034,7 @@ bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);
 unsigned agx_sampled_compute_cap_for_ctx(const agx_context *ctx,
                                          unsigned *level_inout);
+unsigned agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx);
 
 struct agx_cycle_estimate {
    /* ALU throughput */

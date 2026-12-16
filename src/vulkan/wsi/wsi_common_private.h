@@ -282,6 +282,15 @@ struct wsi_swapchain {
       struct vk_queue *queue;
    } blit;
 
+   /* Transient per-present Win32 GPU sync handoff captured in
+    * wsi_common_queue_present() before pre-present semaphore consumption. */
+   struct {
+      bool valid;
+      VkQueue queue;
+      uint64_t fence_id;
+      uint64_t wait_val;
+   } win32_present_sync;
+
    struct {
       mtx_t lock;
       bool active;

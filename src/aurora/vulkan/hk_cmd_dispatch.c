@@ -2228,11 +2228,14 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
           count * sizeof(struct hk_g17p_pending_indirect));
    util_dynarray_clear(&cs->pending_indirect);
 
-   /* On G15, CDM fetch of an indirect geometry block needs a wide visibility
-    * flush after the grid helpers that wrote them. Upgrade the single trailing
-    * weak barrier after all K grid helpers once before the K mode-2 launches. */
+   /* On G15, hk_build_g17p_grid_helper writes the 24-byte indirect geometry
+    * block with ACCESS_COHERENT (SLC-coherent device stores), so the grid
+    * helper's trailing weak ordering barrier (0x60000160) makes the geometry
+    * block visible to CDM's mode-2 fetch without a full-chip 0x600215fe cache
+    * flush. Keep the wide flush only when fullcdmbarrier debug mode is active. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (agx_chip_indirect_geometry_flush(dev->dev.chip)) {
+   if (agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+       HK_PERF(dev, FULLCDMBARRIER)) {
       hk_ensure_cs_has_space(cmd, cs, AGX_CDM_BARRIER_LENGTH);
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
@@ -2397,13 +2400,9 @@ hk_agx3_shader_needs_ssbo_flush_for_cdm(struct hk_cmd_buffer *cmd,
 
    /* Optimal 1D/2D/3D/Cube texture reads cannot legally observe bytes written
     * via a VkBuffer SSBO store; only linear shader images can share memory
-    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF.
-    *
-    * On wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419,
-    * agx_chip_cdm_wide_visibility()), keep the wide-visibility flush before
-    * any texture/image consumer. */
+    * layout with a buffer without going through GLSL_SAMPLER_DIM_BUF. */
    const struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (agx_chip_cdm_wide_visibility(dev->dev.chip))
+   if (!agx_chip_cdm_pure_ssbo_weak(dev->dev.chip))
       return true;
 
    if (p_atomic_read(&dev->had_linear_shader_image))
@@ -3215,8 +3214,17 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       hk_cmd_buffer_retain_bo(cmd, s->bo);
 
    if (!cmd->m5_rt_capture) {
+      /* On M5, indirect dispatches are single hardware records whose argument
+       * buffer writes are ordered by the preceding weak SSBO ordering barrier
+       * without a full-chip cache flush unless FULLCDMBARRIER or
+       * HK_NO_INDIRECT_WEAK_BARRIER is requested. */
+      const bool indirect_needs_flush =
+         agx_is_indirect(grid) &&
+         (HK_PERF(dev, FULLCDMBARRIER) ||
+          hk_g17p_indirect_weak_barrier_disabled() ||
+          !agx_chip_cdm_pure_ssbo_weak(dev->dev.chip));
       const bool needs_flush =
-         agx_is_indirect(grid) || internal ||
+         indirect_needs_flush || internal ||
          hk_agx3_shader_needs_ssbo_flush_for_cdm(cmd, s, linked);
       const bool writes_images =
          internal || hk_agx3_shader_writes_images_for_cdm(cmd, s);
@@ -3890,8 +3898,16 @@ hk_dispatch_g17p_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
            HK_G17P_MAX_PENDING_INDIRECT))
       hk_flush_pending_indirect(cmd, cs);
 
+   /* For batched non-sparse indirect dispatches on pure-SSBO weak-barrier
+    * chips (including G15), the grid helper reads the indirect dispatch counts
+    * with ordinary global SSBO loads (covered by the preceding pure-SSBO weak
+    * ordering barrier) and writes the geometry block with ACCESS_COHERENT. */
    const bool indirect_needs_flush =
-      indirect && hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr);
+      indirect &&
+      hk_g17p_indirect_needs_ssbo_flush(dev, sparse_map_addr) &&
+      !(batch_indirect && !sparse_map_addr &&
+        agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+        !hk_g17p_indirect_weak_barrier_disabled());
    hk_agx3_prepare_cdm_dispatch_ex(
       cmd, cs,
       indirect_needs_flush || internal_graphics ||

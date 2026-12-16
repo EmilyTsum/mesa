@@ -396,10 +396,13 @@ hk_frame_anatomy_init(struct hk_device *dev)
       dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES;
    fa->compute_end_copies =
       dev->dev.params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
-   fa->dump_dir = os_get_option(
+   char *dump_dir = os_get_option_dup(
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_DUMP", "HK_FRAME_ANATOMY_DUMP"));
-   if (fa->dump_dir && !*fa->dump_dir)
-      fa->dump_dir = NULL;
+   if (dump_dir && !*dump_dir) {
+      free(dump_dir);
+      dump_dir = NULL;
+   }
+   fa->dump_dir = dump_dir;
 
    const char *ts_var =
       brl_frame_anatomy_env("BRL_FRAME_ANATOMY_TS", "HK_FRAME_ANATOMY_TS");
@@ -421,6 +424,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
    if (!fa->file) {
       mesa_logw("HK_FRAME_ANATOMY: cannot open %s: %s", path, strerror(errno));
       free(path);
+      free((void *)fa->dump_dir);
       free(fa);
       return;
    }
@@ -440,6 +444,7 @@ hk_frame_anatomy_init(struct hk_device *dev)
          agx_bo_unreference(&dev->dev, fa->ts_bo);
       if (fa->own_file)
          fclose(fa->file);
+      free((void *)fa->dump_dir);
       free(fa);
       return;
    }
@@ -513,6 +518,7 @@ hk_frame_anatomy_finish(struct hk_device *dev)
    simple_mtx_destroy(&fa->lock);
    if (fa->own_file)
       fclose(fa->file);
+   free((void *)fa->dump_dir);
    free(fa);
 }
 
@@ -737,7 +743,13 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
    if (!rec)
       return;
 
-   if (fa->ts_mode == HK_FA_TS_ALL) {
+   const bool allow_render_ts =
+#ifdef _WIN32
+      !agx_chip_g17_m5(dev->dev.chip);
+#else
+      true;
+#endif
+   if (fa->ts_mode == HK_FA_TS_ALL && allow_render_ts) {
       hk_fa_claim_render(fa, rec, c);
    } else {
       hk_fa_note_query(rec, 0, &c->ts_vtx.start);
@@ -1107,7 +1119,13 @@ hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
    if (!rec)
       return;
 
-   if (fa->ts_mode == HK_FA_TS_ALL) {
+   const bool allow_compute_ts =
+#ifdef _WIN32
+      !agx_chip_g17_m5(dev->dev.chip);
+#else
+      true;
+#endif
+   if (fa->ts_mode == HK_FA_TS_ALL && allow_compute_ts) {
       hk_fa_claim_compute(fa, rec, c);
    } else {
       hk_fa_note_query(rec, 0, &c->ts.start);
@@ -1156,6 +1174,12 @@ hk_frame_anatomy_prepare(struct hk_frame_anatomy_submit *s,
    if (!n)
       return;
 
+   const bool allow_hw_ts =
+#ifdef _WIN32
+      !agx_chip_g17_m5(dev->dev.chip);
+#else
+      true;
+#endif
    /* First and last recorded hardware command of the submit (one command
     * when n == 1). Claiming happens in the payload copy the kernel reads. */
    const unsigned edges[2] = {0, n - 1};
@@ -1164,6 +1188,8 @@ hk_frame_anatomy_prepare(struct hk_frame_anatomy_submit *s,
          util_dynarray_element(&s->recs, struct hk_frame_anatomy_rec, edges[e]);
       void *cmd = hk_fa_payload_cmd(rec, payload, payload_size, NULL);
       if (!cmd)
+         continue;
+      if (!allow_hw_ts)
          continue;
       if (rec->kind == 'R')
          hk_fa_claim_render(fa, rec, cmd);

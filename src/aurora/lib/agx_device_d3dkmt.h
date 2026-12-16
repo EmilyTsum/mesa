@@ -182,6 +182,33 @@ bool agx_d3dkmt_queue_last_fence(struct agx_device *dev, uint32_t queue_id,
  * when `queue_id == 0`) down to KMD as a single multi-command submission. */
 int agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id);
 
+/* Non-blocking empty-submit wait-and-signal bridge. Advances output targets
+ * synchronously and offloads waiting on already-submitted same-queue fences
+ * plus CPU-signaling outputs to a background worker thread. Returns 0 if
+ * accepted (or completed inline), -1 if caller must fall back to sync wait. */
+int agx_d3dkmt_async_empty_submit(
+   struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
+   uint64_t queue_point, const uint32_t *wait_handles,
+   const uint64_t *wait_points, uint32_t wait_count,
+   const uint32_t *sig_handles, const uint64_t *sig_points,
+   uint32_t sig_count);
+
+/* Wait until all in-flight async empty-submit signals have been published. */
+void agx_d3dkmt_async_empty_drain(struct agx_device *dev);
+
+/* Query (and optionally NT-handle export) the shared monitored fence for
+ * `queue_id` covering `queue_syncobj`/`queue_point` and `wait_handles` so a
+ * D3D11/DXGI WSI presenter can GPU-wait via ID3D11DeviceContext4::Wait instead
+ * of stalling the presentation worker on WaitForFences. Returns true when
+ * `*out_wait_val` on `*out_fence_id` strictly covers all producer work
+ * (`*out_wait_val == 0` means already complete on GPU). */
+bool agx_d3dkmt_queue_present_sync(
+   struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
+   uint64_t queue_point, const uint32_t *wait_handles,
+   const uint64_t *wait_points, uint32_t wait_count,
+   uint64_t *out_fence_id, uint64_t *out_wait_val,
+   uintptr_t *out_nt_handle);
+
 /* Deferred residency, off by default. When on, a new allocation's
  * MakeResident and its VA MAP are not waited for on the CPU: the next submit
  * makes its context wait for the paging and VA fences on the GPU, and the

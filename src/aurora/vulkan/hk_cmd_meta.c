@@ -4731,7 +4731,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       unsigned uint4s = size / 16;
       unsigned bytes = uint4s * 16;
 
-      libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src);
+      libagx_copy_uint4(cmd, agx_1d(uint4s), AGX_BARRIER_ALL, dst, src, 0u);
 
       dst += bytes;
       src += bytes;
@@ -7499,7 +7499,7 @@ hk_g17p_copy_raw_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
                    dst_addr, dst_off, dst_layout->size_B, src_addr, src_off,
                    src_layout->size_B, linear_slice_B)) {
                libagx_copy_uint4(cmd, agx_1d((uint32_t)(linear_slice_B >> 4)),
-                                 AGX_BARRIER_OVERLAP, dst_addr, src_addr);
+                                 AGX_BARRIER_OVERLAP, dst_addr, src_addr, 0u);
                if (vk_command_buffer_has_error(&cmd->vk))
                   return;
                continue;

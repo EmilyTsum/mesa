@@ -1120,6 +1120,8 @@ aurora_d3d12_alloc_heap_backing(struct aurora_d3d12_device *dev,
                        !(heap->agx_bo->flags & AGX_BO_PRIMARY)) {
                agx_d3dkmt_bo_set_ambient_cpu_read(heap->agx_bo->dev, heap->agx_bo,
                                                   false, false);
+               agx_d3dkmt_bo_set_conservative_write(heap->agx_bo->dev,
+                                                    heap->agx_bo, false);
             }
          }
 

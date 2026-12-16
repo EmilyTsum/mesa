@@ -1352,9 +1352,26 @@ struct libagx_indirect_vdm_desc {
    /* Optional writable VA aliasing ioto_out for W^X platforms (e.g. WDDM) where
     * USC-executable mappings are read+execute only. 0 means write to ioto_out. */
    uint64_t ioto_write_out;
+   /* Optional pointer to libagx_indirect_ia_stats_desc when IA/VS/clipper
+    * pipeline statistics queries are active on this non-restart indirect draw. */
+   uint64_t ia_stats_desc;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_desc) == 312,
+static_assert(sizeof(struct libagx_indirect_vdm_desc) == 320,
               "indirect VDM builder host/device ABI");
+
+struct libagx_indirect_ia_stats_desc {
+   uint64_t ia_vertices;
+   uint64_t ia_primitives;
+   uint64_t vs_invocations;
+   uint64_t c_prims;
+   uint64_t c_invs;
+   uint32_t enabled_mask;
+   uint32_t prim;
+   uint32_t verts_per_patch;
+   uint32_t pad;
+};
+static_assert(sizeof(struct libagx_indirect_ia_stats_desc) == 56,
+              "indirect IA stats host/device ABI");
 
 static inline uint64_t
 libagx_ioto_ldimm_long_immediate(uint32_t immediate)
@@ -1748,7 +1765,7 @@ libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
  * chunk).
  */
 #define LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE       256u
-#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     65536u
+#define LIBAGX_INDIRECT_VDM_COALESCE_MAX_DRAWS     524288u
 #define LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS 32u
 
 #ifdef __OPENCL_VERSION__
@@ -1771,8 +1788,15 @@ struct libagx_indirect_vdm_coalesce_desc {
    uint32_t chunk_vdm_stride_B;
    /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
+   /* Optional GPU atomic byte bump counter (global uint32_t *) for compact
+    * per-run Ioto allocation into base.ioto_out / base.ioto_write_out. When 0,
+    * workgroups index statically at wg_start * ioto_stride_B. */
+   uint64_t ioto_bump_va;
+   /* Byte capacity of base.ioto_out when ioto_bump_va != 0. */
+   uint32_t ioto_pool_size_B;
+   uint32_t _pad_ioto;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 336,
+static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 360,
               "coalesced indirect VDM builder host/device ABI");
 
 struct libagx_indirect_cmd_u32 {
@@ -1918,12 +1942,12 @@ libagx_indirect_vdm_coalesce_chunk_classify(
  * Works identically for num_runs == 0 (writes a single VDM Stream Link at
  * offset 0 of the chunk slice). */
 static inline void
-libagx_indirect_vdm_coalesce_chunk_emit(
+libagx_indirect_vdm_coalesce_chunk_emit_at(
    CONST struct libagx_indirect_vdm_coalesce_desc *desc, uint32_t wg,
    uint32_t lid, uint32_t count, uint32_t num_runs,
    LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
    LIBAGX_LOCAL const uint16_t *sh_run_start,
-   LIBAGX_LOCAL const uint16_t *sh_run_end)
+   LIBAGX_LOCAL const uint16_t *sh_run_end, uint64_t ioto_byte_off)
 {
    const bool indexed =
       (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
@@ -1946,13 +1970,10 @@ libagx_indirect_vdm_coalesce_chunk_emit(
    const uint64_t wg_sub_vdm =
       desc->base.sub_vdm + (uint64_t)wg * desc->chunk_vdm_stride_B;
    const uint64_t wg_ioto_out =
-      desc->base.ioto_out
-         ? (desc->base.ioto_out + (uint64_t)wg_start * desc->base.ioto_stride_B)
-         : 0u;
+      desc->base.ioto_out ? (desc->base.ioto_out + ioto_byte_off) : 0u;
    const uint64_t wg_ioto_write_out =
       desc->base.ioto_write_out
-         ? (desc->base.ioto_write_out +
-            (uint64_t)wg_start * desc->base.ioto_stride_B)
+         ? (desc->base.ioto_write_out + ioto_byte_off)
          : 0u;
    const uint64_t wg_cmds_va =
       desc->coalesced_cmds_out + (uint64_t)wg_start * cmd_stride_B;
@@ -1967,6 +1988,20 @@ libagx_indirect_vdm_coalesce_chunk_emit(
          &desc->base, tid, num_runs, wg_sub_vdm, wg_ioto_out,
          wg_ioto_write_out, wg_cmds_va, cmd_stride_B, end_link);
    }
+}
+
+static inline void
+libagx_indirect_vdm_coalesce_chunk_emit(
+   CONST struct libagx_indirect_vdm_coalesce_desc *desc, uint32_t wg,
+   uint32_t lid, uint32_t count, uint32_t num_runs,
+   LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
+   LIBAGX_LOCAL const uint16_t *sh_run_start,
+   LIBAGX_LOCAL const uint16_t *sh_run_end)
+{
+   const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+   libagx_indirect_vdm_coalesce_chunk_emit_at(
+      desc, wg, lid, count, num_runs, sh_cmd, sh_run_start, sh_run_end,
+      (uint64_t)wg_start * desc->base.ioto_stride_B);
 }
 
 /* Software task stage (G17P): one record per task draw. The task kernel

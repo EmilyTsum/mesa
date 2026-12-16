@@ -4731,6 +4731,20 @@ struct hk_cmd_buffer {
        * bounding LOW_VA pressure across repeated indirect-count commands. */
       size_t indirect_vdm_ioto_bytes;
 
+      /* Shared GPU-bump-allocated Ioto pool partitioned into 4 rotating
+       * sub-pools so adjacent render passes do not serialize waiting to reuse
+       * the previous render's Ioto memory. */
+#define HK_INDIRECT_IOTO_POOL_SLOTS 4
+      uint64_t indirect_ioto_pool_va;
+      uint64_t indirect_ioto_pool_write_va;
+      uint64_t indirect_ioto_bump_va;
+      uint32_t indirect_ioto_pool_slot_B;
+      uint32_t indirect_ioto_pool_next_slot;
+      uint32_t indirect_ioto_pool_cur_slot;
+      bool indirect_ioto_pool_zeroed;
+      struct hk_cs *indirect_ioto_pool_cur_cs;
+      struct hk_cs *indirect_ioto_pool_slot_cs[HK_INDIRECT_IOTO_POOL_SLOTS];
+
       /* Per recording; reported at submission so reused command buffers are
        * counted each time. Reasons overlap, total counts physical splits. */
       struct {
@@ -6462,6 +6476,33 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       *ptr = NULL;
    }
 
+#ifdef _WIN32
+   /* AppleAgxWddm caps linear M5 (G17G) compute control streams at 64 KiB
+    * (AGXW_G17_M5_COMPUTE_STREAM_BYTES) and forbids CDM stream links, while
+    * HK_M5_CDM_ROOT_SIZE is 32 KiB (with 2 KiB HK_CS_SPACE_PADDING) and M5
+    * compute dispatch sites reserve 0x2000 bytes via hk_ensure_cs_has_space().
+    * Rotate onto a fresh linear CDM stream before the next dispatch's
+    * hk_ensure_cs_has_space(0x2000) could emit a CDM stream link, and order
+    * the new stream after the rotated predecessor. */
+   struct hk_cs *m5_rotated_prev = NULL;
+   if (compute && *ptr &&
+       agx_chip_g17_m5(hk_cmd_buffer_device(cmd)->dev.chip) &&
+       !cmd->sync.pin_cs && !cmd->state.imm_write_recording &&
+       !cmd->state.pending_indirect_recording &&
+       !cmd->state.query_reset_recording &&
+       !cmd->state.robust_index_recording &&
+       !cmd->state.g17p_mesh_skip_recording &&
+       ((*ptr)->stream_linked ||
+        !hk_cs_space_fits(
+           (size_t)((uint8_t *)(*ptr)->end - (uint8_t *)(*ptr)->current),
+           0x2000u + 0x400u, AGX_CDM_STREAM_LINK_LENGTH))) {
+      m5_rotated_prev = *ptr;
+      hk_cmd_buffer_end_compute_internal(cmd, ptr);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return NULL;
+   }
+#endif
+
    /* A recorded dependency may have ordered the open general compute stream
     * after work that follows it in the list. It is then ended, and the work
     * goes into a stream positioned after that requirement. Work of a new
@@ -6579,6 +6620,13 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          !cmd->sync.xfer_depth && !cmd->sync.brl_transition_active &&
          !cmd->sync.kind_override;
       hk_sync_stream_created(cmd, cs, ptr, compute);
+#ifdef _WIN32
+      if (m5_rotated_prev) {
+         struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {0};
+         dep[hk_sync_sq(m5_rotated_prev)].cut = m5_rotated_prev;
+         hk_sync_apply_dep(cmd, cs, dep);
+      }
+#endif
       if (!compute && cmd->used_gfx &&
           cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
          cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;

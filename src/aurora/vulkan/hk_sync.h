@@ -1161,6 +1161,7 @@ void hk_sync_vertex_ubo(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_restore_usc_inval(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 void hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd);
+void hk_sync_pre_gfx_wait_cs(struct hk_cmd_buffer *cmd, struct hk_cs *src_cs);
 bool hk_sync_post_gfx_precedes_src(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *post_gfx, uint16_t scope);
 void hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,

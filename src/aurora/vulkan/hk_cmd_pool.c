@@ -239,7 +239,11 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 
-   if (min_size > HK_CMD_SLAB_MAX_SIZE)
+   const uint64_t slab_max =
+      class == HK_CMD_SLAB_IOTO_GPU
+         ? HK_CMD_IOTO_GPU_SLAB_MAX_SIZE
+         : (gpu_only ? HK_CMD_GPU_SLAB_MAX_SIZE : HK_CMD_SLAB_MAX_SIZE);
+   if (min_size > slab_max)
       return NULL;
 
    struct hk_vdm_slab *slab =
@@ -249,9 +253,9 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
       return NULL;
 
    uint32_t size = dev->vdm.next_size[class] ?: HK_CMD_BO_SIZE;
-   while (size < min_size && size < HK_CMD_SLAB_MAX_SIZE)
-      size = MIN2(size * 2, HK_CMD_SLAB_MAX_SIZE);
-   dev->vdm.next_size[class] = MIN2(size * 2, HK_CMD_SLAB_MAX_SIZE);
+   while (size < min_size && size < slab_max)
+      size = MIN2(size * 2, slab_max);
+   dev->vdm.next_size[class] = MIN2(size * 2, slab_max);
    slab->bo = agx_bo_create(&dev->dev, size, 0, flags, labels[class]);
    if (!slab->bo) {
       vk_free(&dev->vk.alloc, slab);
@@ -353,7 +357,10 @@ hk_cmd_pool_alloc_span(struct hk_cmd_pool *pool, enum hk_cmd_slab_class class,
 {
    struct hk_device *dev = hk_cmd_pool_device(pool);
    const bool gpu_only = hk_cmd_slab_is_gpu_only(class);
-   const uint64_t max_size = gpu_only ? HK_CMD_SLAB_MAX_SIZE : HK_CMD_BO_SIZE;
+   const uint64_t max_size =
+      class == HK_CMD_SLAB_IOTO_GPU
+         ? HK_CMD_IOTO_GPU_SLAB_MAX_SIZE
+         : (gpu_only ? HK_CMD_GPU_SLAB_MAX_SIZE : HK_CMD_BO_SIZE);
    if (!size || size > max_size || !alignment || !ptr || !allocation)
       return vk_error(pool, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
@@ -577,12 +584,27 @@ hk_device_free_span(struct hk_device *dev, struct hk_vdm_allocation *allocation)
    simple_mtx_lock(&dev->vdm.lock);
    util_vma_heap_free(&slab->heap, allocation->addr, allocation->size);
    list_move_to(&slab->link, &dev->vdm.slabs[slab->class]);
-   /* An idle slab is kept only if it is the sole one with room, so that a
-    * recording that frees its last span and starts again does not rebuild it,
-    * and a burst of one-shot recordings gives its memory back. */
-   if (!--slab->spans && !list_is_singular(&dev->vdm.slabs[slab->class])) {
-      list_del(&slab->link);
-      hk_vdm_slab_destroy(dev, slab);
+   /* Retain idle slabs up to a per-class budget so multi-slab frames (e.g.
+    * 200k-draw indirect VDM/data slabs recycled on every command-buffer reset)
+    * do not destroy/UNMAP and recreate/MAP slabs every frame (which forces
+    * synchronous D3DKMTUpdateGpuVirtualAddress + va_fence waits on WDDM). */
+   if (!--slab->spans) {
+      const bool gpu_only = hk_cmd_slab_is_gpu_only(slab->class);
+      const uint64_t idle_budget =
+         gpu_only ? (256ull * 1024ull * 1024ull) : (32ull * 1024ull * 1024ull);
+      uint64_t idle_bytes = 0;
+      unsigned idle_count = 0;
+      list_for_each_entry(struct hk_vdm_slab, it,
+                          &dev->vdm.slabs[slab->class], link) {
+         if (it->spans == 0) {
+            idle_bytes += it->bo->size;
+            idle_count++;
+         }
+      }
+      if (idle_count > 1 && idle_bytes > idle_budget) {
+         list_del(&slab->link);
+         hk_vdm_slab_destroy(dev, slab);
+      }
    }
    simple_mtx_unlock(&dev->vdm.lock);
    free(allocation);

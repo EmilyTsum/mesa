@@ -4253,6 +4253,9 @@ agx_ilp_agx3b_fragment_max_halves(const agx_context *ctx)
       else
          max_halves = MIN2(max_halves, 160);
    }
+   unsigned heavy_cap = agx_agx3b_heavy_tex_cap_for_ctx(ctx);
+   if (heavy_cap)
+      max_halves = MIN2(max_halves, (int)heavy_cap);
    return max_halves;
 }
 
@@ -4311,6 +4314,10 @@ static unsigned
 agx_ilp_effective_register_budget(agx_context *ctx)
 {
    unsigned budget = agx3_register_budget(ctx);
+   unsigned heavy_cap = agx_agx3b_heavy_tex_cap_for_ctx(ctx);
+   if (heavy_cap && heavy_cap < budget)
+      budget = heavy_cap;
+
    if (ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble ||
        ctx->key->is_helper)
       return budget;

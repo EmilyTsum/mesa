@@ -142,6 +142,45 @@ agx_d3dkmt_flush_queue(struct agx_device *dev, uint32_t queue_id)
    return 0;
 }
 
+int
+agx_d3dkmt_async_empty_submit(
+   struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
+   uint64_t queue_point, const uint32_t *wait_handles,
+   const uint64_t *wait_points, uint32_t wait_count,
+   const uint32_t *sig_handles, const uint64_t *sig_points,
+   uint32_t sig_count)
+{
+   (void)dev, (void)queue_id, (void)queue_syncobj, (void)queue_point,
+      (void)wait_handles, (void)wait_points, (void)wait_count,
+      (void)sig_handles, (void)sig_points, (void)sig_count;
+   return -1;
+}
+
+void
+agx_d3dkmt_async_empty_drain(struct agx_device *dev)
+{
+   (void)dev;
+}
+
+bool
+agx_d3dkmt_queue_present_sync(
+   struct agx_device *dev, uint32_t queue_id, uint32_t queue_syncobj,
+   uint64_t queue_point, const uint32_t *wait_handles,
+   const uint64_t *wait_points, uint32_t wait_count,
+   uint64_t *out_fence_id, uint64_t *out_wait_val,
+   uintptr_t *out_nt_handle)
+{
+   (void)dev, (void)queue_id, (void)queue_syncobj, (void)queue_point,
+      (void)wait_handles, (void)wait_points, (void)wait_count;
+   if (out_fence_id)
+      *out_fence_id = 0;
+   if (out_wait_val)
+      *out_wait_val = 0;
+   if (out_nt_handle)
+      *out_nt_handle = 0;
+   return false;
+}
+
 uint64_t
 agx_d3dkmt_device_vm_key(const struct agx_device *dev)
 {

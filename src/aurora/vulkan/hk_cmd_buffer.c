@@ -2127,10 +2127,10 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
          !agx_chip_g17_m5(dev->dev.chip) ||
          (last && !last->stream_linked && !cs->stream_linked &&
           hk_cs_space_fits((size_t)((uint8_t *)last->end - (uint8_t *)last->current),
-                           (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start),
+                           (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start) + 64u,
                            AGX_CDM_STREAM_LINK_LENGTH) &&
           ((size_t)((uint8_t *)last->current - (uint8_t *)last->start) +
-           (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start)) <= 65532u);
+           (size_t)((uint8_t *)cs->current - (uint8_t *)cs->start) + 64u) <= 65536u);
 #else
       const bool m5_win_merge_ok = true;
 #endif
@@ -3737,9 +3737,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    }
    const bool narrow = hk_cdm_flush_narrow_enabled();
    const bool alias_scope = hk_cmd_alias_scope(cmd);
-   const bool gfx_open = cmd->current_cs.gfx ||
-                         cmd->current_cs.pre_gfx ||
-                         cmd->current_cs.post_gfx;
+   const bool gfx_open =
+      cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
+      (cmd->current_cs.post_gfx &&
+       cmd->current_cs.post_gfx->sync.kind != HK_SYNC_STAMP);
    /* Keep wide-visibility CDM firmware (AGX_CS_GENERATION_G15 / RTKit 2419)
     * on the conservative pre-narrowing barrier checks while applying the
     * refinements on HAL200 / HAL300. */

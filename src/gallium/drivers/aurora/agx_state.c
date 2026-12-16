@@ -7437,7 +7437,7 @@ agx_update_tcs(struct agx_context *ctx, const struct pipe_draw_info *info)
 
    struct agx_device *dev = agx_device(ctx->base.screen);
    union asahi_shader_key key = {
-      .cs.custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+      .cs.custom_borders = agx_chip_agx3_path(dev->chip) &&
                            ctx->stage[MESA_SHADER_TESS_CTRL].custom_borders,
    };
    agx_update_shader(ctx, &ctx->tcs, MESA_SHADER_TESS_CTRL, &key);
@@ -7512,7 +7512,7 @@ agx_update_gs(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_device *dev = agx_device(ctx->base.screen);
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    struct asahi_gs_shader_key key = {
-      .custom_borders = agx_chip_native_or_g18g(dev->chip) &&
+      .custom_borders = agx_chip_agx3_path(dev->chip) &&
                         ctx->stage[MESA_SHADER_GEOMETRY].custom_borders,
    };
    if (agx_chip_native_agx3(dev->chip) || agx_chip_hal300_path(dev->chip)) {

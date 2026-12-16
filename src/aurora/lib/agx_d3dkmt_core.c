@@ -13,7 +13,7 @@
 /* Self-contained Mesa headers (stdint/stdbool only): the M5 address layout
  * and the fixed zero/scratch page addresses VM_CREATE must reserve. */
 #include "agx_abi.h"
-#include "agx_m5_va.h"
+#include "agx3c_va.h"
 
 #include <stdlib.h>
 #include <string.h>

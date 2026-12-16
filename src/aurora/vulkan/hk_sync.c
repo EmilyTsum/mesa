@@ -1242,6 +1242,16 @@ hk_sync_invalidate_usc_anchor(struct hk_cmd_buffer *cmd)
 }
 
 void
+hk_sync_pre_gfx_wait_cs(struct hk_cmd_buffer *cmd, struct hk_cs *src_cs)
+{
+   if (!cmd->current_cs.pre_gfx || !src_cs || src_cs == cmd->current_cs.gfx)
+      return;
+   struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {{0}};
+   dep[hk_sync_sq(src_cs)].cut = src_cs;
+   hk_sync_stream_wait(cmd->current_cs.pre_gfx, dep);
+}
+
+void
 hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    hk_sync_restore_usc_inval(cmd, cs);

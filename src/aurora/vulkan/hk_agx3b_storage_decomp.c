@@ -5,11 +5,13 @@
 
 #include "hk_agx3b_storage_decomp.h"
 
-#include <sched.h>
+#include "c11/threads.h"
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef HAVE_LIBDRM
 #include <xf86drm.h>
+#endif
 
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
@@ -22,6 +24,7 @@
 #include "hk_queue.h"
 #include "hk_render_pack.h"
 #include "hk_sync.h"
+#include "hk_syncobj.h"
 #include "util/log.h"
 #include "util/os_time.h"
 #include "util/u_atomic.h"
@@ -816,8 +819,8 @@ wait_and_prune_inflight(struct hk_device *dev, struct hk_image *image,
       if (wait_queue && wait_queue->drm.syncobj && wait_point) {
          int ret;
          do {
-            ret = drmSyncobjTimelineWait(
-               dev->dev.fd, &wait_queue->drm.syncobj, &wait_point, 1,
+            ret = hk_syncobj_timeline_wait(
+               dev, &wait_queue->drm.syncobj, &wait_point, 1,
                INT64_MAX, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
          } while (ret == -EINTR);
          if (!ret) {
@@ -828,7 +831,7 @@ wait_and_prune_inflight(struct hk_device *dev, struct hk_image *image,
       }
 
       if (pending_submit) {
-         sched_yield();
+         thrd_yield();
          continue;
       }
       break;
@@ -2349,9 +2352,10 @@ entry_producer_retired(struct hk_device *dev,
    if (p_atomic_read(&e->producer_queue->drm.signalled_value) >=
        e->producer_point)
       return true;
-   if (dev && dev->dev.fd > 0 && e->producer_queue->drm.syncobj) {
+   if (dev && (dev->vk.sync || dev->dev.fd > 0) &&
+       e->producer_queue->drm.syncobj) {
       uint64_t queried = 0;
-      if (!drmSyncobjQuery2(dev->dev.fd, &e->producer_queue->drm.syncobj,
+      if (!hk_syncobj_query(dev, &e->producer_queue->drm.syncobj,
                             &queried, 1, 0) &&
           queried >= e->producer_point) {
          hk_queue_note_signalled(e->producer_queue, queried);
@@ -3323,8 +3327,7 @@ acquire_prep_slot(struct hk_device *dev, struct hk_queue *queue,
       }
       if (pass == 0 && queue->drm.syncobj) {
          uint64_t queried = 0;
-         if (!drmSyncobjQuery2(dev->dev.fd, &queue->drm.syncobj, &queried, 1,
-                               0) &&
+         if (!hk_syncobj_query(dev, &queue->drm.syncobj, &queried, 1, 0) &&
              queried > done) {
             hk_queue_note_signalled(queue, queried);
             done = queried;

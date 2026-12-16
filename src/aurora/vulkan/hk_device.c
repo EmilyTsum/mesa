@@ -986,11 +986,12 @@ hk_build_g17p_grid_helper(struct hk_device *dev,
 
    nir_def *global = nir_imul(&b, groups, local);
 
-   nir_store_global(&b, global, geometry_addr, .align_mul = 4);
+   nir_store_global(&b, global, geometry_addr, .align_mul = 4,
+                    .access = ACCESS_COHERENT);
    nir_store_global(&b, local,
                     nir_iadd_imm(&b, geometry_addr,
                                  AGX3_G17P_INDIRECT_GEOMETRY_LOCAL_OFFSET),
-                    .align_mul = 4);
+                    .align_mul = 4, .access = ACCESS_COHERENT);
 
    struct vk_shader_compile_info info = {
       .nir = b.shader,

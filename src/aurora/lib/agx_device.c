@@ -1599,6 +1599,24 @@ agx_vm_status_word(struct agx_device *dev)
 }
 
 bool
+agx_aurora_v2_has_progress_timeline(const struct agx_device *dev)
+{
+   (void)dev;
+   return false;
+}
+
+bool
+agx_aurora_v2_queue_completed_timeline(struct agx_device *dev,
+                                       uint32_t queue_id,
+                                       uint64_t *done_out)
+{
+   (void)dev;
+   (void)queue_id;
+   (void)done_out;
+   return false;
+}
+
+bool
 agx_compute_ray_query(const struct agx_device *dev)
 {
    (void)dev;

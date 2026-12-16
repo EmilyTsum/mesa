@@ -39,10 +39,73 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
  * `count` writes the returning VDM Stream Link so culled slots above `count`
  * are never parsed by the VDM.
  */
+static inline void
+libagx_atomic_add_stat_u64(uint64_t addr, uint32_t val)
+{
+   global uint32_t *dst = (global uint32_t *)(uintptr_t)addr;
+   uint32_t prev = atomic_add(dst, val);
+   if (prev + val < prev)
+      atomic_add(dst + 1, 1u);
+}
+
+static inline void
+libagx_commit_ia_stats(constant struct libagx_indirect_ia_stats_desc *st,
+                       uint32_t total_v, uint32_t total_p)
+{
+   const uint32_t mask = st->enabled_mask;
+   if (total_v) {
+      if (mask & (1u << 0))
+         libagx_atomic_add_stat_u64(st->ia_vertices, total_v);
+      if (mask & (1u << 2))
+         libagx_atomic_add_stat_u64(st->vs_invocations, total_v);
+   }
+   if (total_p) {
+      if (mask & (1u << 1))
+         libagx_atomic_add_stat_u64(st->ia_primitives, total_p);
+      if (mask & (1u << 3))
+         libagx_atomic_add_stat_u64(st->c_prims, total_p);
+      if (mask & (1u << 4))
+         libagx_atomic_add_stat_u64(st->c_invs, total_p);
+   }
+}
+
 KERNEL(128)
 libagx_build_indirect_vdm(constant struct libagx_indirect_vdm_desc *desc)
 {
-   libagx_build_indirect_vdm_sublane(desc, cl_global_id.x);
+   const uint32_t tid = cl_global_id.x;
+   libagx_build_indirect_vdm_sublane(desc, tid);
+
+   if (desc->ia_stats_desc) {
+      constant struct libagx_indirect_ia_stats_desc *st =
+         (constant struct libagx_indirect_ia_stats_desc *)(uintptr_t)
+            desc->ia_stats_desc;
+      uint32_t count = desc->max_draw_count;
+      if (desc->count_buffer) {
+         uint32_t raw_count =
+            *(const global uint32_t *)(uintptr_t)desc->count_buffer;
+         if (raw_count < count)
+            count = raw_count;
+      }
+      const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+      const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
+      uint32_t v = 0u, p = 0u;
+      if (sublane == 0u && draw < count) {
+         const global uint32_t *src = (const global uint32_t *)(uintptr_t)(
+            desc->in_buffer + (uint64_t)draw * desc->in_stride_B);
+         const uint32_t c0 = src[0];
+         const uint32_t c1 = src[1];
+         if (c0 && c1) {
+            v = c0 * c1;
+            p = poly_decomposed_prims_for_vertices_with_tess(
+                   (enum mesa_prim)st->prim, c0, st->verts_per_patch) *
+                c1;
+         }
+      }
+      const uint32_t sg_v = sub_group_reduce_add(v);
+      const uint32_t sg_p = sub_group_reduce_add(p);
+      if (get_sub_group_local_id() == 0u && (sg_v || sg_p))
+         libagx_commit_ia_stats(st, sg_v, sg_p);
+   }
 }
 
 static inline uint32_t
@@ -90,6 +153,8 @@ libagx_build_indirect_vdm_coalesce(
    local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
    local uint32_t sh_total;
+   local uint32_t sh_ioto_off;
+   local uint32_t sh_emit_runs;
 
    const uint32_t lid = cl_local_id.x;
    const uint32_t wg = cl_group_id.x;
@@ -119,6 +184,24 @@ libagx_build_indirect_vdm_coalesce(
       return;
    }
 
+   if (desc->base.ia_stats_desc) {
+      constant struct libagx_indirect_ia_stats_desc *st =
+         (constant struct libagx_indirect_ia_stats_desc *)(uintptr_t)
+            desc->base.ia_stats_desc;
+      const uint32_t v = nonempty ? (cmd.count * cmd.instance_count) : 0u;
+      const uint32_t p =
+         nonempty ? (poly_decomposed_prims_for_vertices_with_tess(
+                        (enum mesa_prim)st->prim, cmd.count,
+                        st->verts_per_patch) *
+                     cmd.instance_count)
+                  : 0u;
+      uint32_t wg_v = 0u, wg_p = 0u;
+      (void)libagx_wg_scan_exclusive_u32(v, sh_sg_sums, &sh_total, &wg_v);
+      (void)libagx_wg_scan_exclusive_u32(p, sh_sg_sums, &sh_total, &wg_p);
+      if (lid == 0u && (wg_v || wg_p))
+         libagx_commit_ia_stats(st, wg_v, wg_p);
+   }
+
    if (nonempty)
       sh_cmd[compact_idx] = cmd;
    barrier(CLK_LOCAL_MEM_FENCE);
@@ -136,10 +219,29 @@ libagx_build_indirect_vdm_coalesce(
       sh_run_start[run_id] = (uint16_t)lid;
    if (is_end)
       sh_run_end[(run_id + is_start) - 1u] = (uint16_t)lid;
+   if (desc->ioto_bump_va && desc->base.ioto_out && lid == 0u) {
+      const uint32_t need_B = num_runs * desc->base.ioto_stride_B;
+      const uint32_t off_B = atomic_add(
+         (volatile global uint32_t *)(uintptr_t)desc->ioto_bump_va, need_B);
+      if (off_B <= desc->ioto_pool_size_B &&
+          need_B <= desc->ioto_pool_size_B - off_B) {
+         sh_ioto_off = off_B;
+         sh_emit_runs = num_runs;
+      } else {
+         sh_ioto_off = 0u;
+         sh_emit_runs = 0u;
+      }
+   }
    barrier(CLK_LOCAL_MEM_FENCE);
 
-   libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
-                                           sh_cmd, sh_run_start, sh_run_end);
+   if (desc->ioto_bump_va && desc->base.ioto_out) {
+      libagx_indirect_vdm_coalesce_chunk_emit_at(
+         desc, wg, lid, count, sh_emit_runs, sh_cmd, sh_run_start, sh_run_end,
+         (uint64_t)sh_ioto_off);
+   } else {
+      libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
+                                              sh_cmd, sh_run_start, sh_run_end);
+   }
 }
 
 /*

@@ -3868,6 +3868,17 @@ g16_load_is_mergeable(const nir_intrinsic_instr *in)
 }
 
 static bool
+g16_bounded_load_is_mergeable(const nir_intrinsic_instr *in)
+{
+   if (!nir_intrinsic_has_access(in))
+      return false;
+   const enum gl_access_qualifier access = nir_intrinsic_access(in);
+   if (access & (ACCESS_VOLATILE | ACCESS_ATOMIC))
+      return false;
+   return true;
+}
+
+static bool
 g16_offset_aligned(nir_scalar s, uint32_t mask, unsigned depth,
                    bool allow_uadd_sat)
 {
@@ -3989,7 +4000,8 @@ g16_offset_aligned_in_bounds(nir_scalar s, uint32_t mask, unsigned depth)
 }
 
 static bool
-g16_bounded_can_move(nir_instr *first, nir_instr *last, bool readonly)
+g16_bounded_can_move_ex(nir_instr *first, nir_instr *last, bool readonly,
+                        bool allow_coherent_loads)
 {
    for (nir_instr *instr = nir_instr_next(first); instr != last;
         instr = nir_instr_next(instr)) {
@@ -3999,8 +4011,11 @@ g16_bounded_can_move(nir_instr *first, nir_instr *last, bool readonly)
          nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
          if (nir_intrinsic_infos[in->intrinsic].flags &
              NIR_INTRINSIC_CAN_ELIMINATE) {
+            const enum gl_access_qualifier stop =
+               allow_coherent_loads ? ACCESS_VOLATILE
+                                    : (ACCESS_VOLATILE | ACCESS_COHERENT);
             if (nir_intrinsic_has_access(in) &&
-                (nir_intrinsic_access(in) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+                (nir_intrinsic_access(in) & stop))
                return false;
             continue;
          }
@@ -4033,6 +4048,12 @@ g16_bounded_can_move(nir_instr *first, nir_instr *last, bool readonly)
    return true;
 }
 
+static bool
+g16_bounded_can_move(nir_instr *first, nir_instr *last, bool readonly)
+{
+   return g16_bounded_can_move_ex(first, last, readonly, false);
+}
+
 struct g16_merge_unit {
    unsigned start;
    unsigned count;
@@ -4044,12 +4065,20 @@ struct g16_merge_unit {
 static bool
 g16_unit_offset_aligned(const struct g16_word_read *r, uint32_t total_B)
 {
-   if (total_B != 4 && total_B != 8 && total_B != 16)
-      return false;
-   const uint32_t mask = total_B - 1;
    /* r->w.offset_def has constant r->unsat_const; actual offset is
     * r->w.offset_def + (r->w.offset.constant - r->unsat_const). */
    const uint32_t sat_k = r->w.offset.constant - r->unsat_const;
+   if (total_B == 12) {
+      /* A 12-byte load at a 4-byte aligned offset with (off & 15) <= 4
+       * stays wholly within one 16-byte block (and therefore one 16 KiB page). */
+      if ((sat_k & 3u) != 0 || (sat_k & 15u) > 4u)
+         return false;
+      return g16_offset_aligned_in_bounds(
+         nir_scalar_resolved(r->w.offset_def, 0), 15u, 12);
+   }
+   if (total_B != 4 && total_B != 8 && total_B != 16)
+      return false;
+   const uint32_t mask = total_B - 1;
    if (sat_k & mask)
       return false;
    return g16_offset_aligned_in_bounds(
@@ -4189,7 +4218,7 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-            if (in->num_components != 1 || !g16_load_is_mergeable(in))
+            if (in->num_components != 1 || !g16_bounded_load_is_mergeable(in))
                continue;
             const unsigned bit_size = in->def.bit_size;
             if (bit_size != 8 && bit_size != 16 && bit_size != 32)
@@ -4255,9 +4284,14 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                r[g].w.load->intrinsic == nir_intrinsic_load_global_constant_bounded;
             const VkPipelineRobustnessBufferBehaviorEXT grp_rob =
                grp_constant ? ubo_robust : ssbo_robust;
+            /* Vulkan 1.0 robustBufferAccess only requires that out-of-bounds
+             * reads return values from within the buffer or zero; only
+             * robustBufferAccess2 requires strict per-component zero-fill when
+             * a vector load straddles the buffer end. */
             const bool grp_per_comp =
                r[g].w.bound != NULL &&
-               grp_rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+               grp_rob ==
+                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
             const bool grp_dyn32 =
                bit_size == 32 && r[g].w.bound != NULL &&
                !m5_offset_is_const(&r[g].w.offset);
@@ -4293,17 +4327,21 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                      if (r[j].w.load->instr.index > r[last].w.load->instr.index)
                         last = j;
                   }
+                  const bool is_coherent =
+                     (nir_intrinsic_access(r[i].w.load) & ACCESS_COHERENT) != 0;
                   const bool readonly =
-                     (nir_intrinsic_access(r[i].w.load) & ACCESS_NON_WRITEABLE) ||
-                     grp_constant;
+                     !is_coherent &&
+                     ((nir_intrinsic_access(r[i].w.load) & ACCESS_NON_WRITEABLE) ||
+                      grp_constant);
                   page_safe =
                      !r[i].w.bound ||
                      g16_unit_offset_aligned(&r[i], count * elem_B);
                   const bool page_ok = !grp_per_comp || page_safe;
                   if (page_ok &&
                       g16_group_no_wrap(nir, ranges, &r[i], count, &same_sat_base) &&
-                      g16_bounded_can_move(&r[first].w.load->instr,
-                                           &r[last].w.load->instr, readonly))
+                      g16_bounded_can_move_ex(&r[first].w.load->instr,
+                                              &r[last].w.load->instr, readonly,
+                                              is_coherent))
                      break;
                   count--;
                   if (count > 1)
@@ -4348,7 +4386,7 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                low->intrinsic == nir_intrinsic_load_global_constant ||
                low->intrinsic == nir_intrinsic_load_global_constant_offset ||
                low->intrinsic == nir_intrinsic_load_global_constant_bounded;
-            if (r[i].w.bound && constant)
+            if (r[i].w.bound && constant && !(access & ACCESS_COHERENT))
                access |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
             if (r[i].w.bound &&
                 (access & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
@@ -4367,7 +4405,9 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             nir_builder b =
                nir_builder_at(nir_before_instr(&r[u->first].w.load->instr));
             nir_def *x;
-            if (u->same_sat_base) {
+            if (m5_offset_is_const(&r[i].w.offset)) {
+               x = nir_imm_int(&b, r[i].w.offset.constant);
+            } else if (u->same_sat_base) {
                const uint32_t sat_k0 = r[i].w.offset.constant - r[i].unsat_const;
                x = sat_k0
                   ? nir_uadd_sat(&b, r[u->first].w.offset_def,
@@ -4390,11 +4430,15 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             } else {
                const VkPipelineRobustnessBufferBehaviorEXT rob =
                   constant ? ubo_robust : ssbo_robust;
+               /* See above: per-component clamping is only required for
+                * robustBufferAccess2; Vulkan 1.0 robustBufferAccess allows
+                * a single vector bounds check against the buffer end. */
                const bool needs_per_component =
-                  rob != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
-               const bool pow2_size =
-                  total_B == 4 || total_B == 8 || total_B == 16;
-               const bool page_safe = pow2_size && u->page_safe;
+                  rob ==
+                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+               const bool safe_size =
+                  total_B == 4 || total_B == 8 || total_B == 12 || total_B == 16;
+               const bool page_safe = safe_size && u->page_safe;
 
                if (!needs_per_component) {
                   nir_def *adj_bound =
@@ -9135,8 +9179,10 @@ hk_nir_lower_bounded_ssbo_vector_stores(
          unsigned g = 1;
          uint32_t span_B = it[i].count * it[i].elem_B;
          const bool robust_per_element =
-            (it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
-            (it[i].access & ACCESS_ROBUST_PER_COMPONENT) == 0;
+            (ssbo_robust !=
+             VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT) ||
+            ((it[i].access & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
+             (it[i].access & ACCESS_ROBUST_PER_COMPONENT) == 0);
          if (it[i].parsed.valid &&
              !(it[i].access & (ACCESS_VOLATILE | ACCESS_COHERENT))) {
             while (i + g < n && g < 16) {
@@ -11719,18 +11765,58 @@ d3d12_clamp_r11g11b10_vec(nir_builder *b, nir_def *val)
    return nir_vec(b, comps, val->num_components);
 }
 
+static bool
+hk_scalar_known_non_negative_float(nir_scalar s)
+{
+   if (nir_scalar_is_const(s)) {
+      float f = nir_scalar_as_float(s);
+      return !isnan(f) && f >= 0.0f;
+   }
+   if (!nir_scalar_is_alu(s))
+      return false;
+   nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_fabs)
+      return true;
+   if (op == nir_op_fmax) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar src = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(src)) {
+            float f = nir_scalar_as_float(src);
+            if (!isnan(f) && f >= 0.0f)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static nir_def *
 d3d12_clamp_f16_vec(nir_builder *b, nir_def *val)
 {
    const uint32_t saved_ctrl = b->fp_math_ctrl;
    b->fp_math_ctrl = nir_fp_no_fast_math;
 
-   nir_def *neg_max = nir_imm_float(b, -65504.0f);
+   bool all_non_neg = true;
+   for (unsigned c = 0; c < val->num_components; c++) {
+      if (!hk_scalar_known_non_negative_float(nir_scalar_resolved(val, c))) {
+         all_non_neg = false;
+         break;
+      }
+   }
+
    nir_def *pos_max = nir_imm_float(b, 65504.0f);
    nir_def *inf = nir_imm_float(b, INFINITY);
-   nir_def *clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
-   nir_def *res =
-      nir_bcsel(b, nir_flt(b, nir_fabs(b, val), inf), clamped, val);
+   nir_def *clamped;
+   nir_def *is_finite;
+   if (all_non_neg) {
+      clamped = nir_fmin(b, val, pos_max);
+      is_finite = nir_flt(b, val, inf);
+   } else {
+      nir_def *neg_max = nir_imm_float(b, -65504.0f);
+      clamped = nir_fmin(b, nir_fmax(b, val, neg_max), pos_max);
+      is_finite = nir_flt(b, nir_fabs(b, val), inf);
+   }
+   nir_def *res = nir_bcsel(b, is_finite, clamped, val);
 
    b->fp_math_ctrl = saved_ctrl;
    return res;
@@ -11795,20 +11881,34 @@ lower_d3d12_float_image_store(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *is_float = nir_ieq_imm(b, type, AGX_TEXTURE_TYPE_FLOAT);
    nir_def *is_r11 =
       nir_iand(b, is_float, nir_ieq_imm(b, channels, AGX_CHANNELS_R11G11B10));
-   nir_def *val_r11 = d3d12_clamp_r11g11b10_vec(b, val);
 
-   nir_def *res;
+   nir_def *need_clamp;
+   nir_def *is_f16 = NULL;
    if (bit_size == 32) {
       nir_def *is_16 = nir_ior(
          b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
          nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16),
                  nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)));
-      nir_def *is_f16 = nir_iand(b, is_float, is_16);
-      nir_def *val_f16 = d3d12_clamp_f16_vec(b, val);
-      res = nir_bcsel(b, is_r11, val_r11, nir_bcsel(b, is_f16, val_f16, val));
+      is_f16 = nir_iand(b, is_float, is_16);
+      need_clamp = nir_ior(b, is_r11, is_f16);
    } else {
-      res = nir_bcsel(b, is_r11, val_r11, val);
+      need_clamp = is_r11;
    }
+
+   /* Fast uniform branch around the clamp ALU chains so RGBA8 / RGBA32F
+    * formatless float imageStore kernels skip ~25 ALU ops per store while
+    * preserving exact HDR clamping for R11G11B10_FLOAT and R16*_FLOAT. */
+   nir_if *nif = nir_push_if(b, need_clamp);
+   nir_def *clamped;
+   if (bit_size == 32) {
+      nir_def *val_r11 = d3d12_clamp_r11g11b10_vec(b, val);
+      nir_def *val_f16 = d3d12_clamp_f16_vec(b, val);
+      clamped = nir_bcsel(b, is_r11, val_r11, val_f16);
+   } else {
+      clamped = d3d12_clamp_r11g11b10_vec(b, val);
+   }
+   nir_pop_if(b, nif);
+   nir_def *res = nir_if_phi(b, clamped, val);
 
    nir_src_rewrite(&intr->src[3], res);
    return true;
@@ -12584,6 +12684,32 @@ hk_lazy_sparse_bda_enabled(const struct hk_device *dev, const nir_shader *nir)
  * itself unless it defers sparse-buffer guards; then global and storage-buffer
  * I/O become explicit only after the guards, in hk_lower_nir_post_sparse(),
  * which runs it instead. */
+static bool
+hk_cf_list_has_loops(const struct exec_list *cf_list)
+{
+   foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         const nir_if *nif = nir_cf_node_as_if(node);
+         if (hk_cf_list_has_loops(&nif->then_list) ||
+             hk_cf_list_has_loops(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+hk_nir_has_loops(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      if (hk_cf_list_has_loops(&impl->body))
+         return true;
+   }
+   return false;
+}
+
 static void
 hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
                            const struct vk_pipeline_robustness_state *rs,
@@ -12626,14 +12752,15 @@ hk_lower_nir_buffer_bounds(struct hk_device *dev, nir_shader *nir,
       nir_move_options opts = nir_move_load_ssbo | nir_move_load_ubo;
 
       /* Unbounded storage reads are load_global here. Sinking the reorderable
-       * ones to their uses keeps large compute kernels from holding every
-       * loaded struct across unrelated branches, which is where they spill or
-       * drop occupancy. nir_opt_sink never moves these into or out of a loop.
-       * Only M5 does this: on M3 and M4 a loop-heavy search kernel lost 10-14 %
-       * GPU time with it (mesa#1964).
+       * ones to their uses keeps large shaders from holding every loaded
+       * struct across unrelated branches, which is where they spill or drop
+       * occupancy. nir_opt_sink never moves these into or out of a loop.
+       * On M3/M4 (AGX3B), enable for loop-free shaders so small loop-heavy
+       * search kernels keep their existing schedule (mesa#1964).
        */
       nir_move_options sink_opts = opts;
-      if (agx_chip_g17_m5(dev->dev.chip))
+      if (agx_chip_g17_m5(dev->dev.chip) ||
+          (isa_enc == AGX_ISA_ENCODING_AGX3B && !hk_nir_has_loops(nir)))
          sink_opts |= nir_move_load_global;
 
       NIR_PASS(_, nir, nir_opt_sink, sink_opts);
@@ -13220,7 +13347,7 @@ hk_lower_nir_post_tex(struct hk_device *dev, nir_shader *nir,
 
    if (dev->d3d12_finite_float_clamp && !nir->info.internal) {
       NIR_PASS(lowered_complex, nir, nir_shader_intrinsics_pass,
-               lower_d3d12_float_image_store, nir_metadata_control_flow, dev);
+               lower_d3d12_float_image_store, nir_metadata_none, dev);
    }
 
    if (agx_chip_descriptor_generation(dev->dev.chip) == 9) {
@@ -24268,6 +24395,25 @@ hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
          last->info.known_interpolation_qualifiers = true;
          last->info.linear_varyings = 0;
          last->info.perspective_varyings = 0;
+         nir_foreach_function_impl(impl, last) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_store_output ||
+                      nir_instr_xfb_write_mask(intr))
+                     continue;
+                  nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+                  if (sem.location == VARYING_SLOT_CLIP_DIST0 ||
+                      sem.location == VARYING_SLOT_CLIP_DIST1 ||
+                      sem.location == VARYING_SLOT_VIEWPORT) {
+                     sem.no_varying = true;
+                     nir_intrinsic_set_io_semantics(intr, sem);
+                  }
+               }
+            }
+         }
       }
    }
 

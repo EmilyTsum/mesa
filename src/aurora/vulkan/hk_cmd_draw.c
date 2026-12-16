@@ -7107,13 +7107,14 @@ hk_render_pack_end_cmd(struct hk_cmd_buffer *cmd)
    e->tail = true;
 }
 
-bool
-hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
-                                VkImageType image_type,
-                                const struct ail_layout *layout_in,
-                                uint64_t base, unsigned level, unsigned layer,
-                                uint32_t layer_count, bool reset_only,
-                                unsigned barrier)
+static bool
+hk_agx3_decompress_layout_level_ex(struct hk_cmd_buffer *cmd,
+                                   const struct hk_image *image,
+                                   VkImageType image_type,
+                                   const struct ail_layout *layout_in,
+                                   uint64_t base, unsigned level,
+                                   unsigned layer, uint32_t layer_count,
+                                   bool reset_only, unsigned barrier)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct ail_layout *layout = (struct ail_layout *)layout_in;
@@ -7141,13 +7142,18 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
       const bool primary = dev->dev.primary_write_contract;
       const uint8_t saved_kind_override = cmd->sync.kind_override;
       if (primary) {
-         uint64_t lo, hi;
-         hk_image_va_range(image, &lo, &hi);
+         uint64_t lo = base, hi = base + layout->size_B;
+         uint64_t bloom = 0;
+         bool ambiguous = false;
+         if (image) {
+            hk_image_va_range(image, &lo, &hi);
+            bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
+            ambiguous = hk_primary_image_flags_ambiguous(image->vk.create_flags);
+         }
          if ((barrier & AGX_PREGFX) && !saved_kind_override)
             cmd->sync.kind_override = HK_SYNC_GFX;
          hk_sync_xfer_begin_dst_primary(
-            cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
-            hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+            cmd, lo, hi, false, bloom, true, ambiguous, false);
       }
       libagx_reset_compression_metadata(
          cmd, agx_3d(width_tl, height_tl, layer_count), barrier, metadata,
@@ -7215,13 +7221,18 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
    const bool primary = dev->dev.primary_write_contract;
    const uint8_t saved_kind_override = cmd->sync.kind_override;
    if (primary) {
-      uint64_t lo, hi;
-      hk_image_va_range(image, &lo, &hi);
+      uint64_t lo = base, hi = base + layout->size_B;
+      uint64_t bloom = 0;
+      bool ambiguous = false;
+      if (image) {
+         hk_image_va_range(image, &lo, &hi);
+         bloom = hk_image_att_bloom_cmd(cmd, &image->vk);
+         ambiguous = hk_primary_image_flags_ambiguous(image->vk.create_flags);
+      }
       if ((barrier & AGX_PREGFX) && !saved_kind_override)
          cmd->sync.kind_override = HK_SYNC_GFX;
       hk_sync_xfer_begin_dst_primary(
-         cmd, lo, hi, false, hk_image_att_bloom(&image->vk), true,
-         hk_primary_image_flags_ambiguous(image->vk.create_flags), false);
+         cmd, lo, hi, false, bloom, true, ambiguous, false);
    }
    libagx_agx3_decompress(
       cmd, grid, barrier, desc_va, dev->samplers.table.bo->va->addr, metadata,
@@ -7239,6 +7250,19 @@ hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
 }
 
 bool
+hk_agx3_decompress_layout_level(struct hk_cmd_buffer *cmd,
+                                VkImageType image_type,
+                                const struct ail_layout *layout_in,
+                                uint64_t base, unsigned level, unsigned layer,
+                                uint32_t layer_count, bool reset_only,
+                                unsigned barrier)
+{
+   return hk_agx3_decompress_layout_level_ex(cmd, NULL, image_type, layout_in,
+                                             base, level, layer, layer_count,
+                                             reset_only, barrier);
+}
+
+bool
 hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                const struct hk_image *image, unsigned plane,
                                unsigned level, unsigned layer,
@@ -7246,8 +7270,8 @@ hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
                                unsigned barrier)
 {
    assert(plane < image->plane_count);
-   return hk_agx3_decompress_layout_level(
-      cmd, image->vk.image_type, &image->planes[plane].layout,
+   return hk_agx3_decompress_layout_level_ex(
+      cmd, image, image->vk.image_type, &image->planes[plane].layout,
       hk_image_base_address(image, plane), level, layer, layer_count,
       reset_only, barrier);
 }
@@ -25970,9 +25994,9 @@ hk_g17p_normalize_indirect_draw(const struct hk_cmd_buffer *cmd,
  * once (draw is already normalised).  It has no side effects.
  */
 static bool
-hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
-                                  const struct agx_draw *draw,
-                                  bool allow_robust)
+hk_g17p_indirect_records_eligible_impl(struct hk_cmd_buffer *cmd,
+                                       const struct agx_draw *draw,
+                                       bool allow_robust, bool allow_ia_stats)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_graphics_state *gfx = &cmd->state.gfx;
@@ -26013,12 +26037,13 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
 
    if (hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       (desc->root.draw.pipeline_stats_flags &
-        (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
+       (!allow_ia_stats &&
+        (desc->root.draw.pipeline_stats_flags &
+         (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
+          VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT))) ||
        (gfx->folded_gs &&
         (desc->root.draw.pipeline_stats_flags &
          (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
@@ -26048,6 +26073,15 @@ hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
              : agx_vdm_draw_supported(
                   agx_vdm_index_list_record_chip(dev->dev.chip), *draw,
                   gfx->topology);
+}
+
+static bool
+hk_g17p_indirect_records_eligible(struct hk_cmd_buffer *cmd,
+                                  const struct agx_draw *draw,
+                                  bool allow_robust)
+{
+   return hk_g17p_indirect_records_eligible_impl(cmd, draw, allow_robust,
+                                                 false);
 }
 
 /* Re-emit the HAL200 bind tail (and optionally its 4-byte draw-state selector)
@@ -26867,8 +26901,9 @@ hk_agx3_close_dangling_bind_tail(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 /* Bound per-call and per-command-buffer GPU indirect VDM/Ioto scratch so a
  * large maxDrawCount or many indirect calls cannot exhaust the 4 GiB LOW_VA
  * USC exec window; larger calls fall back to the CPU loop cleanly. */
-#define HK_INDIRECT_VDM_MAX_DRAWS                 65536u
+#define HK_INDIRECT_VDM_MAX_DRAWS                 524288u
 #define HK_INDIRECT_VDM_MAX_IOTO_BYTES            (16u * 1024u * 1024u)
+#define HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES  (128u * 1024u * 1024u)
 #define HK_INDIRECT_VDM_COALESCE_MIN_DIRECT_DRAWS 16u
 
 static void
@@ -26914,7 +26949,12 @@ hk_agx3_indirect_coalesce_precheck(struct hk_cmd_buffer *cmd,
    const struct vk_vertex_input_state *vi = dyn->vi;
    if (vi) {
       u_foreach_bit(b, vi->bindings_valid) {
-         if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
+         /* Per-instance vertex inputs with divisor == 1 fetch element
+          * (instance_id + base_instance) == gl_InstanceIndex (agx_nir_lower_vbo),
+          * which is invariant under merging contiguous firstInstance runs.
+          * Divisors != 1 (0 or >1) depend on per-draw instance_id / divisor. */
+         if (vi->bindings[b].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE &&
+             vi->bindings[b].divisor != 1u)
             return;
       }
    }
@@ -26959,12 +26999,6 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
           vk_topology_to_mesa(dyn->ia.primitive_topology)) ||
        hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
                                        cmd->conditional_meta) ||
-       (gfx->descriptors.root.draw.pipeline_stats_flags &
-        (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |
-         VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)) ||
        (gfx->folded_gs &&
         (gfx->descriptors.root.draw.pipeline_stats_flags &
          (VK_QUERY_PIPELINE_STATISTIC_GEOMETRY_SHADER_INVOCATIONS_BIT |
@@ -26972,6 +27006,39 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
        hk_prims_generated_active(cmd) ||
        hk_render_needs_attachmentless_samples_update(gfx, dyn) ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL)
+      return false;
+
+   uint64_t stat_ia_verts = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_ia_prims = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_vs_inv = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_c_inv = AGX_SCRATCH_PAGE_ADDRESS;
+   uint64_t stat_c_prims = AGX_SCRATCH_PAGE_ADDRESS;
+   uint32_t ia_stats_mask = 0u;
+   if (unlikely(gfx->descriptors.root.draw.pipeline_stats_flags)) {
+      stat_ia_verts = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT);
+      stat_ia_prims = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT);
+      stat_vs_inv = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT);
+      stat_c_prims = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT);
+      stat_c_inv = hk_pipeline_stat_addr(
+         cmd, VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT);
+      if (hk_stat_enabled(stat_ia_verts))
+         ia_stats_mask |= 1u << 0;
+      if (hk_stat_enabled(stat_ia_prims))
+         ia_stats_mask |= 1u << 1;
+      if (hk_stat_enabled(stat_vs_inv))
+         ia_stats_mask |= 1u << 2;
+      if (hk_stat_enabled(stat_c_prims))
+         ia_stats_mask |= 1u << 3;
+      if (hk_stat_enabled(stat_c_inv))
+         ia_stats_mask |= 1u << 4;
+   }
+   /* Primitive restart requires scanning the index buffer per draw; let the
+    * general path handle restart-enabled IA stats. */
+   if (ia_stats_mask && indexed && dyn->ia.primitive_restart_enable)
       return false;
 
    bool can_compact_empty = false;
@@ -27029,7 +27096,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       return true;
 
    if (needs_idx_robust ||
-       !hk_g17p_indirect_records_eligible(cmd, &first_draw, false)) {
+       !hk_g17p_indirect_records_eligible_impl(cmd, &first_draw, false, true)) {
       hk_agx3_close_dangling_bind_tail(cmd, cs, tail_emitted);
       return vk_command_buffer_has_error(&cmd->vk);
    }
@@ -27065,6 +27132,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    uint64_t coalesced_cmds_gpu = 0;
    uint64_t ioto_out_gpu = 0;
    uint64_t ioto_write_gpu = 0;
+   uint64_t ioto_bump_gpu = 0;
+   uint32_t ioto_pool_size_B = 0;
    uint64_t draw_ids_gpu = 0;
    uint64_t ioto_template_gpu = 0;
    uint32_t ioto_copy_dwords = 0;
@@ -27222,41 +27291,87 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
              &ioto_stride_B, relocs, &reloc_count))
          goto fallback;
 
-      total_ioto_B = (size_t)max_draw_count * ioto_stride_B;
-      if (total_ioto_B == 0 ||
-          total_ioto_B > HK_INDIRECT_VDM_MAX_IOTO_BYTES ||
-          cmd->state.indirect_vdm_ioto_bytes >
-             HK_INDIRECT_VDM_MAX_IOTO_BYTES - total_ioto_B)
+      const size_t static_ioto_B = (size_t)max_draw_count * ioto_stride_B;
+      if (static_ioto_B == 0)
          goto fallback;
 
-      /* Sub-allocate GPU-written Ioto programs from unmapped non-writeback
-       * device slabs to avoid per-draw BO churn without CPU cacheline
-       * aliasing; keep >4 MiB calls in standalone unmapped EXEC BOs. */
-      if (total_ioto_B <= HK_CMD_SLAB_MAX_SIZE) {
-         struct agx_ptr sub_ioto;
-         if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU, total_ioto_B,
-                                    AGX_IOTO_PROGRAM_ALIGNMENT, &sub_ioto,
-                                    &sub_ioto_span) != VK_SUCCESS)
-            goto fallback;
-         ioto_out_gpu = sub_ioto.gpu;
-         ioto_write_gpu = sub_ioto_span->write_va;
+      size_t ioto_check_B = static_ioto_B;
+      if (static_ioto_B <= HK_INDIRECT_VDM_MAX_IOTO_BYTES &&
+          cmd->state.indirect_vdm_ioto_bytes <=
+             HK_INDIRECT_VDM_MAX_IOTO_BYTES - static_ioto_B) {
+         total_ioto_B = static_ioto_B;
+         /* Sub-allocate GPU-written Ioto programs from unmapped non-writeback
+          * device slabs to avoid per-draw BO churn without CPU cacheline
+          * aliasing. */
+         if (total_ioto_B <= HK_CMD_IOTO_GPU_SLAB_MAX_SIZE) {
+            struct agx_ptr sub_ioto;
+            if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU, total_ioto_B,
+                                       AGX_IOTO_PROGRAM_ALIGNMENT, &sub_ioto,
+                                       &sub_ioto_span) != VK_SUCCESS)
+               goto fallback;
+            ioto_out_gpu = sub_ioto.gpu;
+            ioto_write_gpu = sub_ioto_span->write_va;
+         } else {
+            if (dev->dev.is_d3dkmt)
+               goto fallback;
+            sub_ioto_bo =
+               agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
+                             AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_NO_CPU_MAP,
+                             "Indirect Ioto programs");
+            if (!sub_ioto_bo || !sub_ioto_bo->va)
+               goto fallback;
+            ioto_out_gpu = sub_ioto_bo->va->addr;
+            ioto_write_gpu = ioto_out_gpu;
+         }
+      } else if (coalesce &&
+                 !(cmd->usage_flags &
+                   VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+         /* Large coalesced indirect draws (e.g. maxDrawCount = 240k): allocate
+          * Ioto programs dynamically per non-empty coalesced run from a
+          * 4-slot rotating per-command-buffer bump pool so adjacent render
+          * passes never serialize waiting to recycle Ioto memory. */
+         if (!cmd->state.indirect_ioto_pool_va) {
+            struct agx_ptr pool_ptr = {0}, bump_ptr = {0};
+            struct hk_vdm_allocation *pool_span = NULL, *bump_span = NULL;
+            if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_IOTO_GPU,
+                                       HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES,
+                                       AGX_IOTO_PROGRAM_ALIGNMENT, &pool_ptr,
+                                       &pool_span) != VK_SUCCESS)
+               goto fallback;
+            if (hk_cmd_pool_alloc_span(pool, HK_CMD_SLAB_DATA_GPU,
+                                       HK_INDIRECT_IOTO_POOL_SLOTS * 4, 16,
+                                       &bump_ptr, &bump_span) != VK_SUCCESS) {
+               hk_device_free_span(dev, pool_span);
+               goto fallback;
+            }
+            list_addtail(&pool_span->link, &cmd->vdm_allocations);
+            list_addtail(&bump_span->link, &cmd->vdm_allocations);
+            cmd->state.indirect_ioto_pool_va = pool_ptr.gpu;
+            cmd->state.indirect_ioto_pool_write_va = pool_span->write_va;
+            cmd->state.indirect_ioto_bump_va = bump_ptr.gpu;
+            cmd->state.indirect_ioto_pool_slot_B =
+               HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES /
+               HK_INDIRECT_IOTO_POOL_SLOTS;
+         }
+         uint32_t pool_slot = cmd->state.indirect_ioto_pool_cur_cs == cs
+                                 ? cmd->state.indirect_ioto_pool_cur_slot
+                                 : cmd->state.indirect_ioto_pool_next_slot;
+         uint64_t slot_off =
+            (uint64_t)pool_slot * cmd->state.indirect_ioto_pool_slot_B;
+         ioto_out_gpu = cmd->state.indirect_ioto_pool_va + slot_off;
+         ioto_write_gpu = cmd->state.indirect_ioto_pool_write_va + slot_off;
+         ioto_bump_gpu = cmd->state.indirect_ioto_bump_va + pool_slot * 4u;
+         ioto_pool_size_B = cmd->state.indirect_ioto_pool_slot_B;
+         ioto_check_B = ioto_pool_size_B;
+         total_ioto_B = 0;
       } else {
-         if (dev->dev.is_d3dkmt)
-            goto fallback;
-         sub_ioto_bo =
-            agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_NO_CPU_MAP,
-                          "Indirect Ioto programs");
-         if (!sub_ioto_bo || !sub_ioto_bo->va)
-            goto fallback;
-         ioto_out_gpu = sub_ioto_bo->va->addr;
-         ioto_write_gpu = ioto_out_gpu;
+         goto fallback;
       }
 
       if (!ioto_out_gpu || !ioto_write_gpu || (ioto_out_gpu & 0x3fu) != 0 ||
           (ioto_write_gpu & 0x3fu) != 0 ||
-          ioto_out_gpu >= va_limit || total_ioto_B > va_limit - ioto_out_gpu ||
-          ioto_write_gpu >= va_limit || total_ioto_B > va_limit - ioto_write_gpu)
+          ioto_out_gpu >= va_limit || ioto_check_B > va_limit - ioto_out_gpu ||
+          ioto_write_gpu >= va_limit || ioto_check_B > va_limit - ioto_write_gpu)
          goto fallback;
    }
 
@@ -27278,7 +27393,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
                   HK_CS_SPACE_PADDING)
                : ((size_t)max_draw_count * vdm_pos +
                   AGX_VDM_STREAM_LINK_CORE_LENGTH + HK_CS_SPACE_PADDING);
-   if (sub_vdm_bytes > HK_CMD_SLAB_MAX_SIZE)
+   if (sub_vdm_bytes > HK_CMD_GPU_SLAB_MAX_SIZE)
       goto fallback;
 
    struct agx_ptr sub_vdm;
@@ -27338,6 +27453,30 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    if (!vdm_template_gpu)
       goto fallback;
 
+   uint64_t ia_stats_desc_gpu = 0;
+   bool stats_private = true;
+   if (ia_stats_mask) {
+      struct libagx_indirect_ia_stats_desc ia_desc = {
+         .ia_vertices = stat_ia_verts,
+         .ia_primitives = stat_ia_prims,
+         .vs_invocations = stat_vs_inv,
+         .c_prims = stat_c_prims,
+         .c_invs = stat_c_inv,
+         .enabled_mask = ia_stats_mask,
+         .prim = (uint32_t)vk_topology_to_mesa(dyn->ia.primitive_topology),
+         .verts_per_patch = dyn->ts.patch_control_points,
+      };
+      ia_stats_desc_gpu = hk_pool_upload(cmd, &ia_desc, sizeof(ia_desc), 8);
+      if (!ia_stats_desc_gpu)
+         goto fallback;
+      const struct agx_bo *stats_bo = gfx->pipeline_stats_bo;
+      stats_private = hk_primary_stat_proof(stats_bo, stat_ia_verts) &&
+                      hk_primary_stat_proof(stats_bo, stat_ia_prims) &&
+                      hk_primary_stat_proof(stats_bo, stat_vs_inv) &&
+                      hk_primary_stat_proof(stats_bo, stat_c_prims) &&
+                      hk_primary_stat_proof(stats_bo, stat_c_inv);
+   }
+
    struct libagx_indirect_vdm_desc desc = {
       .sub_vdm = sub_vdm_gpu,
       .vdm_template = vdm_template_gpu,
@@ -27358,6 +27497,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       .ioto_stride_B = ioto_stride_B,
       .reloc_count = reloc_count,
       .ioto_write_out = ioto_write_gpu,
+      .ia_stats_desc = ia_stats_desc_gpu,
    };
    if (reloc_count)
       memcpy(desc.relocs, relocs, reloc_count * sizeof(relocs[0]));
@@ -27372,6 +27512,8 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          .indexed =
             (indexed ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED : 0u) |
             (allow_merge ? LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE : 0u),
+         .ioto_bump_va = ioto_bump_gpu,
+         .ioto_pool_size_B = ioto_pool_size_B,
       };
       desc_gpu = hk_pool_upload(cmd, &cdesc, sizeof(cdesc), 8);
    } else {
@@ -27425,9 +27567,35 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
       hk_frame_anatomy_note_m5_fragment(cs);
    }
 
-   hk_primary_private_begin(cmd, true);
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
+   if (ioto_bump_gpu && cmd->state.indirect_ioto_pool_cur_cs != cs) {
+      uint32_t slot = cmd->state.indirect_ioto_pool_next_slot;
+      struct hk_cs *prev_slot_cs = cmd->state.indirect_ioto_pool_slot_cs[slot];
+      if (!cmd->state.indirect_ioto_pool_zeroed) {
+         hk_primary_private_begin(cmd, true);
+         libagx_fill(cmd, agx_1d(HK_INDIRECT_IOTO_POOL_SLOTS),
+                     AGX_BARRIER_ALL | AGX_PREGFX,
+                     cmd->state.indirect_ioto_bump_va, 0);
+         hk_primary_private_end(cmd);
+         cmd->state.indirect_ioto_pool_zeroed = true;
+      } else if (prev_slot_cs) {
+         hk_primary_private_begin(cmd, true);
+         libagx_fill(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                     ioto_bump_gpu, 0);
+         hk_primary_private_end(cmd);
+         hk_sync_pre_gfx_wait_cs(cmd, prev_slot_cs);
+      }
+      hk_sync_restore_usc_inval(cmd, cs);
+      hk_sync_invalidate_usc_anchor(cmd);
+      cmd->state.indirect_ioto_pool_slot_cs[slot] = cs;
+      cmd->state.indirect_ioto_pool_cur_cs = cs;
+      cmd->state.indirect_ioto_pool_cur_slot = slot;
+      cmd->state.indirect_ioto_pool_next_slot =
+         (slot + 1u) % HK_INDIRECT_IOTO_POOL_SLOTS;
+   }
+
+   hk_primary_private_begin(cmd, stats_private);
    if (coalesce) {
       libagx_build_indirect_vdm_coalesce(
          cmd, agx_1d(coalesce_wgs * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE),

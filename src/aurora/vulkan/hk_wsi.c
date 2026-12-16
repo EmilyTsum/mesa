@@ -9,9 +9,14 @@
 #include "hk_entrypoints.h"
 #include "hk_memory_budget.h"
 #include "hk_instance.h"
+#include "hk_queue.h"
 #include "wsi_common.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include "aurora/lib/agx_device_d3dkmt.h"
+#include "vk_drm_syncobj.h"
+#include "vk_semaphore.h"
+#else
 #include <xf86drm.h>
 #endif
 
@@ -97,6 +102,50 @@ hk_wsi_allocate_memory(VkDevice device, const VkMemoryAllocateInfo *info,
    return hk_AllocateMemory(device, &tagged_info, alloc, out);
 }
 
+#ifdef _WIN32
+static bool
+hk_wsi_get_present_sync(VkDevice device, VkQueue _queue,
+                        uint32_t wait_sem_count,
+                        const VkSemaphore *wait_sems,
+                        uint64_t *out_fence_id,
+                        uint64_t *out_wait_val,
+                        void **export_nt_handle)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   VK_FROM_HANDLE(vk_queue, vq, _queue);
+   if (!dev || !vq || !hk_device_physical(dev)->d3dkmt)
+      return false;
+   struct hk_queue *queue =
+      container_of(vq->real_queue ? vq->real_queue : vq, struct hk_queue, vk);
+   if (wait_sem_count > 8 || queue->drm.empty_wait_point != 0)
+      return false;
+
+   uint32_t wh[8];
+   uint64_t wp[8];
+   for (uint32_t i = 0; i < wait_sem_count; ++i) {
+      VK_FROM_HANDLE(vk_semaphore, sem, wait_sems[i]);
+      if (!sem)
+         return false;
+      struct vk_sync *sync = vk_semaphore_get_active_sync(sem);
+      if (!sync || !vk_sync_type_is_drm_syncobj(sync->type) ||
+          (sync->flags & VK_SYNC_IS_TIMELINE))
+         return false;
+      wh[i] = vk_sync_as_drm_syncobj(sync)->syncobj;
+      wp[i] = 0;
+   }
+
+   uintptr_t nt = 0;
+   bool ok = agx_d3dkmt_queue_present_sync(
+      &dev->dev, p_atomic_read(&queue->drm.id),
+      queue->drm.syncobj, queue->drm.timeline_value,
+      wh, wp, wait_sem_count, out_fence_id, out_wait_val,
+      export_nt_handle ? &nt : NULL);
+   if (ok && export_nt_handle)
+      *export_nt_handle = (void *)nt;
+   return ok;
+}
+#endif
+
 VkResult
 hk_init_wsi(struct hk_physical_device *pdev)
 {
@@ -131,6 +180,8 @@ hk_init_wsi(struct hk_physical_device *pdev)
     * (wsi_common_win32.cpp) advertises no modifiers, and has no drm-node
     * on-device probe to hook. */
    pdev->wsi_device.supports_modifiers = false;
+   if (pdev->d3dkmt)
+      pdev->wsi_device.win32.get_present_sync = hk_wsi_get_present_sync;
 #else
    pdev->wsi_device.supports_modifiers = true;
    pdev->wsi_device.can_present_on_device = hk_wsi_can_present_on_device;

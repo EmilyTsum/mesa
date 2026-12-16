@@ -4505,6 +4505,9 @@ agx_ra(agx_context *ctx)
       max_possible_regs = sampled_cap;
       ctx->sampled_cap_applied = true;
       ctx->sampled_cap_applied_level = sampled_cap_level;
+      if (sampled_cap_level == AGX_SAMPLED_CAP_LOOSE &&
+          agx_agx3b_heavy_tex_cap_for_ctx(ctx) != 0)
+         ctx->agx3b_heavy_tex_cap = true;
    }
 
    if (force_spilling) {
@@ -4561,6 +4564,27 @@ agx_ra(agx_context *ctx)
     */
    agx_compute_liveness(ctx);
    unsigned effective_demand = agx_calc_register_demand(ctx, false);
+
+   /* Heavy-texture lighting/atmosphere shaders (>= 24 texture ops) on AGX3B
+    * benefit from stepping up to the 640-thread (160-half) occupancy tier via
+    * static TPS spills, falling back to the full file via sampled_cap_applied
+    * if allocation fails or spills exceed agx_sampled_cap_spills_excessive().
+    * Evaluate before the looser 184-half cube cap so heavy-texture cubemap
+    * atmosphere/lighting shaders also reach the 640-thread tier. */
+   if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied) {
+      const unsigned heavy_raw = agx_agx3b_heavy_tex_cap_for_ctx(ctx);
+      if (heavy_raw) {
+         const unsigned heavy_tex_cap =
+            ROUND_DOWN_TO(heavy_raw, ra_file_alignment(ctx));
+         if (heavy_tex_cap >= 160u && heavy_tex_cap < max_possible_regs &&
+             effective_demand > heavy_tex_cap) {
+            max_possible_regs = heavy_tex_cap;
+            ctx->sampled_cap_applied = true;
+            ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
+            ctx->agx3b_heavy_tex_cap = true;
+         }
+      }
+   }
 
    /* Optional 576-thread occupancy cap for moderate-pressure AGX3B cube/cube-array
     * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
@@ -5921,6 +5945,30 @@ agx_compute_loop_depths(const agx_context *ctx, unsigned *nr_blocks_out)
 }
 
 unsigned
+agx_agx3b_heavy_tex_cap_for_ctx(const agx_context *ctx)
+{
+   if (!ctx || !ctx->key || ctx->ra_budget_cut ||
+       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+       ctx->sampled_cap_level >= AGX_SAMPLED_CAP_OFF ||
+       ctx->is_preamble || ctx->key->is_helper || !ctx->key->has_scratch ||
+       (ctx->out && ctx->out->uses_ray_traversal) ||
+       !((ctx->stage == MESA_SHADER_COMPUTE && ctx->key->optional_spills) ||
+         ctx->stage == MESA_SHADER_FRAGMENT))
+      return 0;
+
+   unsigned tex_ops = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD) {
+         if (++tex_ops >= 24u)
+            return 160u;
+      }
+   }
+   return 0;
+}
+
+unsigned
 agx_sampled_compute_cap_for_ctx(const agx_context *ctx, unsigned *level_inout)
 {
    unsigned level = *level_inout;
@@ -6066,12 +6114,14 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
 
    free(loop_depth);
 
-   if (scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
-       scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS)
+   if (!ctx->agx3b_heavy_tex_cap &&
+       (scalar_spills > AGX_SAMPLED_CAP_MAX_SCALAR_SPILLS ||
+        scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS))
       return true;
 
-   if (weighted_spill_ops >
-       weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE)
+   const uint64_t max_ops_per_sample =
+      ctx->agx3b_heavy_tex_cap ? 24u : AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE;
+   if (weighted_spill_ops > weighted_samples * max_ops_per_sample)
       return true;
 
    return false;

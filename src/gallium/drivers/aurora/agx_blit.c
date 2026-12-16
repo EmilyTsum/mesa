@@ -1123,6 +1123,10 @@ agx_blit_elide_reload(struct agx_context *ctx,
  * level again and would never return. SNORM levels reach that copy: their
  * staging view is SINT.
  */
+static bool
+agx_try_copy_linear_2d_compute_blit(struct pipe_context *pipe,
+                                    const struct pipe_blit_info *info);
+
 void
 agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
@@ -1195,6 +1199,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
    }
 
+   if (agx_try_copy_linear_2d_compute_blit(pipe, info))
+      return;
+
    if (asahi_compute_blit_supported(agx_device(ctx->base.screen)->chip,
                                     info)) {
       asahi_compute_blit(pipe, info, &ctx->compute_blitter);
@@ -1235,6 +1242,153 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
          batch->g17p_resolve_reload = true;
       }
    }
+}
+
+/* Fast full-surface linear 2D bit-exact or RGBA8<->BGRA8 copy via compute
+ * (libagx_copy_uint4 / libagx_copy_uint4_rb_swap). Avoids spinning up a 3D
+ * TA+FS render pass (which on AGX3B/G15C and G17G also contends with cached
+ * Vulkan/D3D12 render units during WSI presentation). */
+static bool
+agx_try_copy_linear_2d_compute_ex(struct pipe_context *pctx,
+                                  struct pipe_resource *dst, unsigned dst_level,
+                                  unsigned dstx, unsigned dsty, unsigned dstz,
+                                  struct pipe_resource *src, unsigned src_level,
+                                  const struct pipe_box *src_box, bool rb_swap)
+{
+   struct agx_context *ctx = agx_context(pctx);
+   enum libagx_program prog =
+      rb_swap ? LIBAGX_COPY_UINT4_1 : LIBAGX_COPY_UINT4_0;
+
+   if (!agx_precomp_launchable(ctx, prog))
+      return false;
+
+   if (dst->target != PIPE_TEXTURE_2D || src->target != PIPE_TEXTURE_2D ||
+       dst->nr_samples > 1 || src->nr_samples > 1 ||
+       dst_level != 0 || src_level != 0 ||
+       dstx != 0 || dsty != 0 || dstz != 0 ||
+       src_box->x != 0 || src_box->y != 0 || src_box->z != 0 ||
+       src_box->depth != 1 ||
+       src_box->width <= 0 || src_box->height <= 0 ||
+       dst->width0 != src->width0 || dst->height0 != src->height0 ||
+       (unsigned)src_box->width != dst->width0 ||
+       (unsigned)src_box->height != dst->height0)
+      return false;
+
+   if (util_format_is_depth_or_stencil(dst->format) ||
+       util_format_is_depth_or_stencil(src->format) ||
+       util_format_is_compressed(dst->format) ||
+       util_format_is_compressed(src->format) ||
+       util_format_get_blockheight(dst->format) != 1 ||
+       util_format_get_blockheight(src->format) != 1 ||
+       util_format_get_blocksize(dst->format) !=
+          util_format_get_blocksize(src->format))
+      return false;
+
+   struct agx_resource *rdst = agx_resource(dst);
+   struct agx_resource *rsrc = agx_resource(src);
+   if (!rdst || !rsrc || !rdst->bo || !rsrc->bo || rdst->bo == rsrc->bo ||
+       rdst->layout.tiling != AIL_TILING_LINEAR ||
+       rsrc->layout.tiling != AIL_TILING_LINEAR ||
+       rdst->layout.compressed || rsrc->layout.compressed ||
+       rdst->separate_stencil || rsrc->separate_stencil)
+      return false;
+
+   const uint64_t dst_stride = ail_get_linear_stride_B(&rdst->layout, 0);
+   const uint64_t src_stride = ail_get_linear_stride_B(&rsrc->layout, 0);
+   if (dst_stride == 0 || dst_stride != src_stride || (dst_stride & 0xf) != 0)
+      return false;
+
+   uint64_t copy_bytes = 0;
+   if (__builtin_mul_overflow(dst_stride, (uint64_t)dst->height0, &copy_bytes) ||
+       copy_bytes == 0 || (copy_bytes & 0xf) != 0 ||
+       (copy_bytes >> 4) > UINT32_MAX)
+      return false;
+
+   uint64_t dst_addr = 0, src_addr = 0;
+   if (!agx_blit_bo_va_span_valid(rdst, 0, copy_bytes, &dst_addr) ||
+       !agx_blit_bo_va_span_valid(rsrc, 0, copy_bytes, &src_addr) ||
+       (dst_addr & 0xf) != 0 || (src_addr & 0xf) != 0)
+      return false;
+
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      return false;
+   agx_batch_init_state(batch);
+
+   agx_batch_reads(batch, rsrc);
+   agx_batch_writes(batch, rdst, dst_level);
+
+   libagx_copy_uint4(batch, agx_1d((uint32_t)(copy_bytes >> 4)),
+                     AGX_BARRIER_ALL, dst_addr, src_addr, rb_swap ? 1u : 0u);
+   return true;
+}
+
+static bool
+agx_try_copy_linear_2d_compute(struct pipe_context *pctx,
+                               struct pipe_resource *dst, unsigned dst_level,
+                               unsigned dstx, unsigned dsty, unsigned dstz,
+                               struct pipe_resource *src, unsigned src_level,
+                               const struct pipe_box *src_box)
+{
+   return agx_try_copy_linear_2d_compute_ex(pctx, dst, dst_level, dstx, dsty,
+                                            dstz, src, src_level, src_box,
+                                            false);
+}
+
+static bool
+agx_try_copy_linear_2d_compute_blit(struct pipe_context *pipe,
+                                    const struct pipe_blit_info *info)
+{
+   if (info->alpha_blend || info->scissor_enable || info->swizzle_enable ||
+       info->num_window_rectangles || info->sample0_only ||
+       info->render_condition_enable)
+      return false;
+
+   if (info->src.box.width <= 0 || info->src.box.height <= 0 ||
+       info->src.box.depth != 1 ||
+       info->dst.box.width != info->src.box.width ||
+       info->dst.box.height != info->src.box.height ||
+       info->dst.box.depth != 1 ||
+       info->dst.box.x != 0 || info->dst.box.y != 0 || info->dst.box.z != 0)
+      return false;
+
+   if (util_format_is_srgb(info->dst.format) ||
+       util_format_is_srgb(info->src.format))
+      return false;
+
+   const bool rb_swap =
+      (info->src.format == PIPE_FORMAT_R8G8B8A8_UNORM &&
+       info->dst.format == PIPE_FORMAT_B8G8R8A8_UNORM) ||
+      (info->src.format == PIPE_FORMAT_B8G8R8A8_UNORM &&
+       info->dst.format == PIPE_FORMAT_R8G8B8A8_UNORM);
+
+   if (rb_swap) {
+      if (util_format_linear(info->src.resource->format) != info->src.format ||
+          util_format_linear(info->dst.resource->format) != info->dst.format ||
+          (info->mask & PIPE_MASK_RGBA) != PIPE_MASK_RGBA)
+         return false;
+   } else {
+      /* Require a bit-exact copy (no format conversion, no sRGB gamma, no
+       * channel mask drop or X->A alpha substitution). */
+      if (info->dst.format != info->src.format ||
+          util_format_linear(info->dst.resource->format) !=
+             util_format_linear(info->src.resource->format) ||
+          util_format_get_blocksize(info->dst.format) !=
+             util_format_get_blocksize(info->dst.resource->format) ||
+          util_format_get_mask(info->src.format) !=
+             util_format_get_mask(info->dst.resource->format) ||
+          (info->mask & util_format_get_mask(info->src.format)) !=
+             util_format_get_mask(info->src.format))
+         return false;
+   }
+
+   return agx_try_copy_linear_2d_compute_ex(pipe, info->dst.resource,
+                                            info->dst.level,
+                                            (unsigned)info->dst.box.x,
+                                            (unsigned)info->dst.box.y,
+                                            (unsigned)info->dst.box.z,
+                                            info->src.resource, info->src.level,
+                                            &info->src.box, rb_swap);
 }
 
 static bool
@@ -1363,7 +1517,7 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
       unsigned bytes = uint4s * 16;
 
       libagx_copy_uint4(batch, agx_1d(uint4s), AGX_BARRIER_ALL, dst_addr,
-                        src_addr);
+                        src_addr, 0u);
 
       dst_addr += bytes;
       src_addr += bytes;
@@ -1416,6 +1570,10 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
                             (unsigned)src_off, (unsigned)size);
       return;
    }
+
+   if (agx_try_copy_linear_2d_compute(pctx, dst, dst_level, dstx, dsty, dstz,
+                                      src, src_level, src_box))
+      return;
 
    if (try_copy_via_blit(pctx, dst, dst_level, dstx, dsty, dstz, src, src_level,
                          src_box))

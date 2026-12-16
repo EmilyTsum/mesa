@@ -208,7 +208,7 @@ vk_device_query_host_seq(struct vk_device *device, const void *src, uint32_t seq
 static inline void
 host_seq_cpu_pause(void)
 {
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC) || defined(__arm64ec__)
    __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(__i386__)
    __asm__ volatile("pause" ::: "memory");

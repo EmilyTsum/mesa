@@ -35,6 +35,17 @@ static void *test_ctx;
 static unsigned stamp_copy_calls;
 
 /* Stubs required only by unused paths in hk_sync.c. */
+uint32_t hk_zclear_stats[HK_ZCLEAR_STAT_COUNT];
+bool hk_zclear_stats_enabled;
+
+void
+hk_zclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
+{
+   (void)cmd;
+   (void)lo;
+   (void)hi;
+}
+
 void
 hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
