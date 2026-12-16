@@ -3499,6 +3499,135 @@ test_agx3_coherent_global_store_xfer_barrier(void)
    test_agx3_coherent_global_store_xfer_barrier_chip(AGX_CHIP_G17C, 17);
 }
 
+static void
+test_agx3_tiled_upload_pending_barrier_keep_chip(enum agx_chip chip,
+                                                 unsigned gen)
+{
+   /* Empty-source UNDEFINED -> TRANSFER_DST_OPTIMAL image transitions keep
+    * tiled_upload_pending open so consecutive per-texture uploads batch into
+    * one dispatch; non-empty source stages or memory barriers drain it. */
+   struct hk_image plain_img = {0};
+   plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   plain_img.vk.usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+   VkImageMemoryBarrier2 undef_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo undef_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &undef_ib,
+   };
+
+   struct fixture f;
+   fixture_init(&f, chip, gen, 0);
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* 1. Empty-source UNDEFINED -> TRANSFER_DST keeps the batch open without
+    *    marking crossed_barrier. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   f.cmd.tiled_upload_pending.count = 1;
+   f.cmd.tiled_upload_pending.groups = 4;
+   f.cmd.tiled_upload_pending.block_B = 16;
+   f.cmd.tiled_upload_pending.single_address_ok = true;
+   hk_CmdPipelineBarrier2(cb, &undef_dep);
+   assert(f.cmd.tiled_upload_pending.count == 1);
+   assert(!f.cmd.tiled_upload_pending.crossed_barrier);
+   assert(f.cs.stats.flushes == 0);
+
+   /* 2. A deferrable TRANSFER_DST -> SHADER_READ_ONLY visibility barrier keeps
+    *    a single-VA batch open and records its consumer stages/access without
+    *    flushing an open global-store upload stream. */
+   VkImageMemoryBarrier2 ro_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo ro_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ro_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &ro_dep);
+   assert(f.cmd.tiled_upload_pending.count == 1);
+   assert(f.cmd.tiled_upload_pending.crossed_barrier);
+   assert(f.cmd.tiled_upload_pending.crossed_dst_stages ==
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+   assert(f.cmd.tiled_upload_pending.crossed_dst_access ==
+          VK_ACCESS_2_SHADER_READ_BIT);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_xfer_visibility_flush);
+
+   /* 3. A coherent ALL_COMMANDS|COPY -> COPY|COMPUTE|FRAGMENT barrier also
+    *    keeps the single-VA batch open and unions consumer stages/access. */
+   const VkMemoryBarrier2 coh_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask =
+         VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo coh_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &coh_mb,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &undef_ib,
+   };
+   hk_CmdPipelineBarrier2(cb, &coh_dep);
+   assert(f.cmd.tiled_upload_pending.count == 1);
+   assert(f.cmd.tiled_upload_pending.crossed_barrier);
+   assert(f.cmd.tiled_upload_pending.crossed_dst_stages ==
+          (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+           VK_PIPELINE_STAGE_2_COPY_BIT |
+           VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
+   assert(f.cmd.tiled_upload_pending.crossed_dst_access ==
+          (VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT));
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_xfer_requires_global_store);
+
+   /* Reset fake count cleanly before teardown (avoid flushing NULL table). */
+   f.cmd.tiled_upload_pending.count = 0;
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+}
+
+/* Batch keeping across barriers on G17P and on M5 (G17C). */
+static void
+test_agx3_tiled_upload_pending_barrier_keep(void)
+{
+   test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17P, 16);
+   test_agx3_tiled_upload_pending_barrier_keep_chip(AGX_CHIP_G17C, 17);
+}
+
 int
 main(void)
 {
@@ -3526,6 +3655,7 @@ main(void)
    test_wave7_cdm_flush_narrowing();
    test_g17p_scoped_alias_fd();
    test_agx3_coherent_global_store_xfer_barrier();
+   test_agx3_tiled_upload_pending_barrier_keep();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

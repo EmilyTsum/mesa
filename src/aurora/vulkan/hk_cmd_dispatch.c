@@ -8678,6 +8678,7 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                                        ->g17p_storage_decomp.storage_view_gen,
                                    __ATOMIC_ACQUIRE) !=
                       cmd->g17p_storage.checked_view_gen))) ||
+                cmd->tiled_upload_pending.count ||
                 cmd->state.conditional.active ||
                 cmd->state.deferred_clear_count != 0 ||
                 cmd->state.pending_z_store.cs != NULL ||
