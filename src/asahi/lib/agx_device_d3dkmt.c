@@ -3830,7 +3830,7 @@ d3dkmt_build_read_set(struct agx_device *dev, const struct agx_d3dkmt_ctx *ctx,
 
       if (explicit_sync_fallback && *explicit_sync_fallback) {
          static uint32_t logged_fb = 0;
-         if (logged_fb < 4u || (logged_fb & 31u) == 0u) {
+         if (logged_fb < 4u || (unlikely(agx_perfstats_on) && (logged_fb & 31u) == 0u)) {
             d3dkmt_log_flushed(
                "agxw-v6: explicit_sync_fallback #%u reason=0x%x ranges=%u pages=%llu (prim=%llu cpu=%llu) cpu_reads=%u exp=%u nonexp=%u\n",
                logged_fb, fallback_reason, count, (unsigned long long)read_pages,
