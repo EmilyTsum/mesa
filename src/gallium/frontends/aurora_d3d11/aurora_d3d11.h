@@ -34,9 +34,9 @@
 #include "util/format/u_format.h"
 #include "util/u_inlines.h"
 #include "util/u_math.h"
-#include "asahi/lib/agx_d3dkmt.h"
+#include "aurora/lib/agx_d3dkmt.h"
 #include "gallium/drivers/asahi/agx_public.h"
-#include "asahi/lib/agx_perfstats.h"
+#include "aurora/lib/agx_perfstats.h"
 
 extern bool agx_d3dkmt_enumerate_adapters(struct agx_kmt_luid *out,
                                           uint32_t capacity, uint32_t *count);
