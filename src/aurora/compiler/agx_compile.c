@@ -26364,8 +26364,8 @@ agx3c_vertex_remat_better(const struct agx_shader_info *base,
  * occupancy tier or a smaller register count. Past this size they cost far
  * more than they find. A 32,019-instruction RealityKit effect shader ran 23
  * full compiles of them for each pass form and kept none, while the largest
- * non-spilling fragment shader a retry still improved in the iSim captures had
- * 13,862 instructions. Spilling shaders keep their retries up to
+ * non-spilling fragment shader a retry still improved in the app shaders we
+ * measured had 13,862 instructions. Spilling shaders keep their retries up to
  * AGX_MAX_TRIAL_INSTRS. */
 #define AGX_MAX_CLEAN_FS_TRIAL_INSTRS 24576
 
