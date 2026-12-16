@@ -1489,23 +1489,36 @@ hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
 }
 
 /* Whether a hardware vertex shader that hk_allow_vs_cprog() refuses because
- * the M5 kernel advertises stage prefixes may still take its native vertex
- * constant program when its main body uses TPS.
+ * the M5 kernel advertises stage prefixes decides per shader whether to take
+ * its native vertex constant program (hk_m5_compile_vs_cprog_per_shader()).
  *
  * The constant program costs a render its vertex-over-fragment overlap only
- * through the vertex TPS it adds. A vertex shader whose main body spills or
- * uses scratch already has vertex TPS of its own, which sets
- * cs->m5_vertex_tps for every render that draws with it, so the constant
- * program costs it no overlap. hk_compile_nir() compiles such a shader
- * without the constant program first, and compiles it again with one only
- * when that compile uses TPS. */
+ * through the vertex TPS it adds (cs->m5_vertex_tps). It costs nothing when
+ * it hoists nothing or allocates no TPS, or when the main body already uses
+ * TPS of its own and the constant program adds no main TPS. Otherwise it is
+ * worth the overlap only when it takes enough work out of every vertex:
+ * HK_M5_VS_CPROG_MIN_SAVED_INSTRS encoded main-program instructions. Most
+ * vertex shaders that hoist anything save 6 to 10 (per-draw address and
+ * matrix setup); the threshold keeps the overlap for those and gives the
+ * constant program to the shaders that hoist real per-draw work. */
+#define HK_M5_VS_CPROG_MIN_SAVED_INSTRS 11
+
 static inline bool
-hk_m5_vs_cprog_beside_main_tps(enum agx_chip chip, uint64_t features, bool hw,
-                               mesa_shader_stage stage,
-                               bool agx3_gen1_fragment_rq)
+hk_m5_vs_cprog_per_shader(enum agx_chip chip, uint64_t features, bool hw,
+                          mesa_shader_stage stage, bool agx3_gen1_fragment_rq)
 {
    return hk_m5_stage_prefixes(chip, features) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
+}
+
+/* Vertex TPS that a compiled M5 hardware vertex shader allocates, matching
+ * what sets cs->m5_vertex_tps: main scratch, speculative scratch, or the
+ * constant program's imported-input frame. */
+static inline unsigned
+hk_m5_vs_tps_B(const struct agx_shader_info *info)
+{
+   return MAX3(info->scratch_size, info->agx3_spectpr_scratch_size,
+               info->preamble_scratch_size);
 }
 
 /* Complete graphics pipelines without a fragment shader cannot consume user
