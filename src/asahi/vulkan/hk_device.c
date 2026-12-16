@@ -1577,6 +1577,10 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * matching desktop GPUs and preventing +Inf * 0 -> NaN black-sun artifacts
     * in HDR renderers on Apple AGX hardware. */
    dev->d3d12_finite_float_clamp = dev->dev.is_d3dkmt;
+#ifdef _WIN32
+   if (dev->dev.is_d3dkmt)
+      agx_d3dkmt_set_async_residency(&dev->dev, true);
+#endif
 
    struct vk_pipeline_cache_create_info cache_info = {
       .weak_ref = true,

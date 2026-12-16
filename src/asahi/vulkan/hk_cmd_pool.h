@@ -179,7 +179,15 @@ hk_vdm_allocation_bo(const struct hk_vdm_allocation *allocation);
 static inline bool
 hk_g17p_cached_cmd_memory(const struct agx_device *dev)
 {
+#ifdef _WIN32
+   /* On Windows WDDM (4 KiB OS pages), AGX_BO_WRITEBACK places allocations in
+    * Aperture Segment 1 where non-16 KiB-contiguous pages spill into shadow
+    * slabs that KMD must clean & memcpy on submit. Write-combined Local VRAM
+    * Segment 2 is 16 KiB-contiguous with zero shadow slabs and zero DC CVAC. */
+   return false;
+#else
    return agx_chip_is_agx3_single_die(dev->chip) && util_has_cache_ops();
+#endif
 }
 
 struct hk_cmd_pool;
@@ -278,17 +286,15 @@ void hk_device_finish_vdm_slabs(struct hk_device *dev);
  *   device is healthy; when a device is lost (or its VM reports a kernel
  *   error), hk_cmd_pending_retain_lost() keeps their BOs and spans out of
  *   reuse lists and BO caches until device destruction. */
-/* This completion tracking on Windows: a build-time switch, default off
+/* This completion tracking on Windows: a build-time switch, default on
  * (drivers/AppleAgxWddm/core/agxw_agreement.h section 5). build-windows.sh
- * sets it from HONEYKRISP_COMPLETION_TRACKING. Off, no Windows submission is
- * tracked: no recording is pinned, a submit ioctl carries no extra out-sync
- * (the J813 submit is the one of the line before the public rebase), and
- * compute packing, whose packets' buffer only the tracking keeps alive, is
- * off (unless using the Windows pack ring). On, every submit ioctl gets one
- * private binary syncobj as an extra out-sync, which the D3DKMT winsys signals
- * after the job (SignalSynchronizationObjectFromGpu), outside the v6 blob. */
+ * sets it from HONEYKRISP_COMPLETION_TRACKING. On, every submit ioctl with
+ * driver-owned extra_bos gets one private binary syncobj as an extra out-sync,
+ * which the D3DKMT winsys signals after the job (SignalSynchronizationObjectFromGpu),
+ * outside the v6 blob, enabling compute submit packing and the pack cache.
+ * Set -DHK_WIN32_COMPLETION_TRACKING=0 to disable. */
 #ifndef HK_WIN32_COMPLETION_TRACKING
-#define HK_WIN32_COMPLETION_TRACKING 0
+#define HK_WIN32_COMPLETION_TRACKING 1
 #endif
 
 struct agx_bo;

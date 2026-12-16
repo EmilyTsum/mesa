@@ -855,6 +855,31 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
          cs->pending_ssbo_barrier_end = NULL;
          cs->pending_ssbo_image_flush = false;
          cs->memory_flush_end = memory_scope ? cs->current : NULL;
+         /* Upgrading a trailing barrier in place to the exact memory-scoped
+          * flush word retires any pending host-alias patch site targeting that
+          * word so single-dispatch streams do not stay uncopyable for submit
+          * packing after vkEndCommandBuffer(). */
+         if (memory_scope && cs->alias_sites && cs->cmd &&
+             cs->cmd->alias_sites.size) {
+            uint32_t *upgraded =
+               (uint32_t *)((uint8_t *)cs->current - sizeof(packed));
+            const uint32_t upgraded_word = agx3_cmdstream_load_le32(packed);
+            struct hk_alias_site *sites = cs->cmd->alias_sites.data;
+            const unsigned n_sites =
+               util_dynarray_num_elements(&cs->cmd->alias_sites,
+                                          struct hk_alias_site);
+            for (unsigned i = n_sites; i-- > 0;) {
+               if (sites[i].word == upgraded &&
+                   sites[i].value == upgraded_word) {
+                  if (i + 1 < n_sites)
+                     sites[i] = sites[n_sites - 1];
+                  (void)util_dynarray_pop(&cs->cmd->alias_sites,
+                                          struct hk_alias_site);
+                  cs->alias_sites--;
+                  break;
+               }
+            }
+         }
          if (cs == cs->cmd->current_cs.cs)
             cs->cmd->state.cs.cdm_stream_has_images = false;
          if (!upgrade_strong)
