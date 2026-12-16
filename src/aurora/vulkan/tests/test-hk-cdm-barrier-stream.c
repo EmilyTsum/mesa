@@ -3320,6 +3320,185 @@ test_g17p_scoped_alias_fd(void)
    fixture_fini(&f);
 }
 
+static void
+test_agx3_coherent_global_store_xfer_barrier_chip(enum agx_chip chip,
+                                                 unsigned gen)
+{
+   struct hk_image plain_img = {0};
+   plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   plain_img.vk.usage =
+      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+
+   /* Batched COMMON->COPY_DEST + COPY_DEST->SRV upload barrier. */
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkImageMemoryBarrier2 ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+      .srcAccessMask = 0,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .image = hk_image_to_handle(&plain_img),
+   };
+   const VkDependencyInfo upload_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &ib,
+   };
+
+   struct fixture f;
+   fixture_init(&f, chip, gen, 0);
+   list_inithead(&f.cmd.control_streams);
+   list_addtail(&f.cs.node, &f.cmd.control_streams);
+   f.cmd.alias_sites = UTIL_DYNARRAY_INIT;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   f.dev.dev.params.num_clusters_total = 2;
+   f.dev.host_alias.dynamic = true;
+   f.dev.host_alias.flush_word = 0x6000157cu;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+
+   /* 1. 16 global-store uploads separated by ALL_COMMANDS/MEMORY_RW ->
+    *    COPY/TRANSFER_WRITE barriers keep weak 0x60000160 ordering (clearing
+    *    app_dispatch_end) with 0 mid-stream flushes and 1 flush at close. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.pending_xfer_visibility_flush = false;
+   f.cs.pending_xfer_requires_global_store = false;
+   f.cs.has_unflushed_xfer_write = false;
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   for (unsigned i = 0; i < 16; ++i) {
+      f.cmd.state.xfer_upload_recording = true;
+      f.cmd.state.xfer_global_store_recording = true;
+      hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, false);
+      hk_sync_note_xfer_write(&f.cmd, &f.cs);
+      f.cs.current = f.stream + 64 + i * 16;
+      f.cs.weak_barrier_end = f.cs.current;
+      f.cs.app_dispatch_end = f.cs.current;
+      f.cs.stats.cmds++;
+      f.cmd.state.xfer_global_store_recording = false;
+      f.cmd.state.xfer_upload_recording = false;
+
+      hk_CmdPipelineBarrier2(cb, &upload_dep);
+      assert(f.cs.stats.flushes == 0);
+      assert(f.cs.strong_flush_end == NULL);
+      assert(f.cs.app_dispatch_end == NULL);
+      assert(f.cs.overlap_precomp_end == NULL);
+      assert(f.cs.pending_xfer_visibility_flush);
+      assert(f.cs.pending_xfer_requires_global_store);
+      assert(!f.cmd.state.cs.cdm_stream_has_images);
+   }
+   assert(f.cmd.alias_sites.size > 0);
+   hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+   assert(f.cs.stats.flushes == 1);
+   assert(!f.cs.pending_xfer_visibility_flush);
+   assert(!f.cs.pending_xfer_requires_global_store);
+
+   /* 2. A non-global-store transfer (e.g. PBE copy/fill with
+    *    xfer_upload_recording=true, xfer_global_store_recording=false) MUST
+    *    materialize pending_xfer_requires_global_store immediately. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.pending_xfer_visibility_flush = false;
+   f.cs.pending_xfer_requires_global_store = false;
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   hk_CmdPipelineBarrier2(cb, &upload_dep);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_xfer_requires_global_store);
+
+   f.cmd.state.xfer_upload_recording = true;
+   f.cmd.state.xfer_global_store_recording = false;
+   hk_agx3_prepare_cdm_dispatch_ex(&f.cmd, &f.cs, true, true);
+   f.cmd.state.xfer_upload_recording = false;
+   assert(f.cs.stats.flushes == 1);
+   assert(!f.cs.pending_xfer_visibility_flush);
+   assert(!f.cs.pending_xfer_requires_global_store);
+   assert(f.cmd.state.cs.cdm_stream_has_images);
+
+   /* 3. Once cdm_stream_has_images is set (e.g. after a PBE write), the same
+    *    upload_dep barrier MUST flush immediately instead of staying weak. */
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.pending_xfer_visibility_flush = false;
+   f.cs.pending_xfer_requires_global_store = false;
+   f.cmd.state.cs.cdm_stream_has_images = true;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   hk_CmdPipelineBarrier2(cb, &upload_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.strong_flush_end == f.cs.current);
+   assert(!f.cs.pending_xfer_requires_global_store);
+
+   /* 4. With active VA aliasing (alias_live > 0), upload_dep MUST flush. */
+   p_atomic_set(&f.dev.alias_live, 1);
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.pending_xfer_visibility_flush = false;
+   f.cs.pending_xfer_requires_global_store = false;
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   hk_CmdPipelineBarrier2(cb, &upload_dep);
+   assert(f.cs.stats.flushes == 1);
+   assert(f.cs.memory_flush_end == f.cs.current);
+   p_atomic_set(&f.dev.alias_live, 0);
+
+   /* 5. A pure transfer-to-transfer barrier while copy_pending stays open
+    *    must keep the weak barrier on cs instead of falling through to a
+    *    strong CDM flush. */
+   const VkMemoryBarrier2 copy_raw_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+   };
+   const VkDependencyInfo copy_raw_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &copy_raw_mb,
+   };
+   agx3_reset_cs_with_weak_barrier(&f);
+   f.cs.pending_xfer_visibility_flush = false;
+   f.cs.pending_xfer_requires_global_store = false;
+   f.cmd.state.cs.cdm_stream_has_images = false;
+   f.cmd.copy_pending.batch.count = 1;
+   f.cmd.copy_pending.crossed_barrier = false;
+   hk_sync_note_xfer_write(&f.cmd, &f.cs);
+   hk_CmdPipelineBarrier2(cb, &copy_raw_dep);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.crossed_barrier);
+   assert(f.cs.stats.flushes == 0);
+   assert(f.cs.pending_xfer_visibility_flush);
+   assert(f.cs.pending_xfer_requires_global_store);
+   f.cmd.copy_pending.batch.count = 0;
+   f.cmd.copy_pending.crossed_barrier = false;
+
+   util_dynarray_fini(&f.cmd.alias_sites);
+   fixture_fini(&f);
+}
+
+/* The same coherent global-store transfer deferral on G17P and on M5 (G17C),
+ * where every strong flush also has memory scope. */
+static void
+test_agx3_coherent_global_store_xfer_barrier(void)
+{
+   test_agx3_coherent_global_store_xfer_barrier_chip(AGX_CHIP_G17P, 16);
+   test_agx3_coherent_global_store_xfer_barrier_chip(AGX_CHIP_G17C, 17);
+}
+
 int
 main(void)
 {
@@ -3346,6 +3525,7 @@ main(void)
    test_cdm_war_exec_only_narrowing();
    test_wave7_cdm_flush_narrowing();
    test_g17p_scoped_alias_fd();
+   test_agx3_coherent_global_store_xfer_barrier();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

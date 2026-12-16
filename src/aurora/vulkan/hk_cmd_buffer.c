@@ -3247,6 +3247,32 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        * overlap_precomp_end intact so adjacent uploads overlap on AGX3 CDM. */
       if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope))
          cs->pending_xfer_visibility_flush = true;
+   } else if (cs && cs->has_unflushed_xfer_write &&
+              !cmd->state.cs.cdm_stream_has_images &&
+              agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+              !agx_chip_cdm_wide_visibility(dev->dev.chip) && !alias_scope &&
+              !HK_PERF(dev, FULLCDMBARRIER) &&
+              !hk_g17p_defer_xfer_barrier_disabled() &&
+              hk_cdm_flush_recorded(dev) && !init && !gfx_open &&
+              !cmd->state.as_build_recording && !cs->as_build &&
+              !cs->imm_writes.size &&
+              !hk_sync_dependency_has_host_access(pDependencyInfo) &&
+              (cs->current == cs->weak_barrier_end ||
+               cs->current == cs->strong_flush_end) &&
+              hk_dependency_is_coherent_xfer_barrier(pDependencyInfo)) {
+      /* All prior writes in this CDM stream are coherent global-store
+       * transfers (!cdm_stream_has_images) with no VA aliasing. Keep the weak
+       * 0x60000160 ordering barrier in place (disallowing overlap) so later
+       * coherent global-store transfers see ordered, coherent memory while
+       * arming pending_xfer_requires_global_store so PBE, image, app compute,
+       * or stream-end consumers materialize the strong cache flush. */
+      cs->app_dispatch_end = NULL;
+      cs->overlap_precomp_end = NULL;
+      if (hk_cdm_visibility_flush_needed(dev, cs, alias_scope)) {
+         cs->pending_xfer_visibility_flush = true;
+         cs->pending_xfer_requires_global_store = true;
+      }
+      hk_cdm_note_alias_site(cmd, cs);
    } else if (cs && agx_cdm_ordering_memory_scope(&dev->dev) &&
               src_kinds == HK_SYNC_COMPUTE && dst_kinds &&
               !(dst_kinds & ~(HK_SYNC_COMPUTE | HK_SYNC_XFER)) &&
