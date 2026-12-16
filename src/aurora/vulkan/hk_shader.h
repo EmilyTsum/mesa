@@ -1482,8 +1482,7 @@ hk_allow_vs_cprog(enum agx_chip chip, bool native_preamble, uint64_t features,
                   bool hw,
                   mesa_shader_stage stage, bool agx3_gen1_fragment_rq)
 {
-   const bool m5_cprog = agx_chip_g17_m5(chip) &&
-                         !hk_m5_stage_prefixes(chip, features);
+   const bool m5_cprog = agx_chip_g17_m5(chip);
    return (native_preamble || m5_cprog) && hw &&
           stage == MESA_SHADER_VERTEX && !agx3_gen1_fragment_rq;
 }
