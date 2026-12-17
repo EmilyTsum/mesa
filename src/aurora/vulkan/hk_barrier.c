@@ -440,10 +440,6 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
    const VkPipelineStageFlags2 compute_stage =
       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
       (allow_all_commands ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : 0);
-   const VkPipelineStageFlags2 src_required_stages =
-      compute_stage | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
-   const VkPipelineStageFlags2 dst_required_stages =
-      compute_stage | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
    /* Admitted alongside COMPUTE_SHADER_BIT when no graphics stream, transfer,
     * or AS build is open (!gfx_open && !as_build && !cdm_stream_has_images &&
     * !xfer_blocks_weak && !copy_pending && !imm_writes). Non-compute stages
@@ -531,12 +527,11 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
-      const bool entry_src = (b->srcStageMask & src_required_stages) != 0;
-      const bool entry_dst = (b->dstStageMask & dst_required_stages) != 0;
+      const bool entry_src = (b->srcStageMask & compute_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!(b->srcStageMask & compute_stage) &&
-          (b->srcAccessMask & non_compute_mem_write_reject))
+      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;
@@ -553,12 +548,11 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
           (b->srcAccessMask & ~allowed_access) != 0 ||
           (b->dstAccessMask & ~allowed_access) != 0)
          return false;
-      const bool entry_src = (b->srcStageMask & src_required_stages) != 0;
-      const bool entry_dst = (b->dstStageMask & dst_required_stages) != 0;
+      const bool entry_src = (b->srcStageMask & compute_stage) != 0;
+      const bool entry_dst = (b->dstStageMask & compute_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!(b->srcStageMask & compute_stage) &&
-          (b->srcAccessMask & non_compute_mem_write_reject))
+      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;

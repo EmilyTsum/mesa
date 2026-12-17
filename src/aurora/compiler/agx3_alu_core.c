@@ -1013,7 +1013,8 @@ static bool
 agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
                             uint16_t dest, const uint16_t src_in[3],
                             const enum agx3_alu_hint hints_in[3],
-                            bool dest_cache, uint16_t wait_mask,
+                            bool dest_cache, bool allow_compact_commute,
+                            uint16_t wait_mask,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const unsigned column = enc == AGX_ISA_ENCODING_AGX3C ? 1 : 0;
@@ -1080,12 +1081,12 @@ agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
    }
 
    /* On AGX3B, f32fma ep1 (4 bytes) requires wait_mask == 0, low-bank
-    * registers, and dest == f35 (src[0]) with discard. Try commuting
-    * src[0] <-> src[1] ONLY for ep1 so fallback to ep2/ep3 preserves caller
-    * operand order on high registers (>= 128). */
-   if (op == AGX3_ALU_FMA && wait_mask == 0 && dest == src_in[1] &&
-       hints_in[1] == AGX3_ALU_HINT_DISCARD && dest != src_in[0] &&
-       dest != src_in[2]) {
+    * registers, and dest == f35 (src[0]) with discard. Only commute
+    * src[0] <-> src[1] for ep1 when requested by the shader packer so direct
+    * ISA witness callers of agx3_alu_float_reg() preserve exact operand order. */
+   if (allow_compact_commute && op == AGX3_ALU_FMA && wait_mask == 0 &&
+       dest == src_in[1] && hints_in[1] == AGX3_ALU_HINT_DISCARD &&
+       dest != src_in[0] && dest != src_in[2]) {
       struct agx3_field_kv ov_comm[2 + 3 * 3 + 8];
       memcpy(ov_comm, ov, n * sizeof(ov[0]));
       ov_comm[2].value = src_in[1];
@@ -1115,7 +1116,7 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
                    const enum agx3_alu_hint hints[3], uint16_t wait_mask,
                    uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   return agx3_alu_float_reg_internal(enc, op, dest, src, hints, false,
+   return agx3_alu_float_reg_internal(enc, op, dest, src, hints, false, false,
                                       wait_mask, out, len);
 }
 
@@ -1127,7 +1128,7 @@ agx3_alu_float_reg_cached(enum agx_isa_encoding enc, enum agx3_alu_op op,
                           uint8_t *len)
 {
    return agx3_alu_float_reg_internal(enc, op, dest, src, hints, dest_cache,
-                                      wait_mask, out, len);
+                                      true, wait_mask, out, len);
 }
 
 bool

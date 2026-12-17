@@ -5512,8 +5512,9 @@ hk_queue_ensure_ts_carrier(struct hk_device *dev, struct hk_queue *queue)
       return hk_queue_ensure_ts_carrier_launch(dev, queue);
 
    const enum agx_bo_flags flags =
-      AGX_BO_READONLY |
-      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
+      dev->dev.primary_write_contract
+         ? (AGX_BO_READONLY | AGX_BO_EXPLICIT_CPU_SYNC)
+         : 0;
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Timestamp carrier");
    if (!bo)
@@ -5547,8 +5548,9 @@ hk_queue_ensure_host_flush(struct hk_device *dev, struct hk_queue *queue)
       return VK_SUCCESS;
 
    const enum agx_bo_flags flags =
-      AGX_BO_READONLY |
-      (dev->dev.primary_write_contract ? AGX_BO_EXPLICIT_CPU_SYNC : 0);
+      dev->dev.primary_write_contract
+         ? (AGX_BO_READONLY | AGX_BO_EXPLICIT_CPU_SYNC)
+         : 0;
    struct agx_bo *bo =
       agx_bo_create(&dev->dev, AIL_PAGESIZE, 0, flags, "Host flush");
    if (!bo)
