@@ -1088,12 +1088,12 @@ agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
        dest != src_in[2]) {
       struct agx3_field_kv ov_comm[2 + 3 * 3 + 8];
       memcpy(ov_comm, ov, n * sizeof(ov[0]));
-      ov_comm[2].v = src_in[1];
-      ov_comm[3].v = hints_in[1] == AGX3_ALU_HINT_CACHE;
-      ov_comm[4].v = hints_in[1] == AGX3_ALU_HINT_DISCARD;
-      ov_comm[5].v = src_in[0];
-      ov_comm[6].v = hints_in[0] == AGX3_ALU_HINT_CACHE;
-      ov_comm[7].v = hints_in[0] == AGX3_ALU_HINT_DISCARD;
+      ov_comm[2].value = src_in[1];
+      ov_comm[3].value = hints_in[1] == AGX3_ALU_HINT_CACHE;
+      ov_comm[4].value = hints_in[1] == AGX3_ALU_HINT_DISCARD;
+      ov_comm[5].value = src_in[0];
+      ov_comm[6].value = hints_in[0] == AGX3_ALU_HINT_CACHE;
+      ov_comm[7].value = hints_in[0] == AGX3_ALU_HINT_DISCARD;
       if (agx3_bind_compose(enc, f->mnemonic, 1, base, nb, ov_comm, n, out, len))
          return true;
    }
