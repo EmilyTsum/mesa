@@ -2137,7 +2137,6 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok && m5_win_merge_ok &&
           !last->cdm_barrier_split &&
-          last->gen1_native_rq == cs->gen1_native_rq &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&

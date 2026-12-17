@@ -266,18 +266,19 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
       return;
    for (uint32_t i = 0; i < accelerationStructureCount; ++i) {
       VK_FROM_HANDLE(vk_acceleration_structure, as, pAccelerationStructures[i]);
-      const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
-      hk_primary_private_begin(
-         cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
       if (soft_as) {
+         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
+         hk_primary_private_begin(
+            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
          hk_soft_as_write_property(commandBuffer, as, queryType, report_addr);
       } else if (dev->g17p_native_as) {
          uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
          uint64_t entry;
-         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry)) {
-            hk_primary_private_end(cmd);
+         if (!metadata || !hk_vertex_table_entry(cmd, as, &entry))
             return;
-         }
+         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
+         hk_primary_private_begin(
+            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
          libagx_gen1_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             vk_acceleration_structure_get_va(as),
             metadata, report_addr,
@@ -286,6 +287,9 @@ hk_CmdWriteAccelerationStructuresPropertiesKHR(
             queryType == VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR ? 2 : 3,
             entry, as->size);
       } else {
+         const uint64_t report_addr = hk_query_report_addr(dev, pool, firstQuery + i);
+         hk_primary_private_begin(
+            cmd, hk_primary_private_proof(pool->bo, report_addr, sizeof(uint64_t)));
          libagx_agx3_as_property(cmd, agx_1d(1), AGX_BARRIER_ALL,
             ALIGN_POT(vk_acceleration_structure_get_va(as), UINT64_C(1024)),
             report_addr, kind);

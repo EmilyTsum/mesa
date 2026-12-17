@@ -1034,22 +1034,6 @@ agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
           (unsigned)hints_in[i] > AGX3_ALU_HINT_CACHE)
          return false;
 
-   uint16_t src[3] = {src_in[0], src_in[1], count == 3 ? src_in[2] : 0};
-   enum agx3_alu_hint hints[3] = {
-      hints_in[0], hints_in[1], count == 3 ? hints_in[2] : AGX3_ALU_HINT_NONE,
-   };
-   /* f32fma ep1 (4 bytes) requires dest == f35 (src[0]) with discard.
-    * Commute src[0] <-> src[1] when src[1] is the discarded accumulator. */
-   if (op == AGX3_ALU_FMA && wait_mask == 0 && dest == src[1] &&
-       hints[1] == AGX3_ALU_HINT_DISCARD && dest != src[0] && dest != src[2]) {
-      uint16_t ts = src[0];
-      src[0] = src[1];
-      src[1] = ts;
-      enum agx3_alu_hint th = hints[0];
-      hints[0] = hints[1];
-      hints[1] = th;
-   }
-
    /* Retain the qualified operand classes, not a specimen's liveness or
     * unconditional waits. In Mesa order src0/src1/src2 map to f35/f18/f52.
     * Fresh add_live/mul_live/fma_live witnesses retain all their operands;
@@ -1072,9 +1056,9 @@ agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
    const unsigned cache[] = {44, 27, 61};
    const unsigned discard[] = {46, 29, 63};
    for (unsigned i = 0; i < count; ++i) {
-      ov[n++] = (struct agx3_field_kv){operands[i], src[i]};
-      ov[n++] = (struct agx3_field_kv){cache[i], hints[i] == AGX3_ALU_HINT_CACHE};
-      ov[n++] = (struct agx3_field_kv){discard[i], hints[i] == AGX3_ALU_HINT_DISCARD};
+      ov[n++] = (struct agx3_field_kv){operands[i], src_in[i]};
+      ov[n++] = (struct agx3_field_kv){cache[i], hints_in[i] == AGX3_ALU_HINT_CACHE};
+      ov[n++] = (struct agx3_field_kv){discard[i], hints_in[i] == AGX3_ALU_HINT_DISCARD};
    }
    for (unsigned i = 0; i < f->nwait; ++i)
       if (wait_mask & (1u << i))
@@ -1093,6 +1077,25 @@ agx3_alu_float_reg_internal(enum agx_isa_encoding enc, enum agx3_alu_op op,
                                out, len))
             return true;
       return false;
+   }
+
+   /* On AGX3B, f32fma ep1 (4 bytes) requires wait_mask == 0, low-bank
+    * registers, and dest == f35 (src[0]) with discard. Try commuting
+    * src[0] <-> src[1] ONLY for ep1 so fallback to ep2/ep3 preserves caller
+    * operand order on high registers (>= 128). */
+   if (op == AGX3_ALU_FMA && wait_mask == 0 && dest == src_in[1] &&
+       hints_in[1] == AGX3_ALU_HINT_DISCARD && dest != src_in[0] &&
+       dest != src_in[2]) {
+      struct agx3_field_kv ov_comm[2 + 3 * 3 + 8];
+      memcpy(ov_comm, ov, n * sizeof(ov[0]));
+      ov_comm[2].v = src_in[1];
+      ov_comm[3].v = hints_in[1] == AGX3_ALU_HINT_CACHE;
+      ov_comm[4].v = hints_in[1] == AGX3_ALU_HINT_DISCARD;
+      ov_comm[5].v = src_in[0];
+      ov_comm[6].v = hints_in[0] == AGX3_ALU_HINT_CACHE;
+      ov_comm[7].v = hints_in[0] == AGX3_ALU_HINT_DISCARD;
+      if (agx3_bind_compose(enc, f->mnemonic, 1, base, nb, ov_comm, n, out, len))
+         return true;
    }
 
    /* On AGX3B, f32fma ep0/ep1 (4 bytes) require wait_mask == 0 and dest ==

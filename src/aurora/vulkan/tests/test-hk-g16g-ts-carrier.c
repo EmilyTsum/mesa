@@ -77,7 +77,6 @@ struct agx_bo *
 __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
                      enum agx_bo_flags flags, const char *label)
 {
-   (void)dev;
    (void)label;
    bo_create_calls++;
    last_create_flags = flags;
@@ -88,6 +87,7 @@ __wrap_agx_bo_create(struct agx_device *dev, size_t size, unsigned align,
 
    struct fake_bo *fb = calloc(1, sizeof(*fb));
    CHECK(fb != NULL);
+   fb->bo.dev = dev;
    fb->storage = malloc(size);
    CHECK(fb->storage != NULL);
    /* Poison storage like a dirty recycled BO to verify padding clearing. */
