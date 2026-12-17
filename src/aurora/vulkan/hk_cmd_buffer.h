@@ -4741,7 +4741,10 @@ struct hk_cmd_buffer {
       uint32_t indirect_ioto_pool_slot_B;
       uint32_t indirect_ioto_pool_next_slot;
       uint32_t indirect_ioto_pool_cur_slot;
+      uint32_t indirect_ioto_pool_cur_size_B;
+      uint64_t indirect_ioto_pool_cur_used_B;
       bool indirect_ioto_pool_zeroed;
+      bool indirect_ioto_pool_cur_full;
       struct hk_cs *indirect_ioto_pool_cur_cs;
       struct hk_cs *indirect_ioto_pool_slot_cs[HK_INDIRECT_IOTO_POOL_SLOTS];
 

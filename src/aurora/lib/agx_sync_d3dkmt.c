@@ -1385,42 +1385,55 @@ agx_d3dkmt_async_empty_worker(LPVOID arg)
 
       /* Wait for all source fences to reach their target values via GPU IRQ
        * event wakeup (no busy-spin, bounded 50 ms slices so teardown/loss
-       * never hangs). */
+       * never hangs). Only publish output fences when every wait is satisfied
+       * and the device is still live. */
+      bool wait_ok = false;
       for (;;) {
-         enum agx_d3dkmt_cpu_wait_state st_probe = agx_d3dkmt_cpu_wait_probe(
-            job.wait_cpu, job.wait_val, job.n_wait, false, NULL);
-         if (st_probe != AGX_D3DKMT_CPU_WAIT_PENDING)
-            break;
          if (__atomic_load_n(&ws->async_empty_stop, __ATOMIC_ACQUIRE) ||
              __atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE))
+            break;
+         enum agx_d3dkmt_cpu_wait_state st_probe = agx_d3dkmt_cpu_wait_probe(
+            job.wait_cpu, job.wait_val, job.n_wait, false, NULL);
+         if (st_probe == AGX_D3DKMT_CPU_WAIT_SATISFIED) {
+            wait_ok = true;
+            break;
+         }
+         if (st_probe != AGX_D3DKMT_CPU_WAIT_PENDING)
             break;
          int wret = agx_d3dkmt_wait_cpu_event(
             ws, job.wait_kmt, job.wait_cpu, job.wait_val, job.n_wait,
             false, 50u, NULL);
-         if (wret == 0 || errno != ETIME)
+         if (wret == 0)
+            continue;
+         if (errno != ETIME)
             break;
       }
 
       /* Publish all output fences that have not already been advanced past
-       * their target (never rewind a WDDM monitored fence). */
-      agx_kmt_handle sig_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-      uint64_t sig_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
-      uint32_t n_sig = 0;
-      for (uint32_t i = 0; i < job.n_sig; ++i) {
-         if (job.sig_cpu[i] != NULL && *job.sig_cpu[i] >= job.sig_val[i])
-            continue;
-         sig_kmt[n_sig] = job.sig_kmt[i];
-         sig_val[n_sig] = job.sig_val[i];
-         n_sig++;
-      }
-      if (n_sig > 0) {
-         struct agx_kmt_signalsyncfromcpu signal = {
-            .hDevice = ws->device,
-            .ObjectCount = n_sig,
-            .ObjectHandleArray = sig_kmt,
-            .FenceValueArray = sig_val,
-         };
-         (void)ws->fns.SignalSynchronizationObjectFromCpu(&signal);
+       * their target (never rewind a WDDM monitored fence), only if waits
+       * succeeded and the device/worker is still healthy. */
+      if (wait_ok &&
+          !__atomic_load_n(&ws->async_empty_stop, __ATOMIC_ACQUIRE) &&
+          !__atomic_load_n(&ws->device_lost, __ATOMIC_ACQUIRE)) {
+         agx_kmt_handle sig_kmt[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+         uint64_t sig_val[AGX_D3DKMT_ASYNC_EMPTY_MAX_SIGS];
+         uint32_t n_sig = 0;
+         for (uint32_t i = 0; i < job.n_sig; ++i) {
+            if (job.sig_cpu[i] != NULL && *job.sig_cpu[i] >= job.sig_val[i])
+               continue;
+            sig_kmt[n_sig] = job.sig_kmt[i];
+            sig_val[n_sig] = job.sig_val[i];
+            n_sig++;
+         }
+         if (n_sig > 0) {
+            struct agx_kmt_signalsyncfromcpu signal = {
+               .hDevice = ws->device,
+               .ObjectCount = n_sig,
+               .ObjectHandleArray = sig_kmt,
+               .FenceValueArray = sig_val,
+            };
+            (void)ws->fns.SignalSynchronizationObjectFromCpu(&signal);
+         }
       }
 
       agx_kmt_handle retired[AGX_D3DKMT_ASYNC_EMPTY_MAX_WAITS +

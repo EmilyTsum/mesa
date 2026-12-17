@@ -27134,6 +27134,7 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
    uint64_t ioto_write_gpu = 0;
    uint64_t ioto_bump_gpu = 0;
    uint32_t ioto_pool_size_B = 0;
+   bool ioto_pool_use_full = false;
    uint64_t draw_ids_gpu = 0;
    uint64_t ioto_template_gpu = 0;
    uint32_t ioto_copy_dwords = 0;
@@ -27325,11 +27326,28 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
          }
       } else if (coalesce &&
                  !(cmd->usage_flags &
-                   VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)) {
+                   VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+                 static_ioto_B <= HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES) {
          /* Large coalesced indirect draws (e.g. maxDrawCount = 240k): allocate
           * Ioto programs dynamically per non-empty coalesced run from a
-          * 4-slot rotating per-command-buffer bump pool so adjacent render
-          * passes never serialize waiting to recycle Ioto memory. */
+          * 4-slot rotating per-command-buffer 128 MiB bump pool. Verify strict
+          * worst-case capacity against the active slot (32 MiB rotating slot,
+          * or the full 128 MiB pool synchronized across prior slots when a
+          * single call's worst-case static_ioto_B exceeds 32 MiB) so the GPU
+          * bump allocator can never overflow and silently drop draws. */
+         const uint32_t quarter_B =
+            HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES /
+            HK_INDIRECT_IOTO_POOL_SLOTS;
+         const bool same_cs = cmd->state.indirect_ioto_pool_cur_cs == cs;
+         if (same_cs) {
+            if (static_ioto_B > cmd->state.indirect_ioto_pool_cur_size_B ||
+                cmd->state.indirect_ioto_pool_cur_used_B >
+                   cmd->state.indirect_ioto_pool_cur_size_B - static_ioto_B)
+               goto fallback;
+            ioto_pool_use_full = cmd->state.indirect_ioto_pool_cur_full;
+         } else {
+            ioto_pool_use_full = static_ioto_B > quarter_B;
+         }
          if (!cmd->state.indirect_ioto_pool_va) {
             struct agx_ptr pool_ptr = {0}, bump_ptr = {0};
             struct hk_vdm_allocation *pool_span = NULL, *bump_span = NULL;
@@ -27349,19 +27367,21 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
             cmd->state.indirect_ioto_pool_va = pool_ptr.gpu;
             cmd->state.indirect_ioto_pool_write_va = pool_span->write_va;
             cmd->state.indirect_ioto_bump_va = bump_ptr.gpu;
-            cmd->state.indirect_ioto_pool_slot_B =
-               HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES /
-               HK_INDIRECT_IOTO_POOL_SLOTS;
+            cmd->state.indirect_ioto_pool_slot_B = quarter_B;
          }
-         uint32_t pool_slot = cmd->state.indirect_ioto_pool_cur_cs == cs
-                                 ? cmd->state.indirect_ioto_pool_cur_slot
-                                 : cmd->state.indirect_ioto_pool_next_slot;
+         uint32_t pool_slot =
+            ioto_pool_use_full
+               ? 0u
+               : (same_cs ? cmd->state.indirect_ioto_pool_cur_slot
+                          : cmd->state.indirect_ioto_pool_next_slot);
          uint64_t slot_off =
             (uint64_t)pool_slot * cmd->state.indirect_ioto_pool_slot_B;
          ioto_out_gpu = cmd->state.indirect_ioto_pool_va + slot_off;
          ioto_write_gpu = cmd->state.indirect_ioto_pool_write_va + slot_off;
          ioto_bump_gpu = cmd->state.indirect_ioto_bump_va + pool_slot * 4u;
-         ioto_pool_size_B = cmd->state.indirect_ioto_pool_slot_B;
+         ioto_pool_size_B =
+            ioto_pool_use_full ? HK_INDIRECT_VDM_COALESCE_IOTO_POOL_BYTES
+                               : cmd->state.indirect_ioto_pool_slot_B;
          ioto_check_B = ioto_pool_size_B;
          total_ioto_B = 0;
       } else {
@@ -27569,30 +27589,72 @@ hk_agx3_draw_indirect_gpu(struct hk_cmd_buffer *cmd, uint64_t in,
 
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
-   if (ioto_bump_gpu && cmd->state.indirect_ioto_pool_cur_cs != cs) {
-      uint32_t slot = cmd->state.indirect_ioto_pool_next_slot;
-      struct hk_cs *prev_slot_cs = cmd->state.indirect_ioto_pool_slot_cs[slot];
-      if (!cmd->state.indirect_ioto_pool_zeroed) {
-         hk_primary_private_begin(cmd, true);
-         libagx_fill(cmd, agx_1d(HK_INDIRECT_IOTO_POOL_SLOTS),
-                     AGX_BARRIER_ALL | AGX_PREGFX,
-                     cmd->state.indirect_ioto_bump_va, 0);
-         hk_primary_private_end(cmd);
-         cmd->state.indirect_ioto_pool_zeroed = true;
-      } else if (prev_slot_cs) {
-         hk_primary_private_begin(cmd, true);
-         libagx_fill(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
-                     ioto_bump_gpu, 0);
-         hk_primary_private_end(cmd);
-         hk_sync_pre_gfx_wait_cs(cmd, prev_slot_cs);
+   if (ioto_bump_gpu) {
+      if (cmd->state.indirect_ioto_pool_cur_cs != cs) {
+         uint32_t slot = ioto_pool_use_full
+                            ? 0u
+                            : cmd->state.indirect_ioto_pool_next_slot;
+         if (!cmd->state.indirect_ioto_pool_zeroed) {
+            hk_primary_private_begin(cmd, true);
+            libagx_fill(cmd, agx_1d(HK_INDIRECT_IOTO_POOL_SLOTS),
+                        AGX_BARRIER_ALL | AGX_PREGFX,
+                        cmd->state.indirect_ioto_bump_va, 0);
+            hk_primary_private_end(cmd);
+            cmd->state.indirect_ioto_pool_zeroed = true;
+         } else if (ioto_pool_use_full) {
+            bool waited_any = false;
+            for (unsigned s = 0; s < HK_INDIRECT_IOTO_POOL_SLOTS; ++s) {
+               struct hk_cs *prev_cs = cmd->state.indirect_ioto_pool_slot_cs[s];
+               if (!prev_cs)
+                  continue;
+               bool dup = false;
+               for (unsigned k = 0; k < s; ++k) {
+                  if (cmd->state.indirect_ioto_pool_slot_cs[k] == prev_cs) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup) {
+                  hk_sync_pre_gfx_wait_cs(cmd, prev_cs);
+                  waited_any = true;
+               }
+            }
+            if (waited_any || cmd->state.indirect_ioto_pool_slot_cs[0]) {
+               hk_primary_private_begin(cmd, true);
+               libagx_fill(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                           ioto_bump_gpu, 0);
+               hk_primary_private_end(cmd);
+            }
+         } else {
+            struct hk_cs *prev_slot_cs =
+               cmd->state.indirect_ioto_pool_slot_cs[slot];
+            if (prev_slot_cs) {
+               hk_primary_private_begin(cmd, true);
+               libagx_fill(cmd, agx_1d(1), AGX_BARRIER_ALL | AGX_PREGFX,
+                           ioto_bump_gpu, 0);
+               hk_primary_private_end(cmd);
+               hk_sync_pre_gfx_wait_cs(cmd, prev_slot_cs);
+            }
+         }
+         hk_sync_restore_usc_inval(cmd, cs);
+         hk_sync_invalidate_usc_anchor(cmd);
+         if (ioto_pool_use_full) {
+            for (unsigned s = 0; s < HK_INDIRECT_IOTO_POOL_SLOTS; ++s)
+               cmd->state.indirect_ioto_pool_slot_cs[s] = cs;
+            cmd->state.indirect_ioto_pool_next_slot = 0u;
+         } else {
+            cmd->state.indirect_ioto_pool_slot_cs[slot] = cs;
+            cmd->state.indirect_ioto_pool_next_slot =
+               (slot + 1u) % HK_INDIRECT_IOTO_POOL_SLOTS;
+         }
+         cmd->state.indirect_ioto_pool_cur_cs = cs;
+         cmd->state.indirect_ioto_pool_cur_slot = slot;
+         cmd->state.indirect_ioto_pool_cur_size_B = ioto_pool_size_B;
+         cmd->state.indirect_ioto_pool_cur_used_B = 0;
+         cmd->state.indirect_ioto_pool_cur_full = ioto_pool_use_full;
       }
-      hk_sync_restore_usc_inval(cmd, cs);
-      hk_sync_invalidate_usc_anchor(cmd);
-      cmd->state.indirect_ioto_pool_slot_cs[slot] = cs;
-      cmd->state.indirect_ioto_pool_cur_cs = cs;
-      cmd->state.indirect_ioto_pool_cur_slot = slot;
-      cmd->state.indirect_ioto_pool_next_slot =
-         (slot + 1u) % HK_INDIRECT_IOTO_POOL_SLOTS;
+      cmd->state.indirect_ioto_pool_cur_used_B +=
+         (size_t)max_draw_count * ioto_stride_B;
    }
 
    hk_primary_private_begin(cmd, stats_private);

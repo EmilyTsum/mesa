@@ -4284,14 +4284,16 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                r[g].w.load->intrinsic == nir_intrinsic_load_global_constant_bounded;
             const VkPipelineRobustnessBufferBehaviorEXT grp_rob =
                grp_constant ? ubo_robust : ssbo_robust;
-            /* Vulkan 1.0 robustBufferAccess only requires that out-of-bounds
-             * reads return values from within the buffer or zero; only
-             * robustBufferAccess2 requires strict per-component zero-fill when
-             * a vector load straddles the buffer end. */
+            /* Both Vulkan 1.0 robustBufferAccess and robustBufferAccess2
+             * forbid zeroing in-bounds scalar loads when an adjacent merged
+             * scalar load straddles the buffer end; guard merged scalar loads
+             * per component whenever either robustness mode is enabled. */
             const bool grp_per_comp =
                r[g].w.bound != NULL &&
-               grp_rob ==
-                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+               (grp_rob ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+                grp_rob ==
+                   VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT);
             const bool grp_dyn32 =
                bit_size == 32 && r[g].w.bound != NULL &&
                !m5_offset_is_const(&r[g].w.offset);
@@ -4430,12 +4432,14 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
             } else {
                const VkPipelineRobustnessBufferBehaviorEXT rob =
                   constant ? ubo_robust : ssbo_robust;
-               /* See above: per-component clamping is only required for
-                * robustBufferAccess2; Vulkan 1.0 robustBufferAccess allows
-                * a single vector bounds check against the buffer end. */
+               /* Merged separate scalar loads must preserve in-bounds elements
+                * under both Vulkan 1.0 robustBufferAccess and
+                * robustBufferAccess2. */
                const bool needs_per_component =
                   rob ==
-                  VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+                     VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT ||
+                  rob ==
+                     VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
                const bool safe_size =
                   total_B == 4 || total_B == 8 || total_B == 12 || total_B == 16;
                const bool page_safe = safe_size && u->page_safe;

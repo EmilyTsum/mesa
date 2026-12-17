@@ -716,6 +716,9 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
                                 submit->wait_count, submit->signal_count)) {
    case HK_EMPTY_SUBMIT_CPU_SIGNAL:
    case HK_EMPTY_SUBMIT_CPU_WAIT_SIGNAL: {
+      VkResult status = vk_device_check_status(&dev->vk);
+      if (status != VK_SUCCESS)
+         return status;
       /* Offload same-queue empty wait+signal (notably WSI vkQueuePresentKHR's
        * render-done semaphore -> present-fence bridge) onto the winsys async
        * worker so the main thread returns immediately and overlaps Frame N+1

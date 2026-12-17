@@ -15433,9 +15433,10 @@ agx_nir_is_uniform_broadcast_safe_instr(nir_instr *instr, bool m5)
    }
    case nir_instr_type_intrinsic: {
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-      if (intr->intrinsic == nir_intrinsic_store_shared ||
-          intr->intrinsic == nir_intrinsic_load_shared)
-         return true;
+      if (intr->intrinsic == nir_intrinsic_store_shared)
+         return !intr->src[0].ssa->divergent && !intr->src[1].ssa->divergent;
+      if (intr->intrinsic == nir_intrinsic_load_shared)
+         return !intr->src[0].ssa->divergent;
       if (!nir_intrinsic_infos[intr->intrinsic].has_dest ||
           intr->def.divergent)
          return false;
@@ -15560,7 +15561,7 @@ agx_nir_opt_uniform_shared_broadcast(nir_shader *nir, bool m5)
          continue;
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (intr->intrinsic == nir_intrinsic_store_shared) {
-         if (!nir_src_is_const(intr->src[1]) ||
+         if (intr->src[0].ssa->divergent || !nir_src_is_const(intr->src[1]) ||
              intr->src[0].ssa->bit_size != 32)
             return false;
          unsigned ncomp = intr->src[0].ssa->num_components;
@@ -15609,6 +15610,7 @@ agx_nir_opt_uniform_shared_broadcast(nir_shader *nir, bool m5)
       return false;
 
    bool seen_bar = false;
+   bool has_prior_non_shared_mem_or_barrier = false;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          if (instr == &bar_intr->instr) {
@@ -15617,11 +15619,23 @@ agx_nir_opt_uniform_shared_broadcast(nir_shader *nir, bool m5)
          }
          if (block == then_blk)
             continue;
+         if (!seen_bar && instr->type == nir_instr_type_call) {
+            has_prior_non_shared_mem_or_barrier = true;
+            continue;
+         }
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_load_shared)
+         if (intr->intrinsic != nir_intrinsic_load_shared) {
+            if (!seen_bar && intr->intrinsic != nir_intrinsic_store_shared) {
+               const unsigned pure_flags =
+                  NIR_INTRINSIC_CAN_ELIMINATE | NIR_INTRINSIC_CAN_REORDER;
+               if ((nir_intrinsic_infos[intr->intrinsic].flags & pure_flags) !=
+                   pure_flags)
+                  has_prior_non_shared_mem_or_barrier = true;
+            }
             continue;
+         }
          if (!seen_bar || !nir_src_is_const(intr->src[0]) ||
              intr->def.bit_size != 32)
             return false;
@@ -15685,7 +15699,8 @@ agx_nir_opt_uniform_shared_broadcast(nir_shader *nir, bool m5)
       }
    }
 
-   if (nir_intrinsic_memory_modes(bar_intr) == nir_var_mem_shared)
+   if (nir_intrinsic_memory_modes(bar_intr) == nir_var_mem_shared &&
+       !has_prior_non_shared_mem_or_barrier)
       nir_instr_remove(&bar_intr->instr);
 
    nir_cf_node_remove(&target_if->cf_node);

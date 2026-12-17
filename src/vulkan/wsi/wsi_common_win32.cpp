@@ -163,6 +163,7 @@ struct wsi_win32_swapchain {
       uint64_t vk_fence_id;
       ID3D11Fence *copy_done_fence;
       HANDLE copy_done_event;
+      HANDLE present_wait_event;
       uint64_t copy_fence_seq;
       bool present_thread_active;
       bool present_stop;
@@ -1610,6 +1611,10 @@ wsi_win32_swapchain_destroy(struct wsi_swapchain *drv_chain,
       CloseHandle(chain->d3d11.copy_done_event);
       chain->d3d11.copy_done_event = NULL;
    }
+   if (chain->d3d11.present_wait_event) {
+      CloseHandle(chain->d3d11.present_wait_event);
+      chain->d3d11.present_wait_event = NULL;
+   }
 
    wsi_swapchain_finish(&chain->base);
 
@@ -2252,11 +2257,11 @@ wsi_win32_d3d11_present_one(struct wsi_win32_swapchain *chain,
    if (chain->d3d11.present_wait_cond_init && present_id) {
       if (used_gpu_sync && copy_sig_val > 0 && chain->d3d11.copy_done_fence &&
           chain->d3d11.copy_done_fence->GetCompletedValue() < copy_sig_val &&
-          chain->d3d11.copy_done_event) {
-         ResetEvent(chain->d3d11.copy_done_event);
+          chain->d3d11.present_wait_event) {
+         ResetEvent(chain->d3d11.present_wait_event);
          if (SUCCEEDED(chain->d3d11.copy_done_fence->SetEventOnCompletion(
-                copy_sig_val, chain->d3d11.copy_done_event))) {
-            WaitForSingleObject(chain->d3d11.copy_done_event, 500);
+                copy_sig_val, chain->d3d11.present_wait_event))) {
+            WaitForSingleObject(chain->d3d11.present_wait_event, 500);
          }
       }
       mtx_lock(&chain->d3d11.present_mutex);
@@ -2836,7 +2841,16 @@ wsi_win32_surface_create_swapchain_d3d11(
              0, D3D11_FENCE_FLAG_NONE,
              IID_PPV_ARGS(&chain->d3d11.copy_done_fence)))) {
          chain->d3d11.copy_done_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-         if (!chain->d3d11.copy_done_event) {
+         chain->d3d11.present_wait_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+         if (!chain->d3d11.copy_done_event || !chain->d3d11.present_wait_event) {
+            if (chain->d3d11.copy_done_event) {
+               CloseHandle(chain->d3d11.copy_done_event);
+               chain->d3d11.copy_done_event = NULL;
+            }
+            if (chain->d3d11.present_wait_event) {
+               CloseHandle(chain->d3d11.present_wait_event);
+               chain->d3d11.present_wait_event = NULL;
+            }
             chain->d3d11.copy_done_fence->Release();
             chain->d3d11.copy_done_fence = NULL;
          }

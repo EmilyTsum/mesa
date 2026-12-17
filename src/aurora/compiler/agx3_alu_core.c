@@ -6541,33 +6541,22 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
        (unsigned)hints[2] > AGX3_ALU_HINT_CACHE)
       return false;
 
-   uint16_t s0 = src[0], s1 = src[1], s2 = src[2];
-   enum agx3_alu_hint h0 = hints[0], h1 = hints[1], h2 = hints[2];
-   /* f16fma ep1 (4 bytes) encodes dest == src[1] (f34) with discard.
-    * Commute multiplicative operands src[0] <-> src[1] when src[0] is the
-    * discarded accumulator (valid even with product_neg). */
-   if (wait_mask == 0 && dest == s0 && h0 == AGX3_ALU_HINT_DISCARD &&
-       dest != s1 && dest != s2) {
-      uint16_t ts = s0; s0 = s1; s1 = ts;
-      enum agx3_alu_hint th = h0; h0 = h1; h1 = th;
-   }
-
    const struct agx3_field_kv base[] = {
       {9, 2}, {10, 1}, {24, 2}, {25, 1},
       {41, 2}, {42, 1}, {58, 2}, {59, 1},
    };
    struct agx3_field_kv fields[24] = {
       {2, dest},
-      {17, s0},
-      {34, s1},
-      {51, s2},
+      {17, src[0]},
+      {34, src[1]},
+      {51, src[2]},
       {11, dest_cache},
-      {26, h0 == AGX3_ALU_HINT_CACHE},
-      {28, h0 == AGX3_ALU_HINT_DISCARD},
-      {43, h1 == AGX3_ALU_HINT_CACHE},
-      {45, h1 == AGX3_ALU_HINT_DISCARD},
-      {60, h2 == AGX3_ALU_HINT_CACHE},
-      {62, h2 == AGX3_ALU_HINT_DISCARD},
+      {26, hints[0] == AGX3_ALU_HINT_CACHE},
+      {28, hints[0] == AGX3_ALU_HINT_DISCARD},
+      {43, hints[1] == AGX3_ALU_HINT_CACHE},
+      {45, hints[1] == AGX3_ALU_HINT_DISCARD},
+      {60, hints[2] == AGX3_ALU_HINT_CACHE},
+      {62, hints[2] == AGX3_ALU_HINT_DISCARD},
       {47, product_neg},
       {64, src2_neg},
       {14, saturate},
@@ -6580,6 +6569,24 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
    for (unsigned i = 0; i < (m5 ? 8 : 6); ++i)
       fields[n++] =
          (struct agx3_field_kv){68 + i, !!(wait_mask & (1u << i))};
+
+   /* f16fma ep1 (4 bytes) encodes dest == src[1] (f34) with discard.
+    * Try commuting src[0] <-> src[1] ONLY for ep1 in a local copy so fallback
+    * to ep2..ep5 preserves the caller's exact operand order. */
+   if (wait_mask == 0 && dest == src[0] && hints[0] == AGX3_ALU_HINT_DISCARD &&
+       dest != src[1] && dest != src[2]) {
+      struct agx3_field_kv fields_comm[24];
+      memcpy(fields_comm, fields, n * sizeof(fields[0]));
+      fields_comm[1].value = src[1];
+      fields_comm[2].value = src[0];
+      fields_comm[5].value = hints[1] == AGX3_ALU_HINT_CACHE;
+      fields_comm[6].value = hints[1] == AGX3_ALU_HINT_DISCARD;
+      fields_comm[7].value = hints[0] == AGX3_ALU_HINT_CACHE;
+      fields_comm[8].value = hints[0] == AGX3_ALU_HINT_DISCARD;
+      if (agx3_bind_compose(enc, AGX3_MN_f16fma, 1, base, 8, fields_comm, n,
+                            out, len))
+         return true;
+   }
 
    /* When wait_mask == 0, try compact 4-byte ep0/ep1 and 6-byte ep2 first on
     * both AGX3B and AGX3C (2x instruction fetch density over 8-byte ep3).
