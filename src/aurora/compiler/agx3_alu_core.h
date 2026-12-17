@@ -1104,6 +1104,12 @@ bool agx3_alu_hfma(enum agx_isa_encoding enc, uint16_t dest,
                    uint16_t wait_mask,
                    uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 
+bool agx3_alu_hfma_compact(enum agx_isa_encoding enc, uint16_t dest,
+                           const uint16_t src[3],
+                           const enum agx3_alu_hint hints[3], bool product_neg,
+                           bool src2_neg, bool dest_cache, uint16_t wait_mask,
+                           uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
+
 bool agx3_alu_hfma_saturate_m5(uint16_t dest, const uint16_t src[3],
               const enum agx3_alu_hint hints[3], bool product_neg,
               bool src2_neg, bool dest_cache, uint16_t wait_mask,

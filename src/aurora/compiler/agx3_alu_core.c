@@ -6529,7 +6529,7 @@ static bool
 hfma(enum agx_isa_encoding enc, uint16_t dest,
               const uint16_t src[3], const enum agx3_alu_hint hints[3],
               bool product_neg, bool src2_neg, bool dest_cache, bool saturate,
-              uint16_t wait_mask,
+              bool allow_compact, uint16_t wait_mask,
               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
@@ -6571,10 +6571,11 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
          (struct agx3_field_kv){68 + i, !!(wait_mask & (1u << i))};
 
    /* f16fma ep1 (4 bytes) encodes dest == src[1] (f34) with discard.
-    * Try commuting src[0] <-> src[1] ONLY for ep1 in a local copy so fallback
-    * to ep2..ep5 preserves the caller's exact operand order. */
-   if (wait_mask == 0 && dest == src[0] && hints[0] == AGX3_ALU_HINT_DISCARD &&
-       dest != src[1] && dest != src[2]) {
+    * Try commuting src[0] <-> src[1] ONLY for ep1 when compact encoding is
+    * requested so direct witness callers of agx3_alu_hfma() preserve exact
+    * endpoint length and operand order. */
+   if (allow_compact && wait_mask == 0 && dest == src[0] &&
+       hints[0] == AGX3_ALU_HINT_DISCARD && dest != src[1] && dest != src[2]) {
       struct agx3_field_kv fields_comm[24];
       memcpy(fields_comm, fields, n * sizeof(fields[0]));
       fields_comm[1].value = src[1];
@@ -6588,13 +6589,14 @@ hfma(enum agx_isa_encoding enc, uint16_t dest,
          return true;
    }
 
-   /* When wait_mask == 0, try compact 4-byte ep0/ep1 and 6-byte ep2 first on
-    * both AGX3B and AGX3C (2x instruction fetch density over 8-byte ep3).
-    * When wait_mask != 0 on AGX3B, compact ep3 carries a one-of-six wait
-    * selector so multi-producer sets begin at ep4. */
+   /* When allow_compact && wait_mask == 0, try compact 4-byte ep0/ep1 and
+    * 6-byte ep2 first on both AGX3B and AGX3C (2x instruction fetch density
+    * over 8-byte ep3). Otherwise keep the standard wait-bearing endpoints
+    * (ep2 on M5; ep3 for 0..1 wait slots and ep4 for multi-wait on AGX3B). */
    const unsigned first_ep =
-      wait_mask == 0 ? 0
-                     : (m5 ? 2 : ((wait_mask & (wait_mask - 1)) ? 4 : 3));
+      (allow_compact && wait_mask == 0)
+         ? 0
+         : (m5 ? 2 : (wait_mask && (wait_mask & (wait_mask - 1)) ? 4 : 3));
    for (unsigned ep = first_ep; ep < 6; ++ep) {
       if (agx3_bind_compose(enc, AGX3_MN_f16fma, ep, base, 8, fields, n, out,
                             len))
@@ -6611,7 +6613,18 @@ agx3_alu_hfma(enum agx_isa_encoding enc, uint16_t dest,
               uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    return hfma(enc, dest, src, hints, product_neg, src2_neg, dest_cache,
-               false, wait_mask, out, len);
+               false, false, wait_mask, out, len);
+}
+
+bool
+agx3_alu_hfma_compact(enum agx_isa_encoding enc, uint16_t dest,
+                      const uint16_t src[3], const enum agx3_alu_hint hints[3],
+                      bool product_neg, bool src2_neg, bool dest_cache,
+                      uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                      uint8_t *len)
+{
+   return hfma(enc, dest, src, hints, product_neg, src2_neg, dest_cache,
+               false, true, wait_mask, out, len);
 }
 
 bool
@@ -6621,7 +6634,7 @@ agx3_alu_hfma_saturate_m5(uint16_t dest, const uint16_t src[3],
               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    return hfma(AGX_ISA_ENCODING_AGX3C, dest, src, hints, product_neg,
-               src2_neg, dest_cache, true, wait_mask, out, len);
+               src2_neg, dest_cache, true, false, wait_mask, out, len);
 }
 
 /* Native scalar half FMA with an 8-bit minifloat addend. Fresh G17P Metal

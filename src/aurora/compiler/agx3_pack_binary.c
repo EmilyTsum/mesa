@@ -23867,8 +23867,8 @@ agx3_pack_binary(agx_context *ctx, struct util_dynarray *emission)
             const bool encoded = I->saturate
                ? agx3_alu_hfma_saturate_m5(dst.value, src, hints, product_neg,
                                           I->src[2].neg, dst.cache, wait, bytes, &len)
-               : agx3_alu_hfma(enc, dst.value, src, hints, product_neg,
-                               I->src[2].neg, dst.cache, wait, bytes, &len);
+               : agx3_alu_hfma_compact(enc, dst.value, src, hints, product_neg,
+                                       I->src[2].neg, dst.cache, wait, bytes, &len);
             if (!encoded ||
                 !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
