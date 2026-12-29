@@ -41912,23 +41912,11 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
       NIR_PASS(_, nir, nir_opt_dce);
-      if (!agx_isa_is_agx3(key->dev.encoding)) {
-         for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
-            bool bg = false;
-            NIR_PASS(bg, nir, agx_nir_opt_bcsel_guard);
-            if (!bg)
-               break;
-            NIR_PASS(_, nir, nir_opt_constant_folding);
-            NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-            NIR_PASS(_, nir, nir_opt_dce);
-         }
-      }
       nir_divergence_analysis(nir);
    }
 
-   /* Eliminate redundant late bcsel chains across all AGX3 encodings
-    * (AGX3B, AGX3C, and AGX3D/G18G). */
-   if (agx_isa_is_agx3(key->dev.encoding)) {
+   /* Eliminate redundant late bcsel chains across AGX2 and AGX3 encodings. */
+   {
       bool bcsel_guard_any = false;
       for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
          bool bg_late = false;
@@ -42136,6 +42124,33 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
             NIR_PASS(_, nir, nir_opt_cse);
             NIR_PASS(_, nir, nir_opt_dce);
             nir_divergence_analysis(nir);
+         }
+      } else if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
+         const unsigned cap_regs = agx_max_registers_for_occupancy(1024u);
+         unsigned max_live_halves = cap_regs > 24u ? cap_regs - 24u : 0u;
+         if (mesa_shader_stage_is_compute(nir->info.stage)) {
+            const unsigned threads = nir->info.workgroup_size_variable
+                                        ? 1024u
+                                        : nir->info.workgroup_size[0] *
+                                             nir->info.workgroup_size[1] *
+                                             nir->info.workgroup_size[2];
+            if (!threads) {
+               max_live_halves = 0u;
+            } else {
+               const unsigned regs =
+                  MIN2(cap_regs, agx_max_registers_for_occupancy(threads));
+               max_live_halves = regs > 24u ? regs - 24u : 0u;
+            }
+         }
+         if (max_live_halves > 0u) {
+            bool batched_tex = false;
+            NIR_PASS(batched_tex, nir, agx_nir_opt_batch_raymarch_tex_ex, 4,
+                     true, max_live_halves);
+            if (batched_tex) {
+               NIR_PASS(_, nir, nir_opt_cse);
+               NIR_PASS(_, nir, nir_opt_dce);
+               nir_divergence_analysis(nir);
+            }
          }
       }
 

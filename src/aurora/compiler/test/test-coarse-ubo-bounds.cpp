@@ -1458,6 +1458,242 @@ TEST(BatchRaymarchTex, SkipsJumpingPrevBlockAndClearsHoistedNoWrapFlags)
       }
       ralloc_free(b.shader);
    }
+
+   /* Real SPIR-V unrolled ladders place per-step load_preamble inside each
+    * pre_blk and sink load_const hit markers into the exit arm. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch preamble + exit const");
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *tex_off = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *samp = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *miss = nir_imm_float(&b, 0.0f);
+
+      constexpr unsigned STEPS = 8;
+      nir_if *ifs[STEPS] = {};
+      nir_def *hit_vals[STEPS] = {};
+      for (unsigned i = 0; i < STEPS; ++i) {
+         nir_def *du = nir_load_preamble(&b, 1, 32, .base = (int)(32 + i * 4));
+         nir_def *z = nir_load_preamble(&b, 1, 32, .base = (int)(64 + i * 4));
+         nir_def *ui = nir_fadd(&b, u, du);
+         nir_def *t = emit_test_txl(&b, ui, v, lod, tex_off, samp);
+         nir_def *hit = nir_flt(&b, z, nir_channel(&b, t, 0));
+         ifs[i] = nir_push_if(&b, hit);
+         hit_vals[i] = nir_imm_float(&b, (float)(i + 1));
+         nir_push_else(&b, ifs[i]);
+      }
+
+      nir_def *res = miss;
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, hit_vals[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 8u);
+      /* Default (AGX3) mode stays strictly unchanged on preamble/const arms. */
+      bool default_progress = false;
+      NIR_PASS(default_progress, b.shader, agx_nir_opt_batch_raymarch_tex, 4);
+      EXPECT_FALSE(default_progress);
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 8u);
+
+      /* Pressure cap blocks batching when live halves exceed the ceiling. */
+      bool capped_progress = false;
+      NIR_PASS(capped_progress, b.shader, agx_nir_opt_batch_raymarch_tex_ex, 4,
+               true, 8u);
+      EXPECT_FALSE(capped_progress);
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 8u);
+
+      /* AGX2 extended mode batches cleanly within the register-pressure cap,
+       * ignoring load_preamble and load_const values that do not occupy GPRs. */
+      bool progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_opt_batch_raymarch_tex_ex, 4, true,
+               40u);
+      EXPECT_TRUE(progress);
+      nir_validate_shader(b.shader, "raymarch preamble + exit const");
+      EXPECT_EQ(count_ifs_in_cf_list(&b.impl->body), 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(BatchRaymarchTex, Agx2EndToEndCompileBatchesDeepLadder)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch_agx2_e2e");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_u2f32(&b, nir_load_local_invocation_index(&b));
+      nir_def *u = nir_fmul_imm(&b, id, 0.001f);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *z0 = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *miss = nir_imm_float(&b, 0.0f);
+
+      constexpr unsigned STEPS = 8;
+      nir_if *ifs[STEPS] = {};
+      nir_def *hit_vals[STEPS] = {};
+      nir_def *cur_u = u;
+      nir_def *cur_z = z0;
+      for (unsigned i = 0; i < STEPS; ++i) {
+         if (i > 0) {
+            cur_u = nir_fadd(&b, cur_u, du);
+            cur_z = nir_fadd(&b, cur_z, dz);
+         }
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->texture_index = 0;
+         tex->sampler_index = 1;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, cur_u, v));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+
+         nir_def *hit = nir_flt(&b, cur_z, nir_channel(&b, &tex->def, 0));
+         ifs[i] = nir_push_if(&b, hit);
+         hit_vals[i] = nir_imm_float(&b, (float)(i + 1));
+         nir_push_else(&b, ifs[i]);
+      }
+
+      nir_def *res = miss;
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, hit_vals[i], res);
+      }
+      nir_store_global(&b, res, dst, .align_mul = 4);
+
+      agx_nir_lower_texture(b.shader);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 40;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_LE(count_ifs_in_cf_list(&nir_shader_get_entrypoint(b.shader)->body),
+                2u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(BatchRaymarchTex, Agx2Compute64Preserves1024ThreadOccupancyNearBoundary)
+{
+   /* A 64-thread AGX2 compute shader carrying live GPR values near the
+    * 104-half-register 1024-thread occupancy tier must cap raymarch batching
+    * instead of dropping occupancy to 832 or 768 threads. */
+   static const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G14G};
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "raymarch_agx2_occ64");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      nir_def *id = nir_load_local_invocation_index(&b);
+      nir_def *idf = nir_u2f32(&b, id);
+      nir_def *u = nir_fmul_imm(&b, idf, 0.001f);
+      nir_def *v = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *du = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *z0 = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *dz = nir_load_preamble(&b, 1, 32, .base = 16);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *src_buf = nir_load_preamble(&b, 1, 64, .base = 20);
+      nir_def *dst = nir_load_preamble(&b, 1, 64, .base = 24);
+      nir_def *miss = nir_imm_float(&b, 0.0f);
+
+      /* Keep 8 vec4s (64 half-registers) live across the ladder via a store
+       * barrier before the ladder and per-element dependent FMAs after it. */
+      constexpr unsigned LIVE_VECS = 8;
+      nir_def *live[LIVE_VECS] = {};
+      nir_def *lane_off = nir_u2u64(&b, nir_imul_imm(&b, id, 16));
+      for (unsigned k = 0; k < LIVE_VECS; ++k) {
+         nir_def *ptr =
+            nir_iadd(&b, src_buf, nir_iadd_imm(&b, lane_off, k * 1024));
+         live[k] = nir_load_global(&b, 4, 32, ptr, .align_mul = 16);
+      }
+      nir_store_global(&b, idf, dst, .align_mul = 4);
+
+      constexpr unsigned STEPS = 8;
+      nir_if *ifs[STEPS] = {};
+      nir_def *hit_vals[STEPS] = {};
+      nir_def *cur_u = u;
+      nir_def *cur_z = z0;
+      for (unsigned i = 0; i < STEPS; ++i) {
+         if (i > 0) {
+            cur_u = nir_fadd(&b, cur_u, du);
+            cur_z = nir_fadd(&b, cur_z, dz);
+         }
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->texture_index = 0;
+         tex->sampler_index = 1;
+         tex->src[0] =
+            nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, cur_u, v));
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+
+         nir_def *hit = nir_flt(&b, cur_z, nir_channel(&b, &tex->def, 0));
+         ifs[i] = nir_push_if(&b, hit);
+         hit_vals[i] = nir_imm_float(&b, (float)(i + 1));
+         nir_push_else(&b, ifs[i]);
+      }
+
+      nir_def *res = miss;
+      for (int i = (int)STEPS - 1; i >= 0; --i) {
+         nir_pop_if(&b, ifs[i]);
+         res = nir_if_phi(&b, hit_vals[i], res);
+      }
+
+      nir_def *acc = res;
+      for (unsigned k = 0; k < LIVE_VECS; ++k) {
+         for (unsigned c = 0; c < 4; ++c)
+            acc = nir_ffma(&b, acc, nir_channel(&b, live[k], c), res);
+      }
+      nir_store_global(&b, acc, nir_iadd_imm(&b, dst, 4), .align_mul = 4);
+
+      agx_nir_lower_texture(b.shader);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      key.reserved_preamble = 40;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_GT(count_ifs_in_cf_list(&nir_shader_get_entrypoint(b.shader)->body),
+                2u);
+      EXPECT_LE(part.info.nr_gprs, agx_max_registers_for_occupancy(1024u));
+      EXPECT_EQ(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+                1024u);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
 
 TEST(CoarseUboBounds, UboGranuleZeroPageUnwrapsConstUsubSatAndBoundsLt)

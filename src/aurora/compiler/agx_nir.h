@@ -290,6 +290,10 @@ bool agx_nir_opt_ubo_zero_page_implication(struct nir_shader *shader,
                                            bool soft_fault);
 bool agx_nir_opt_ubo_zero_page_clusters(struct nir_shader *shader);
 bool agx_nir_opt_ubo_zero_page(struct nir_shader *shader, bool soft_fault);
+bool agx_nir_opt_batch_raymarch_tex_ex(struct nir_shader *s,
+                                       unsigned batch_size,
+                                       bool allow_preamble_const,
+                                       unsigned max_live_halves);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
 bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir,
                                    bool allow_multi_self);
