@@ -2092,6 +2092,119 @@ test_derivative_cf_and_no_ssbo_identity(void)
    destroy_mock_hk_env(&env);
 }
 
+static struct hk_api_shader *
+compile_shader_for_robust_check(struct mock_hk_env *env, nir_shader *nir,
+                                const struct vk_pipeline_robustness_state *rs,
+                                const struct vk_features *features)
+{
+   struct vk_descriptor_set_layout *layouts[1] = {&env->layout->vk};
+   struct vk_shader_compile_info info = {
+      .stage = nir->info.stage,
+      .nir = nir,
+      .robustness = rs,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   hk_device_shader_ops.preprocess_nir(&env->pdev->vk, nir, rs);
+   struct vk_shader *vk_shader = NULL;
+   VkResult vr = hk_device_shader_ops.compile(
+      &env->dev->vk, 1, &info, NULL, features, &env->dev->vk.alloc, &vk_shader);
+   CHECK(vr == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+static void
+test_shader_object_ssbo_robustness(void)
+{
+   struct mock_hk_env env = create_mock_hk_env(AGX_CHIP_G17C, 4);
+
+   struct vk_pipeline_robustness_state rs_null_only = vk_robustness_disabled;
+   rs_null_only.null_storage_buffer_descriptor = true;
+   struct vk_pipeline_robustness_state rs_rob1 = rs_null_only;
+   rs_rob1.storage_buffers =
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   struct vk_pipeline_robustness_state rs_rob2 = rs_null_only;
+   rs_rob2.storage_buffers =
+      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+
+   /* 1. Pipeline (features != NULL) with vk_robustness_disabled keeps the
+    *    null-only SSBO fast path (strictly fewer instructions than robust2). */
+   env.pdev->vk.supported_features.robustBufferAccess = true;
+   env.pdev->vk.supported_features.robustBufferAccess2 = true;
+   env.dev->vk.enabled_features.nullDescriptor = true;
+   env.dev->vk.enabled_features.robustBufferAccess = false;
+   env.dev->vk.enabled_features.robustBufferAccess2 = false;
+   env.dev->perftest = 0;
+
+   struct hk_api_shader *pipe_null = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_null_only), &rs_null_only,
+      &env.dev->vk.enabled_features);
+   struct hk_api_shader *pipe_rob2 = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_rob2), &rs_rob2,
+      &env.dev->vk.enabled_features);
+   struct hk_shader *hw_pipe_null = hk_any_variant(pipe_null);
+   struct hk_shader *hw_pipe_rob2 = hk_any_variant(pipe_rob2);
+   CHECK(hw_pipe_null->b.info.stats.instrs < hw_pipe_rob2->b.info.stats.instrs);
+
+   /* 2. Shader object (features == NULL) with supported robustBufferAccess2
+    *    must match explicit robustBufferAccess2 byte-for-byte, regardless of
+    *    logical-device enabled_features (preserving binary invariance). */
+   struct hk_api_shader *so_dev_off = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_null_only), &rs_null_only,
+      NULL);
+   env.dev->vk.enabled_features.robustBufferAccess = true;
+   env.dev->vk.enabled_features.robustBufferAccess2 = true;
+   struct hk_api_shader *so_dev_on = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_null_only), &rs_null_only,
+      NULL);
+   struct hk_shader *hw_so_off = hk_any_variant(so_dev_off);
+   struct hk_shader *hw_so_on = hk_any_variant(so_dev_on);
+   CHECK(hw_so_off->code_size == hw_pipe_rob2->code_size);
+   CHECK(memcmp(hw_so_off->code_ptr, hw_pipe_rob2->code_ptr,
+                hw_pipe_rob2->code_size) == 0);
+   CHECK(hw_so_on->code_size == hw_so_off->code_size);
+   CHECK(memcmp(hw_so_on->code_ptr, hw_so_off->code_ptr,
+                hw_so_off->code_size) == 0);
+
+   /* 3. Physical device supporting only robustBufferAccess (v1): shader object
+    *    matches explicit v1 storage robustness byte-for-byte. */
+   env.pdev->vk.supported_features.robustBufferAccess = true;
+   env.pdev->vk.supported_features.robustBufferAccess2 = false;
+   struct hk_api_shader *pipe_rob1 = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_rob1), &rs_rob1,
+      &env.dev->vk.enabled_features);
+   struct hk_api_shader *so_v1 = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_null_only), &rs_null_only,
+      NULL);
+   struct hk_shader *hw_pipe_rob1 = hk_any_variant(pipe_rob1);
+   struct hk_shader *hw_so_v1 = hk_any_variant(so_v1);
+   CHECK(hw_so_v1->code_size == hw_pipe_rob1->code_size);
+   CHECK(memcmp(hw_so_v1->code_ptr, hw_pipe_rob1->code_ptr,
+                hw_pipe_rob1->code_size) == 0);
+
+   /* 4. BRL_PERFTEST=norobust keeps shader objects on the null-only path with
+    *    consistent NIR address formats (no uvec4/uvec3 mismatch). */
+   env.pdev->vk.supported_features.robustBufferAccess2 = true;
+   env.dev->perftest = HK_PERF_NOROBUST;
+   struct hk_api_shader *so_norobust = compile_shader_for_robust_check(
+      &env, build_real_workload(0, env.pdev, &rs_null_only), &rs_null_only,
+      NULL);
+   struct hk_shader *hw_so_norobust = hk_any_variant(so_norobust);
+   CHECK(hw_so_norobust->code_size == hw_pipe_null->code_size);
+   CHECK(memcmp(hw_so_norobust->code_ptr, hw_pipe_null->code_ptr,
+                hw_pipe_null->code_size) == 0);
+
+   hk_api_shader_destroy(&env.dev->vk, &so_norobust->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &so_v1->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &pipe_rob1->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &so_dev_on->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &so_dev_off->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &pipe_rob2->vk, &env.dev->vk.alloc);
+   hk_api_shader_destroy(&env.dev->vk, &pipe_null->vk, &env.dev->vk.alloc);
+   destroy_mock_hk_env(&env);
+   printf("PASS test_shader_object_ssbo_robustness\n");
+}
+
 int
 main(void)
 {
@@ -2105,6 +2218,7 @@ main(void)
    test_safety_guards_and_const_folding();
    test_adversarial_divergent_bindless();
    test_real_hk_compile_ab();
+   test_shader_object_ssbo_robustness();
    glsl_type_singleton_decref();
    return 0;
 }

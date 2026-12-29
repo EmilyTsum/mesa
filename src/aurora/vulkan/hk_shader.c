@@ -34617,6 +34617,52 @@ hk_warn_pixel_interlock_msaa(const nir_shader *nir,
                      state->ms->rasterization_samples);
 }
 
+/* Shader objects (features == NULL) arrive from vk_common_CreateShadersEXT()
+ * with vk_robustness_disabled (null_storage_buffer_descriptor = true) so
+ * vkGetShaderBinaryDataEXT() stays invariant across logical-device feature
+ * combinations (dEQP-VK.shader_object.binary.device_features.*). Because the
+ * binary may execute on any logical device on this physical device (including
+ * one with robustBufferAccess[2] enabled), do not drop per-access SSBO bounds
+ * checks via the null-only SSBO optimization when the physical device supports
+ * storage-buffer robustness (unless BRL_PERFTEST=norobust).
+ *
+ * hk_buffer_addr_format() and hk_preprocess_nir() already select the identical
+ * bounded SSBO address format and cooperative-matrix lowering whenever
+ * null_storage_buffer_descriptor is true, so upgrading rs.storage_buffers and
+ * refreshing nir->options here stays consistent with vk_shader_to_nir() without
+ * affecting UBO address formats, v1 UBO granule rules, or pipelines
+ * (features != NULL). */
+static void
+hk_apply_shader_object_ssbo_robustness(
+   struct hk_device *dev, struct vk_shader_compile_info *info,
+   struct vk_pipeline_robustness_state *rs_storage)
+{
+   if (HK_PERF(dev, NOROBUST) || !info->nir || info->nir->info.internal ||
+       !info->robustness ||
+       info->robustness->storage_buffers !=
+          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT ||
+       !info->robustness->null_storage_buffer_descriptor)
+      return;
+
+   const struct vk_features *supported = &dev->vk.physical->supported_features;
+   VkPipelineRobustnessBufferBehaviorEXT ssbo_rob;
+   if (supported->robustBufferAccess2) {
+      ssbo_rob =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT;
+   } else if (supported->robustBufferAccess) {
+      ssbo_rob =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+   } else {
+      return;
+   }
+
+   *rs_storage = *info->robustness;
+   rs_storage->storage_buffers = ssbo_rob;
+   info->robustness = rs_storage;
+   info->nir->options =
+      hk_get_nir_options(dev->vk.physical, info->stage, info->robustness);
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -34677,8 +34723,14 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    struct hk_lazy_emulation lazy[shader_count];
    bool can_post_lower[shader_count];
+   struct vk_pipeline_robustness_state shader_obj_rs[shader_count];
    memset(lazy, 0, sizeof(lazy));
    memset(can_post_lower, 0, sizeof(can_post_lower));
+   if (features == NULL) {
+      for (uint32_t i = 0; i < shader_count; i++)
+         hk_apply_shader_object_ssbo_robustness(dev, &infos[i],
+                                                &shader_obj_rs[i]);
+   }
    for (uint32_t i = 0; i < shader_count; i++) {
       hk_warn_pixel_interlock_msaa(infos[i].nir, state);
       vs_covers[i] = (struct hk_vs_cover_info){0};
