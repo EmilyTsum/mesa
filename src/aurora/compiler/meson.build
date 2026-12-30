@@ -1152,6 +1152,7 @@ if with_tests
          'test/test-divergence-load-agx.cpp',
          'test/test-nir-pair-record-loads.cpp',
          'test/test-shader-profile.cpp',
+         'test/test-store-read-back.cpp',
          'test/test-lower-address-exact-scale.cpp',
          'test/test-lower-address-checked-offsets.cpp',
          'test/test-ftz-subgroup-minmax.cpp',

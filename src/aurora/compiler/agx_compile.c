@@ -2879,6 +2879,61 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
    agx_emit_cached_split(b, dest, instr->def.num_components);
 }
 
+/* Names a base address: the uniform a preamble left it in, which every block
+ * loads anew, or else the SSA def. */
+static uint64_t
+agx_memory_base_key(nir_def *base)
+{
+   nir_instr *parent = nir_def_instr(base);
+   if (parent->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(parent)->intrinsic == nir_intrinsic_load_preamble)
+      return BITFIELD64_BIT(32) |
+             nir_intrinsic_base(nir_instr_as_intrinsic(parent));
+
+   return base->index + 1ull;
+}
+
+static void
+agx_gather_loaded_bases(agx_context *ctx, nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+         if (load->intrinsic != nir_intrinsic_load_agx || nir_is_coherent(load))
+            continue;
+
+         if (!ctx->loaded_bases)
+            ctx->loaded_bases = _mesa_hash_table_u64_create(ctx);
+
+         _mesa_hash_table_u64_insert(ctx->loaded_bases,
+                                     agx_memory_base_key(load->src[0].ssa), ctx);
+      }
+   }
+}
+
+/* Whether a plain store writes memory that this shader also reads with plain
+ * loads. AGX3B compute stores otherwise write around L1 (stdev f75=1), which
+ * suits output nobody reads back but makes the loads fetch it from L2 again.
+ * An LZ77 decoder copies its matches out of the bytes it just wrote.
+ *
+ * Only sub-word stores qualify. A wider store with the same base commonly
+ * streams to another part of one buffer.
+ */
+static bool
+agx_store_is_read_back(agx_context *ctx, nir_intrinsic_instr *store)
+{
+   const enum agx_format fmt = agx_format_for_pipe(nir_intrinsic_format(store));
+
+   return ctx->loaded_bases && !nir_is_coherent(store) &&
+          (fmt == AGX_FORMAT_I8 || fmt == AGX_FORMAT_I16 ||
+           fmt == AGX_FORMAT_F16) &&
+          _mesa_hash_table_u64_search(
+             ctx->loaded_bases, agx_memory_base_key(store->src[1].ssa));
+}
+
 static void
 agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
 {
@@ -3011,6 +3066,7 @@ agx_emit_store(agx_builder *b, nir_intrinsic_instr *instr)
       (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
        b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
       fmt == AGX_FORMAT_I8 && nir_src_num_components(instr->src[0]) > 1;
+   store->memory_read_back = agx_store_is_read_back(b->shader, instr);
 }
 
 /*
@@ -25814,8 +25870,13 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       }
       if (moved_cond)
          nir_index_instrs(impl);
+
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble)
+         agx_gather_loaded_bases(ctx, impl);
    }
    agx_nir_mark_unobserved_phi_srcs(impl);
+
    emit_cf_list(ctx, &impl->body);
    if (ctx->unsupported_instruction) {
       agx_set_refusal(ctx, "unsupported instruction", __LINE__);
