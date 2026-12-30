@@ -930,4 +930,161 @@ TEST(U8x4Hsum, RawWordByteCastAndMaskedArithmeticRightShift)
    ralloc_free(bn.shader);
 }
 
+TEST(U8x4Hsum, Agx2RawWordSwarSkipsPackedLoadsAndCompiles)
+{
+   /* When allow_packed_loads is false (AGX2), raw 32-bit word byte sums still
+    * fold into SWAR while 8x4 packed loads are left untouched (no pack_32_4x8). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_skip_packed_load");
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *v = nir_load_agx(&b, 4, 8, in, idx, .format = PIPE_FORMAT_R8_UINT);
+      nir_def *s = nir_u2u32(&b, nir_channel(&b, v, 0));
+      for (unsigned c = 1; c < 4; ++c)
+         s = nir_iadd(&b, s, nir_u2u32(&b, nir_channel(&b, v, c)));
+      nir_store_agx(&b, s, out, idx, .format = PIPE_FORMAT_R32_UINT);
+
+      EXPECT_FALSE(agx_nir_opt_u8x4_hsum_ex(b.shader, false));
+      EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* End-to-end compile on G13G and G14G with raw 32-bit word byte sums. */
+   const enum agx_chip chips[] = { AGX_CHIP_G13G, AGX_CHIP_G14G };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      SCOPED_TRACE(chips[ci]);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_raw_word_hsum_e2e");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      nir_def *sum = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *w = nir_load_agx(&b, 1, 32, in, nir_iadd_imm(&b, idx, k),
+                                   .format = PIPE_FORMAT_R32_UINT);
+         for (unsigned byte = 0; byte < 4; ++byte) {
+            nir_def *shifted = byte ? nir_ushr_imm(&b, w, byte * 8) : w;
+            nir_def *lane = byte < 3 ? nir_iand_imm(&b, shifted, 0xff) : shifted;
+            sum = sum ? nir_iadd(&b, sum, lane) : lane;
+         }
+      }
+      nir_store_agx(&b, sum, out, idx, .format = PIPE_FORMAT_R32_UINT);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chips[ci]);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_pack_32_4x8), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_x), 1u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 1u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(U8x4Hsum, Agx2PreservesDivergenceAndGatesUserCompute)
+{
+   /* Divergent raw-word byte sum feeding an `if` must remain divergent after
+    * agx_nir_opt_u8x4_hsum_ex rewrites the accumulator defs on AGX2. */
+   const enum agx_chip chips[] = { AGX_CHIP_G13G, AGX_CHIP_G14G };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      SCOPED_TRACE(chips[ci]);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_raw_word_hsum_div");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      nir_def *sum = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *w = nir_load_agx(&b, 1, 32, in, nir_iadd_imm(&b, idx, k),
+                                   .format = PIPE_FORMAT_R32_UINT);
+         for (unsigned byte = 0; byte < 4; ++byte) {
+            nir_def *shifted = byte ? nir_ushr_imm(&b, w, byte * 8) : w;
+            nir_def *lane = byte < 3 ? nir_iand_imm(&b, shifted, 0xff) : shifted;
+            sum = sum ? nir_iadd(&b, sum, lane) : lane;
+         }
+      }
+      nir_push_if(&b, nir_ine_imm(&b, sum, 0));
+      nir_store_agx(&b, sum, out, idx, .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chips[ci]);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_x), 1u);
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      bool found_if = false;
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            EXPECT_TRUE(nir_src_is_divergent(&nif->condition));
+            found_if = true;
+         }
+      }
+      EXPECT_TRUE(found_if);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Internal and helper AGX2 compute shaders must skip agx_nir_opt_u8x4_hsum_ex. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_raw_word_hsum_gate");
+      b.shader->info.internal = (mode == 0);
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *in = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      nir_def *sum = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *w = nir_load_agx(&b, 1, 32, in, nir_iadd_imm(&b, idx, k),
+                                   .format = PIPE_FORMAT_R32_UINT);
+         for (unsigned byte = 0; byte < 4; ++byte) {
+            nir_def *shifted = byte ? nir_ushr_imm(&b, w, byte * 8) : w;
+            nir_def *lane = byte < 3 ? nir_iand_imm(&b, shifted, 0xff) : shifted;
+            sum = sum ? nir_iadd(&b, sum, lane) : lane;
+         }
+      }
+      nir_store_agx(&b, sum, out, idx, .format = PIPE_FORMAT_R32_UINT);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G14G);
+      key.is_helper = (mode == 1);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_x), 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace

@@ -41840,12 +41840,17 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
 
    if (key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+       key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+       (agx2_compute_post && !nir->info.internal && !key->is_helper)) {
+      bool allow_packed_loads =
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+         key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
       bool u8_hsum = false;
-      NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum);
+      NIR_PASS(u8_hsum, nir, agx_nir_opt_u8x4_hsum_ex, allow_packed_loads);
       if (u8_hsum) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
       }
    }
 
@@ -42337,7 +42342,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_dce);
    }
 
-   if (agx3_compute_opt && nir->info.stage == MESA_SHADER_COMPUTE) {
+   if ((agx3_compute_opt ||
+        (agx2_compute_post && !nir->info.internal && !key->is_helper)) &&
+       nir->info.stage == MESA_SHADER_COMPUTE) {
       bool folded = false, progress;
       do {
          /* Each round moves the conversion down one select */
