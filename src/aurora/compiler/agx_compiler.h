@@ -865,6 +865,9 @@ typedef struct agx_block {
     * without load hoisting so agx_hoist_loads() preserves sample order while still
     * hoisting device loads. */
    bool no_hoist_tex;
+   /* Set by agx_pressure_schedule() when batched wide device-load slicing won
+    * for this block so agx_ilp_schedule() preserves its device-load overlap. */
+   bool dev_load_sliced;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
     * names the first CNDEND after a loop backedge, before any enclosing-scope
@@ -1922,6 +1925,7 @@ void agx_lower_agx3_immediates(agx_context *ctx);
 bool agx3_merge_m5_word_loads(agx_context *ctx);
 bool agx_lower_agx3_cf_constants(agx_context *ctx);
 void agx_opt_cse(agx_context *ctx);
+void agx_opt_agx3_normflt_dot_scale(agx_context *ctx);
 bool agx_opt_dedup_phis(agx_context *ctx);
 bool agx_opt_collect_split(agx_context *ctx);
 void agx_opt_cse_pressure(agx_context *ctx);
@@ -2201,6 +2205,7 @@ struct agx_outer_retry_counts {
 void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 
 unsigned agx_spill_min_registers(const agx_context *ctx);
+unsigned agx_readonly_local_load_remat_halves(const agx_context *ctx);
 void agx_spill(agx_context *ctx, unsigned k, bool remat_only);
 bool agx_fold_agx3_spill_constant_phis(agx_context *ctx);
 void agx_spill_sink_fills(agx_context *ctx);
@@ -2251,6 +2256,7 @@ bool agx_lower_agx3_widening_int(agx_context *ctx);
 void agx_insert_waits(agx_context *ctx);
 void agx_opt_empty_else(agx_context *ctx);
 void agx_opt_register_cache(agx_context *ctx);
+unsigned agx_opt_dead_ra_stack_stores(agx_context *ctx);
 void agx_compute_register_cache(agx_context *ctx);
 unsigned agx_opt_postra_dead_copies(agx_context *ctx);
 void agx_opt_break_if(agx_context *ctx);
@@ -2654,6 +2660,7 @@ void agx_lower_agx3_half_converts(agx_context *ctx);
 bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_opt_fold_shared_bias_scale(agx_context *ctx);
+void agx_opt_agx3_normflt_fold_sad_255(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
 void agx_lower_m5_sign_moves(agx_context *ctx);

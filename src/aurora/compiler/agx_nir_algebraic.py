@@ -207,6 +207,17 @@ for T, sizes, one in [('f', [16, 32], 1.0),
 # This needs to be a separate pass that runs after lower_selects, in order to
 # pick up patterns like b2f32(iand(...))
 opt_selects = [
+        # Select the sign directly. The extra non-equality check around
+        # the result only rejects equal inputs, where both ordered tests
+        # are false and the result is already +0.0. Keep both ordered
+        # comparisons so that unordered inputs still produce +0.0.
+        (('bcsel', ('fneu', 'a@32', b),
+          ('i2f32(is_used_once)', ('isub@32(is_used_once)',
+           ('bcsel(is_used_once)', ('flt', a, b), 1, 0),
+           ('bcsel(is_used_once)', ('flt', b, a), 1, 0))), 0),
+         ('bcsel', ('flt(preserve_nan_inf)', a, b), 1.0,
+          ('bcsel', ('flt(preserve_nan_inf)', b, a), -1.0, 0.0))),
+
         # Direct condition dominance in nested selects (only when the
         # rewritten intermediate select becomes dead, avoiding live-range
         # extension).
@@ -414,6 +425,11 @@ for s in range(1, 5):
 
         # a - (a << s) = a * (1 - (1 << s)) = -(a * (1 << s) - 1)
         (('ineg', ('imul(is_used_once)', a, (1 << s) - 1)), isubshl(a, a, s)),
+
+        # Distribute small constant shift over an add with a shared base so
+        # CSE merges (a << s) and each tap becomes a single iaddshl.
+        (('ishl@32', ('iadd@32(is_used_once)', 'a@32(agx_is_shared_shift_base)', 'b@32'), s),
+         iaddshl(('ishl', a, s), b, s)),
 
         # iadd is SCIB, general shfit is IC (slower)
         (('ishl', a, s), iaddshl(0, a, s)),
@@ -1246,6 +1262,173 @@ agx_only_read_by_flushing_alu(const nir_alu_instr *instr)
 }
 
 static bool
+agx_is_u24_bounded(UNUSED const nir_search_state *state,
+                   const nir_alu_instr *instr, unsigned src,
+                   unsigned num_components, const uint8_t *swizzle)
+{
+   for (unsigned i = 0; i < num_components; ++i) {
+      nir_scalar s = nir_scalar_chase_movs(
+         nir_scalar_resolved(instr->src[src].src.ssa, swizzle[i]));
+      if (nir_scalar_is_const(s)) {
+         if (nir_scalar_as_uint(s) > 0xffffffu)
+            return false;
+         continue;
+      }
+      if (!nir_scalar_is_alu(s))
+         return false;
+      switch (nir_scalar_alu_op(s)) {
+      case nir_op_u2u32: {
+         nir_scalar inner = nir_scalar_chase_alu_src(s, 0);
+         if (inner.def->bit_size > 16)
+            return false;
+         break;
+      }
+      case nir_op_iand: {
+         nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+         bool ok =
+            (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) <= 0xffffffu) ||
+            (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) <= 0xffffffu);
+         if (!ok)
+            return false;
+         break;
+      }
+      case nir_op_ushr: {
+         nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(sh) || (nir_scalar_as_uint(sh) & 31u) < 8u)
+            return false;
+         break;
+      }
+      case nir_op_ubitfield_extract: {
+         nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+         if (!nir_scalar_is_const(bits) || nir_scalar_as_uint(bits) > 24u)
+            return false;
+         break;
+      }
+      default:
+         return false;
+      }
+   }
+   return true;
+}
+
+static bool
+agx_alu_is_const_shl_s(const nir_alu_instr *alu, unsigned *out_s)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+
+   if (alu->op == nir_op_ishl && nir_src_is_const(alu->src[1].src)) {
+      unsigned s = nir_alu_src_as_uint(alu->src[1]) & 31u;
+      if (s >= 1 && s <= 4) {
+         *out_s = s;
+         return true;
+      }
+   } else if (alu->op == nir_op_imadshl_agx &&
+              nir_src_is_const(alu->src[0].src) &&
+              nir_alu_src_as_uint(alu->src[0]) == 0 &&
+              nir_src_is_const(alu->src[1].src) &&
+              nir_alu_src_as_uint(alu->src[1]) == 1 &&
+              nir_src_is_const(alu->src[3].src)) {
+      unsigned s = nir_alu_src_as_uint(alu->src[3]);
+      if (s >= 1 && s <= 4) {
+         *out_s = s;
+         return true;
+      }
+   }
+   return false;
+}
+
+static void
+agx_def_shift_add_stats(nir_def *def, const nir_block *blk, unsigned s,
+                        unsigned *out_count, bool *out_existing)
+{
+   unsigned count = 0;
+   bool existing = false;
+   const nir_block *def_blk = nir_def_instr(def)->block;
+
+   nir_foreach_use(u, def) {
+      nir_instr *ui = nir_src_use_instr(u);
+      if (ui->type != nir_instr_type_alu)
+         continue;
+      const nir_alu_instr *alu = nir_instr_as_alu(ui);
+      unsigned us = 0;
+      if (agx_alu_is_const_shl_s(alu, &us) && us == s) {
+         if (ui->block == blk || ui->block == def_blk) {
+            nir_def *shifted =
+               alu->op == nir_op_ishl ? alu->src[0].src.ssa : alu->src[2].src.ssa;
+            if (shifted == def)
+               existing = true;
+         }
+         continue;
+      }
+      if (ui->block == blk && alu->op == nir_op_iadd &&
+          alu->def.num_components == 1 && alu->def.bit_size == 32 &&
+          list_is_singular(&alu->def.uses)) {
+         nir_src *use_src = list_first_entry(&alu->def.uses, nir_src, use_link);
+         if (!nir_src_is_if(use_src)) {
+            nir_instr *sh_i = nir_src_use_instr(use_src);
+            if (sh_i->type == nir_instr_type_alu &&
+                agx_alu_is_const_shl_s(nir_instr_as_alu(sh_i), &us) && us == s)
+               count++;
+         }
+      }
+   }
+
+   *out_count = count;
+   *out_existing = existing;
+}
+
+static bool
+agx_is_shared_shift_base(UNUSED const nir_search_state *state,
+                         const nir_alu_instr *instr, unsigned src,
+                         unsigned num_components, UNUSED const uint8_t *swizzle)
+{
+   if (instr->op != nir_op_iadd || num_components != 1 ||
+       instr->def.num_components != 1 || instr->def.bit_size != 32 ||
+       nir_src_is_const(instr->src[src].src))
+      return false;
+
+   nir_def *a = instr->src[src].src.ssa;
+   nir_def *b = instr->src[1 - src].src.ssa;
+   if (a == b || a->num_components != 1 || a->bit_size != 32 ||
+       b->num_components != 1 || b->bit_size != 32 ||
+       nir_src_is_const(instr->src[1 - src].src))
+      return false;
+
+   if (!list_is_singular(&instr->def.uses))
+      return false;
+   nir_src *use_src = list_first_entry(&instr->def.uses, nir_src, use_link);
+   if (nir_src_is_if(use_src))
+      return false;
+   nir_instr *sh_i = nir_src_use_instr(use_src);
+   if (sh_i->type != nir_instr_type_alu)
+      return false;
+   unsigned s = 0;
+   if (!agx_alu_is_const_shl_s(nir_instr_as_alu(sh_i), &s))
+      return false;
+
+   unsigned a_cnt = 0, b_cnt = 0;
+   bool a_exist = false, b_exist = false;
+   agx_def_shift_add_stats(a, instr->instr.block, s, &a_cnt, &a_exist);
+   agx_def_shift_add_stats(b, instr->instr.block, s, &b_cnt, &b_exist);
+
+   if (a_exist && !b_exist)
+      return true;
+   if (b_exist && !a_exist)
+      return false;
+   if (a_exist && b_exist)
+      return src == 0;
+   if (a_cnt < 2)
+      return false;
+   if (a_cnt > b_cnt)
+      return true;
+   if (a_cnt < b_cnt)
+      return false;
+   return src == 0;
+}
+
+static bool
 agx_is_finite_float_const(UNUSED const nir_search_state *state,
                           const nir_alu_instr *instr, unsigned src,
                           unsigned num_components, const uint8_t *swizzle)
@@ -1303,6 +1486,8 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       fold_u8_roundtrip).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_packed_3bit_signed",
                                       fold_packed_3bit_signed).render())
+    print(nir_algebraic.AlgebraicPass("agx_nir_fold_u2f_cmp",
+                                      fold_u2f_cmp).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_d3d_float_to_int",
                                       fold_d3d_float_to_int).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_opt_u8_absdiff",
@@ -1349,6 +1534,37 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                                       opt_ffma_offset_cancel +
                                       fold_signed_pow2_idiv).render())
 
+
+# Comparing u2f32(a) against u2f32(b) or i2f32(b) when b is provably an
+# unsigned integer <= 2^24 - 1 (0xffffff) is bit-for-bit identical to comparing
+# the underlying 32-bit unsigned integers directly, eliminating int-to-float
+# conversions before agx_nir_lower_bitfield_u2f() expands u2f32(bitfield).
+fold_u2f_cmp = [
+    (('fge', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('u2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+    (('fge', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('uge', a, b)),
+    (('flt', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ult', a, b)),
+    (('fge', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('uge', a, b)),
+    (('flt', ('i2f32', 'a@32(agx_is_u24_bounded)'), ('u2f32', 'b@32')),
+     ('ult', a, b)),
+    (('feq', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ieq', a, b)),
+    (('fneu', ('u2f32', 'a@32'), ('i2f32', 'b@32(agx_is_u24_bounded)')),
+     ('ine', a, b)),
+]
 
 if __name__ == '__main__':
     main()

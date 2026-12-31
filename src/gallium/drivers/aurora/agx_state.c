@@ -285,8 +285,17 @@ agx_set_shader_images(struct pipe_context *pctx, mesa_shader_stage shader,
 
       if (rsrc && (unsigned)image->format < PIPE_FORMAT_COUNT &&
           !(image->access & PIPE_IMAGE_ACCESS_DRIVER_INTERNAL)) {
+         agx_resource_mark_bound(rsrc);
          if (!rsrc->layout.writeable_image &&
              (image->shader_access & PIPE_IMAGE_ACCESS_WRITE)) {
+
+            /* An unsubmitted blit is tracked by the old BO handle only in
+             * its own context. Keep that handle on chips that can decompress
+             * the image in place, just as for a dma-buf.
+             */
+            if (rsrc->layout.compressed &&
+                p_atomic_read(&pctx->screen->num_contexts) > 1)
+               p_atomic_set(&rsrc->cross_context_image, true);
 
             agx_decompress(ctx, rsrc, "Shader image");
          }
@@ -645,6 +654,9 @@ static void
 agx_bind_rasterizer_state(struct pipe_context *pctx, void *cso)
 {
    struct agx_context *ctx = agx_context(pctx);
+   if (unlikely(ctx->force_clear_ds_rast) && cso && ctx->clear_ds_rast)
+      cso = ctx->clear_ds_rast;
+
    struct agx_rasterizer *so = cso;
 
    if (ctx->rast == so)
@@ -1450,6 +1462,7 @@ agx_create_sampler_view(struct pipe_context *pctx,
       return NULL;
 
    struct agx_resource *rsrc = agx_resource(orig_texture);
+   agx_resource_mark_bound(rsrc);
    struct agx_sampler_view *so = CALLOC_STRUCT(agx_sampler_view);
 
    if (!so)
@@ -1519,6 +1532,7 @@ agx_set_sampler_views(struct pipe_context *pctx, mesa_shader_stage shader,
    for (i = 0; i < count; ++i) {
       if (views[i]) {
          struct agx_sampler_view *view = (struct agx_sampler_view *)views[i];
+         agx_resource_mark_bound(view->rsrc);
          agx_legalize_compression(ctx, view->rsrc, view->format);
 
          /* Native Gen9 (AGX3B) does not use compressed cube descriptors (a 6-layer
@@ -2135,8 +2149,11 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
     * without end. */
    for (unsigned i = 0; i < state->nr_cbufs; ++i) {
       struct agx_resource *cb = agx_resource(state->cbufs[i].texture);
-      if (cb && !ctx->blitter->running)
-         cb->rendered_to = true;
+      if (cb) {
+         agx_resource_mark_bound(cb);
+         if (!ctx->blitter->running)
+            cb->rendered_to = true;
+      }
       agx_legalize_render_compression(ctx, cb, state->cbufs[i].format,
                                       state->cbufs[i].level,
                                       state->cbufs[i].first_layer);
@@ -2144,11 +2161,13 @@ agx_set_framebuffer_state(struct pipe_context *pctx,
 
    if (state->resolve) {
       struct agx_resource *res = agx_resource(state->resolve);
+      agx_resource_mark_bound(res);
       if (!ctx->blitter->running)
          res->rendered_to = true;
       agx_legalize_compression(ctx, res, state->resolve->format);
    }
 
+   agx_resource_mark_bound(agx_resource(state->zsbuf.texture));
    agx_legalize_compression(ctx, agx_resource(state->zsbuf.texture),
                             state->zsbuf.format);
 
@@ -2989,6 +3008,27 @@ agx_level_renderable(struct agx_context *ctx, struct pipe_resource *prsc,
    };
 
    struct agx_resource *rsrc = agx_resource(prsc);
+   const bool no_compress =
+      agx_resource_decompresses_in_place(rsrc) &&
+      !ail_is_view_compatible(&rsrc->layout, view.format);
+
+   return agx_batch_upload_pbe(&scratch, &pbe, &view, true, true, false,
+                               no_compress);
+}
+
+bool
+agx_surface_renderable(struct agx_context *ctx,
+                       const struct pipe_surface *surf)
+{
+   if (!ctx || !surf || !surf->texture)
+      return false;
+
+   struct agx_batch scratch = {.ctx = ctx};
+   struct agx_gallium_pbe_descriptor pbe;
+   struct pipe_image_view view = image_view_for_surface(surf);
+   view.format = util_format_linear(view.format);
+
+   struct agx_resource *rsrc = agx_resource(surf->texture);
    const bool no_compress =
       agx_resource_decompresses_in_place(rsrc) &&
       !ail_is_view_compatible(&rsrc->layout, view.format);
@@ -4211,6 +4251,7 @@ agx_compile_variant(struct agx_device *dev,
          } else {
             NIR_PASS(_, nir, agx_nir_lower_point_size, true);
          }
+         NIR_PASS(_, nir, agx_nir_lower_position_inf);
          NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
          if (key->viewport_remap)
             NIR_PASS(_, nir, agx_nir_lower_viewport_remap,
@@ -4708,6 +4749,7 @@ agx_compile_variant(struct agx_device *dev,
        */
       NIR_PASS(_, gs_copy, agx_nir_lower_point_size, false);
 
+      NIR_PASS(_, gs_copy, agx_nir_lower_position_inf);
       NIR_PASS(_, gs_copy, agx_nir_lower_clip_m1_1);
       if (key_->gs.viewport_remap)
          NIR_PASS(_, gs_copy, agx_nir_lower_viewport_remap,
@@ -5113,7 +5155,9 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    if (instr->type != nir_instr_type_tex)
       return false;
    nir_tex_instr *tex = nir_instr_as_tex(instr);
-   if (tex->op != nir_texop_tg4 || tex->sampler_dim != GLSL_SAMPLER_DIM_2D)
+   const bool rect = tex->sampler_dim == GLSL_SAMPLER_DIM_RECT;
+   if (tex->op != nir_texop_tg4 ||
+       (tex->sampler_dim != GLSL_SAMPLER_DIM_2D && !rect))
       return false;
    const int offset_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
    const int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
@@ -5123,8 +5167,12 @@ lower_g17g_gather_offset(nir_builder *b, nir_instr *instr, void *data)
    b->cursor = nir_before_instr(instr);
    nir_def *coord = tex->src[coord_idx].src.ssa;
    nir_def *offset = nir_i2f32(b, nir_trim_vector(b, tex->src[offset_idx].src.ssa, 2));
-   nir_def *size = nir_i2f32(b, nir_trim_vector(b, nir_get_texture_size(b, tex), 2));
-   nir_def *xy = nir_fadd(b, nir_trim_vector(b, coord, 2), nir_fdiv(b, offset, size));
+   /* The coordinates of a rectangle texture are in texels. */
+   if (!rect) {
+      nir_def *size = nir_get_texture_size(b, tex);
+      offset = nir_fdiv(b, offset, nir_i2f32(b, nir_trim_vector(b, size, 2)));
+   }
+   nir_def *xy = nir_fadd(b, nir_trim_vector(b, coord, 2), offset);
    nir_def *comps[4] = {nir_channel(b, xy, 0), nir_channel(b, xy, 1)};
    for (unsigned i = 2; i < coord->num_components; ++i)
       comps[i] = nir_channel(b, coord, i);
@@ -6234,12 +6282,14 @@ agx_shader_initialize(struct agx_device *dev, struct agx_uncompiled_shader *so,
          nir->info.clip_distance_array_size > 0;
       so->info.writes_point_size =
          nir->info.outputs_written & VARYING_BIT_PSIZ;
+      so->info.clip_distance_size = nir->info.clip_distance_array_size;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY) {
       so->info.writes_point_size =
          nir->info.outputs_written & VARYING_BIT_PSIZ;
       so->info.writes_viewport =
          nir->info.outputs_written & VARYING_BIT_VIEWPORT;
+      so->info.clip_distance_size = nir->info.clip_distance_array_size;
       so->info.cull_distance_size = nir->info.cull_distance_array_size;
    }
 
@@ -9623,14 +9673,15 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
          return;
       }
 
-      /* A shared compressed texture viewed through an incompatible format
-       * class cannot swap its backing BO; decompress the accessed range in
-       * place so an uncompressed descriptor reads exact twiddled pixels while
-       * keeping metadata uncompressed for peers. */
+      /* A shared image cannot swap its BO. Decompress the accessed range
+       * in place for incompatible formats and for Gen9 cube views of
+       * compressed arrays, which have no compressed cube descriptor.
+       */
       const bool tex_no_compress =
          tex->base.target != PIPE_BUFFER &&
          agx_resource_decompresses_in_place(rsrc) &&
-         !ail_is_view_compatible(&rsrc->layout, tex->format);
+         (!ail_is_view_compatible(&rsrc->layout, tex->format) ||
+          (agx_chip_native_agx3(dev->chip) && target_is_cube(tex->base.target)));
       if (tex_no_compress) {
          agx_decompress_shared_view(
             batch, rsrc, tex->base.u.tex.first_level,
@@ -16660,7 +16711,8 @@ agx_batch_init_state(struct agx_batch *batch)
 
          if (agx_gallium_shared_compression_supported(
                 agx_chip_descriptor_generation(dev->chip)) ||
-             agx_resource_is_shared(rsrc)) {
+             agx_resource_is_shared(rsrc) ||
+             agx_resource_decompresses_in_place(rsrc)) {
             agx_decompress_inplace(batch, surf, "Render target spilled");
          } else {
             /* agx_set_framebuffer_state() pre-decompresses spilling private
@@ -19295,9 +19347,9 @@ agx_m5_compute_stream_full(const struct agx_batch *batch)
           batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
 }
 
-/* Whether a kernel counts the input assembly statistics of this draw. It runs
- * before tessellation is lowered, so it counts the patches and not what comes
- * out of them. The draw of the CPU stages' output is not the application's:
+/* Whether to count the input assembly statistics of this draw. This is before
+ * tessellation is lowered, so it counts the patches and not what comes out of
+ * them. The draw of the CPU stages' output is not the application's:
  * agx_swtnl_draw() counts that one. A draw that M5 repeats for each attachment
  * counts once. */
 static bool
@@ -19313,6 +19365,42 @@ agx_draw_needs_ia_update(const struct agx_context *ctx)
              ctx->pipeline_statistics[PIPE_STAT_QUERY_C_INVOCATIONS]) &&
             !ctx->stage[MESA_SHADER_TESS_EVAL].shader &&
             !ctx->stage[MESA_SHADER_GEOMETRY].shader));
+}
+
+/* Whether only the GPU knows the input assembly statistics of this draw */
+static bool
+agx_ia_update_needs_kernel(const struct pipe_draw_info *info,
+                           const struct pipe_draw_indirect_info *indirect)
+{
+   return indirect || (info->primitive_restart && info->index_size);
+}
+
+/* Counts what agx_ia_update() counts, for a draw that needs no kernel. A kernel
+ * per draw would put a compute pass in front of nearly every render pass of an
+ * application that keeps a statistics query open. */
+static void
+agx_ia_update_cpu(struct agx_context *ctx, const struct pipe_draw_info *info,
+                  const struct pipe_draw_start_count_bias *draw)
+{
+   struct agx_query **stats = ctx->pipeline_statistics;
+   const uint64_t instances = info->instance_count;
+   const uint64_t vertices = draw->count * instances;
+   const uint64_t prims =
+      (info->mode == MESA_PRIM_PATCHES
+          ? draw->count / MAX2(ctx->patch_vertices, 1)
+          : u_decomposed_prims_for_vertices(info->mode, draw->count)) *
+      instances;
+
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_VERTICES], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_VS_INVOCATIONS], vertices);
+   agx_query_count_cpu(stats[PIPE_STAT_QUERY_IA_PRIMITIVES], prims);
+
+   /* With a geometry/tessellation shader, see agx_ia_update() */
+   if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
+       !ctx->stage[MESA_SHADER_TESS_EVAL].shader) {
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_PRIMITIVES], prims);
+      agx_query_count_cpu(stats[PIPE_STAT_QUERY_C_INVOCATIONS], prims);
+   }
 }
 
 static void
@@ -19376,6 +19464,11 @@ agx_ia_update_without_draw(struct agx_context *ctx,
                            const struct pipe_draw_info *info,
                            const struct pipe_draw_start_count_bias *draw)
 {
+   if (!agx_ia_update_needs_kernel(info, NULL)) {
+      agx_ia_update_cpu(ctx, info, draw);
+      return;
+   }
+
    struct agx_batch *batch = agx_get_batch(ctx);
    if (unlikely(batch && agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
@@ -20814,7 +20907,7 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
       return;
 
    /* Decompress if we can and shadow if we can't. */
-   if (agx_resource_is_shared(rsrc)) {
+   if (agx_resource_is_shared(rsrc) || agx_resource_decompresses_in_place(rsrc)) {
       struct agx_batch *batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
@@ -24533,7 +24626,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * agx_draw_patches() and agx_draw_without_restart() stay in the outer
     * draw's batch (which already ensured 64 KiB of CDM headroom) so
     * batch->uniforms.tess_params and batch->heap remain valid. */
-   const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
+   const bool count_ia = agx_draw_needs_ia_update(ctx);
+   const bool needs_ia_update =
+      count_ia && agx_ia_update_needs_kernel(info, indirect);
    if (unlikely(agx_draw_should_flush_compute_stream(ctx, needs_ia_update) &&
                 agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
@@ -24572,6 +24667,9 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       ib =
          agx_index_buffer_ptr(batch, info, indirect ? NULL : draws, &ib_extent);
    }
+
+   if (count_ia && !needs_ia_update)
+      agx_ia_update_cpu(ctx, info, draws);
 
    if (needs_ia_update) {
       uint64_t ptr;

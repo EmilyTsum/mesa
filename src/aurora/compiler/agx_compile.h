@@ -1058,6 +1058,7 @@ bool agx_nir_lower_interpolation(nir_shader *s, bool layer_as_varying);
 /* The slots of the PerVertexKHR inputs. */
 uint64_t agx_nir_per_vertex_inputs(nir_shader *s);
 
+bool agx_nir_lower_position_inf(struct nir_shader *s);
 bool agx_nir_lower_clip_m1_1(struct nir_shader *s);
 bool agx_nir_clip_m1_1_complete(struct nir_shader *s);
 
@@ -1281,6 +1282,11 @@ static const nir_shader_compiler_options agx_nir_options = {
    .lower_int64_options =
       (nir_lower_int64_options) ~(nir_lower_iadd64 | nir_lower_imul_2x32_64),
    .lower_doubles_options = (nir_lower_doubles_options)(~0),
+   /* The hardware numbers the threads of a workgroup X first and packs them
+    * into subgroups of 32 in that order. */
+   .divergence_analysis_options = (nir_divergence_options)(
+      nir_divergence_uniform_atomic_volatile_load_tears |
+      nir_divergence_linear_compute_subgroups),
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),

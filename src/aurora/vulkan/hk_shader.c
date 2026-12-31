@@ -351,7 +351,8 @@ hk_physical_device_compiler_flags(const struct hk_physical_device *pdev)
                  "hk_drirc_key_bits() starts at bit 32");
 
    /* This could be optimized but it doesn't matter. */
-   return pdev->dev.debug |
+   /* Keep hktrace enabled at runtime, but it has no shader ABI effect. */
+   return (pdev->dev.debug & ~AGX_DBG_HKTRACE) |
           hk_fs_structure_key_bits() |
           hk_drirc_key_bits(pdev);
 }
@@ -424,10 +425,11 @@ hk_get_nir_options(struct vk_physical_device *vk_pdev, mesa_shader_stage stage,
 static bool
 hk_nir_pre_invariant(nir_shader *nir)
 {
-   bool progress = false;
-
-   NIR_PASS(progress, nir, agx_nir_opt_matrix_chain);
-   NIR_PASS(progress, nir, agx_nir_contract_invariant);
+   /* vk_spirv_to_nir() runs this with NIR_PASS. Do not nest that macro: each
+    * use marks the metadata again, and a pass that changes nothing leaves the
+    * mark behind for the outer check, even if the pass before it did. */
+   bool progress = agx_nir_opt_matrix_chain(nir);
+   progress |= agx_nir_contract_invariant(nir);
 
    return progress;
 }
@@ -460,6 +462,7 @@ hk_get_spirv_options(struct vk_physical_device *vk_pdev,
       .min_ubo_alignment = HK_MIN_UBO_OFFSET_ALIGNMENT,
       .large_constant_store_threshold_bytes =
          large_const_store ? AGX_SCRATCH_ARRAY_THRESHOLD_B : 0,
+      .mark_private_physical_access = true,
       .nir_pre_invariant = hk_nir_pre_invariant,
       .workarounds.force_nan_preserve_min_max =
          hk_physical_device_instance(pdev)->drirc.misc.force_nan_preserve_min_max,
@@ -1503,6 +1506,30 @@ struct hk_fs_sample_source {
    /* Variants built from this source; they belong to this object even when
     * it borrows the others from the binary cache. */
    uint32_t owned_mask;
+};
+
+/* What an AGX3 fragment main that folded the first-provoking-fan select
+ * (info.fs.needs_first_fan_variant) keeps so hk_fs_build_first_fan_variant()
+ * can lazily compile (or load from disk cache) its first-provoking-fan form
+ * only when a TRIANGLE_FAN + FIRST_VERTEX draw actually binds it. */
+struct hk_first_fan_source {
+   simple_mtx_t lock;
+   void *nir;
+   size_t nir_size;
+   struct hk_fs_key key;
+   VkShaderCreateFlagsEXT flags;
+   struct vk_pipeline_robustness_state robustness;
+   bool has_robustness;
+   enum hk_feature_key features;
+   uint32_t set_count;
+   uint8_t static_set_mask;
+   bool hw;
+   bool fast_compile;
+};
+
+enum hk_first_fan_trailer_kind {
+   HK_FIRST_FAN_TRAILER_COMPILED = 1,
+   HK_FIRST_FAN_TRAILER_SOURCE = 2,
 };
 
 /* What a shader compiled without custom-border emulation needs to compile
@@ -3268,8 +3295,10 @@ struct m5_dyn_cluster {
    uint32_t span_bytes;
    bool grp_constant;
    bool is_uniform;
+   bool has_multi_comp;
    unsigned nr_reads;
    nir_intrinsic_instr *loads[M5_DYN_CLUSTER_MAX_READS];
+   unsigned nr_comps[M5_DYN_CLUSTER_MAX_READS];
    uint32_t deltas[M5_DYN_CLUSTER_MAX_READS];
    uint32_t unsat_deltas[M5_DYN_CLUSTER_MAX_READS];
    uint32_t sat_ks[M5_DYN_CLUSTER_MAX_READS];
@@ -3559,6 +3588,7 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
             : M5_DYN_CLUSTER_MIN_READS;
       util_dynarray_clear(&reads);
       util_dynarray_clear(&clusters);
+      unsigned block_total_comps = 0;
 
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
@@ -3566,8 +3596,9 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
          if ((in->intrinsic != nir_intrinsic_load_global_bounded &&
               in->intrinsic != nir_intrinsic_load_global_constant_bounded) ||
-             in->num_components != 1 || in->def.bit_size != 32 ||
-             !g16_load_is_mergeable(in) || nir_intrinsic_align(in) < 4)
+             in->num_components < 1 || in->num_components > 4 ||
+             in->def.bit_size != 32 || !g16_load_is_mergeable(in) ||
+             nir_intrinsic_align(in) < 4)
             continue;
 
          nir_def *base = in->src[0].ssa;
@@ -3588,11 +3619,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          if (!r.offset.valid || m5_offset_is_const(&r.offset))
             continue;
          r.unsat_const = r.offset.constant - sat_k;
+         block_total_comps += in->num_components;
          util_dynarray_append(&reads, r);
       }
 
       unsigned n = util_dynarray_num_elements(&reads, struct m5_word_read);
-      if (n < block_min_reads)
+      if (n < 2 || block_total_comps < block_min_reads)
          continue;
 
       struct m5_word_read *r = reads.data;
@@ -3634,16 +3666,19 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
          unsigned fg_end = g_end;
          if (!grp_uniform && (is_compute || is_fragment)) {
             unsigned dst = g;
-            uint32_t prev_off = 0;
+            uint32_t prev_end = 0;
             bool has_prev = false;
             for (unsigned k = g; k < g_end; k++) {
                const uint32_t cur_off = r[k].offset.constant;
-               const bool adj_prev = has_prev && cur_off == prev_off + 4;
+               const uint32_t cur_end =
+                  cur_off + r[k].load->num_components * 4u;
+               const bool is_vec = r[k].load->num_components > 1;
+               const bool adj_prev = has_prev && cur_off == prev_end;
                const bool adj_next =
-                  k + 1 < g_end && r[k + 1].offset.constant == cur_off + 4;
-               prev_off = cur_off;
+                  k + 1 < g_end && r[k + 1].offset.constant == cur_end;
+               prev_end = cur_end;
                has_prev = true;
-               if (adj_prev || adj_next)
+               if (is_vec || adj_prev || adj_next)
                   r[dst++] = r[k];
             }
             fg_end = dst;
@@ -3651,21 +3686,52 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
 
          for (unsigned c_start = g; c_start < fg_end;) {
             uint32_t min_unsat = r[c_start].unsat_const;
+            uint64_t span_bytes64 =
+               (uint64_t)(uint32_t)(r[c_start].offset.constant - min_unsat) +
+               r[c_start].load->num_components * 4u;
+            unsigned total_comps = r[c_start].load->num_components;
+            bool has_multi_comp = r[c_start].load->num_components > 1;
             unsigned c_end = c_start + 1;
             while (c_end < fg_end &&
                    c_end - c_start < max_reads &&
                    r[c_end].offset.constant > r[c_end - 1].offset.constant) {
-               uint32_t next_min = MIN2(min_unsat, r[c_end].unsat_const);
-               if ((uint64_t)(r[c_end].offset.constant - next_min) + 4 >
-                   max_span)
+               const uint64_t prev_end =
+                  (uint64_t)r[c_end - 1].offset.constant +
+                  r[c_end - 1].load->num_components * 4u;
+               if (r[c_end].offset.constant < prev_end)
+                  break;
+               const uint32_t next_min = MIN2(min_unsat, r[c_end].unsat_const);
+               const uint64_t next_span =
+                  (uint64_t)(uint32_t)(r[c_end].offset.constant - next_min) +
+                  r[c_end].load->num_components * 4u;
+               if (next_span > max_span)
                   break;
                min_unsat = next_min;
+               span_bytes64 = next_span;
+               total_comps += r[c_end].load->num_components;
+               has_multi_comp |= r[c_end].load->num_components > 1;
                c_end++;
             }
 
             const unsigned nr = c_end - c_start;
-            const uint32_t span_bytes =
-               (r[c_end - 1].offset.constant - min_unsat) + 4;
+            const uint32_t span_bytes = (uint32_t)span_bytes64;
+
+            bool valid_sat = true;
+            for (unsigned k = c_start; k < c_end; k++) {
+               const uint32_t delta = r[k].offset.constant - min_unsat;
+               const uint32_t unsat_delta = r[k].unsat_const - min_unsat;
+               const uint32_t sat_k = r[k].offset.constant - r[k].unsat_const;
+               if ((uint64_t)unsat_delta + sat_k != delta ||
+                   (uint64_t)delta + r[k].load->num_components * 4u >
+                      span_bytes) {
+                  valid_sat = false;
+                  break;
+               }
+            }
+            if (!valid_sat) {
+               c_start = c_end;
+               continue;
+            }
 
             /* Check whether the cluster qualifies for the branchless
              * guard-page path (!soft_fault, zero sat_k, deltas[0] == 0,
@@ -3690,28 +3756,39 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                                    : ((can_guard_page && is_vertex)
                                          ? 4u
                                          : M5_DYN_CLUSTER_MIN_READS);
-            if (nr < min_reads) {
+            if (has_multi_comp) {
+               if (nr < 2 || total_comps < (use_uniform_relaxed ? 4u : 6u)) {
+                  c_start = c_end;
+                  continue;
+               }
+            } else if (nr < min_reads) {
                c_start = c_end;
                continue;
             }
 
-            unsigned nr_vec = 0;
-            for (unsigned k = c_start; k < c_end;) {
-               const uint32_t base_off = r[k].offset.constant;
-               unsigned cnt = 1;
-               while (k + cnt < c_end &&
-                      r[k + cnt].offset.constant - base_off <= 12 &&
-                      ((r[k + cnt].offset.constant - base_off) & 3) == 0)
-                  cnt++;
-               nr_vec++;
-               k += cnt;
+            if (!has_multi_comp) {
+               unsigned nr_vec = 0;
+               for (unsigned k = c_start; k < c_end;) {
+                  const uint32_t base_off = r[k].offset.constant;
+                  unsigned cnt = 1;
+                  while (k + cnt < c_end &&
+                         r[k + cnt].offset.constant - base_off <= 12 &&
+                         ((r[k + cnt].offset.constant - base_off) & 3) == 0)
+                     cnt++;
+                  nr_vec++;
+                  k += cnt;
+               }
+
+               if (nr_vec * 2 > nr) {
+                  c_start = c_end;
+                  continue;
+               }
             }
 
-            if (nr_vec * 2 > nr ||
-                (nir_def_is_const(r[c_start].bound) &&
-                 nir_instr_as_load_const(nir_def_instr(r[c_start].bound))
-                       ->value[0]
-                       .u32 < span_bytes)) {
+            if (nir_def_is_const(r[c_start].bound) &&
+                nir_instr_as_load_const(nir_def_instr(r[c_start].bound))
+                      ->value[0]
+                      .u32 < span_bytes) {
                c_start = c_end;
                continue;
             }
@@ -3760,10 +3837,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                .span_bytes = span_bytes,
                .grp_constant = grp_constant,
                .is_uniform = use_uniform_relaxed,
+               .has_multi_comp = has_multi_comp,
                .nr_reads = nr,
             };
             for (unsigned k = 0; k < nr; k++) {
                c.loads[k] = r[c_start + k].load;
+               c.nr_comps[k] = r[c_start + k].load->num_components;
                c.deltas[k] = r[c_start + k].offset.constant - min_unsat;
                c.unsat_deltas[k] = r[c_start + k].unsat_const - min_unsat;
                c.sat_ks[k] =
@@ -3832,7 +3911,15 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                nir, ranges, nir_scalar_resolved(x, 0), c->span_bytes - 1, 12);
          }
 
-         if (can_guard_page) {
+         /* Divergent multi-component clusters prefer the 2-arm coarse range
+          * guard over the branchless guard-page path so the fast arm drops all
+          * per-component bounds_agx and bcsel checks without needing a static
+          * no-wrap proof. Keep branchless guard-page for uniform multi-comp
+          * clusters so they hoist cleanly into the preamble. */
+         const bool use_guard_page =
+            can_guard_page && (!c->has_multi_comp || c->is_uniform);
+
+         if (use_guard_page) {
             /* Branchless guard-page path (!soft_fault):
              * - rem >= 4 iff x + 4 <= bound (word 0 is strictly in-bounds and
              *   all bytes in [x, x + span_bytes) land in the mapped BO or its
@@ -3841,11 +3928,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
              * - rem < 4 (including null descriptor bound == 0): redirects base
              *   to AGX_ZERO_PAGE_ADDRESS and offset to 0, so every vector load
              *   reads zero from [AGX_ZERO_PAGE_ADDRESS, +4096) < 64 KiB.
-             * - Word 0 (delta == 0) needs zero bounds_agx: in-bounds when
+             * - Word 0 (need == 4) needs zero bounds_agx: in-bounds when
              *   rem >= 4 and already loaded as 0 from zero page when rem < 4.
-             * - Words with delta > 0 apply one branchless bounds_agx against
-             *   rem, preserving exact VK_EXT_robustness2 per-component zeroing
-             *   with zero branches, zero phis, and zero duplicate loads. */
+             * - All words with need > 4 apply one branchless bounds_agx
+             *   against rem, preserving exact VK_EXT_robustness2 per-component
+             *   and per-element zeroing with zero branches, zero phis, and
+             *   zero duplicate loads. */
             nir_def *rem = nir_usub_sat(&b, bound, x);
             nir_def *any_valid = nir_uge_imm(&b, rem, 4);
             m5_clear_checked_nowrap(x, 4);
@@ -3859,13 +3947,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
 
             for (unsigned k = 0; k < c->nr_reads;) {
                const uint32_t base_delta = c->deltas[k];
+               const unsigned first_comps = c->nr_comps[k];
                unsigned cnt = 1;
-               while (k + cnt < c->nr_reads &&
-                      c->deltas[k + cnt] - base_delta <= 12 &&
-                      ((c->deltas[k + cnt] - base_delta) & 3) == 0)
-                  cnt++;
-               const unsigned load_comps =
-                  (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               unsigned load_comps = first_comps;
+               if (first_comps == 1) {
+                  while (k + cnt < c->nr_reads &&
+                         c->nr_comps[k + cnt] == 1 &&
+                         c->deltas[k + cnt] - base_delta <= 12 &&
+                         ((c->deltas[k + cnt] - base_delta) & 3) == 0)
+                     cnt++;
+                  load_comps =
+                     (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               }
 
                nir_intrinsic_instr *low = c->loads[k];
                enum gl_access_qualifier access =
@@ -3887,14 +3980,31 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                   &b, c->grp_constant, load_comps, 32, addr,
                   nir_intrinsic_align_mul(low), nir_intrinsic_align_offset(low),
                   access);
-               for (unsigned j = 0; j < cnt; j++) {
-                  const uint32_t d = c->deltas[k + j];
-                  const unsigned comp = (d - base_delta) / 4;
-                  nir_def *val =
-                     load_comps == 1 ? v : nir_channel(&b, v, comp);
-                  if (d != 0)
-                     val = bounds_check(&b, val, nir_imm_int(&b, d + 4), rem);
-                  nir_def_replace(&c->loads[k + j]->def, val);
+               if (first_comps > 1) {
+                  const bool per_element =
+                     (nir_intrinsic_access(low) & ACCESS_ROBUST_PER_ELEMENT) != 0 &&
+                     (nir_intrinsic_access(low) & ACCESS_ROBUST_PER_COMPONENT) == 0;
+                  nir_def *comps[4];
+                  for (unsigned comp = 0; comp < first_comps; comp++) {
+                     nir_def *el = nir_channel(&b, v, comp);
+                     const uint32_t need =
+                        per_element ? (base_delta + first_comps * 4u)
+                                    : (base_delta + (comp + 1u) * 4u);
+                     if (need > 4u)
+                        el = bounds_check(&b, el, nir_imm_int(&b, need), rem);
+                     comps[comp] = el;
+                  }
+                  nir_def_replace(&low->def, nir_vec(&b, comps, first_comps));
+               } else {
+                  for (unsigned j = 0; j < cnt; j++) {
+                     const uint32_t d = c->deltas[k + j];
+                     const unsigned comp = (d - base_delta) / 4;
+                     nir_def *val =
+                        load_comps == 1 ? v : nir_channel(&b, v, comp);
+                     if (d != 0)
+                        val = bounds_check(&b, val, nir_imm_int(&b, d + 4), rem);
+                     nir_def_replace(&c->loads[k + j]->def, val);
+                  }
                }
                k += cnt;
             }
@@ -3911,13 +4021,18 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
             nir_def *base_plus_x = nir_iadd(&b, base, nir_u2u64(&b, x));
             for (unsigned k = 0; k < c->nr_reads;) {
                const uint32_t base_delta = c->deltas[k];
+               const unsigned first_comps = c->nr_comps[k];
                unsigned cnt = 1;
-               while (k + cnt < c->nr_reads &&
-                      c->deltas[k + cnt] - base_delta <= 12 &&
-                      ((c->deltas[k + cnt] - base_delta) & 3) == 0)
-                  cnt++;
-               const unsigned load_comps =
-                  (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               unsigned load_comps = first_comps;
+               if (first_comps == 1) {
+                  while (k + cnt < c->nr_reads &&
+                         c->nr_comps[k + cnt] == 1 &&
+                         c->deltas[k + cnt] - base_delta <= 12 &&
+                         ((c->deltas[k + cnt] - base_delta) & 3) == 0)
+                     cnt++;
+                  load_comps =
+                     (c->deltas[k + cnt - 1] - base_delta) / 4 + 1;
+               }
 
                nir_intrinsic_instr *low = c->loads[k];
                enum gl_access_qualifier access =
@@ -3936,10 +4051,14 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                   &b, c->grp_constant, load_comps, 32, addr,
                   nir_intrinsic_align_mul(low), nir_intrinsic_align_offset(low),
                   access);
-               for (unsigned j = 0; j < cnt; j++) {
-                  const unsigned comp = (c->deltas[k + j] - base_delta) / 4;
-                  fast_vals[k + j] =
-                     load_comps == 1 ? v : nir_channel(&b, v, comp);
+               if (first_comps > 1) {
+                  fast_vals[k] = v;
+               } else {
+                  for (unsigned j = 0; j < cnt; j++) {
+                     const unsigned comp = (c->deltas[k + j] - base_delta) / 4;
+                     fast_vals[k + j] =
+                        load_comps == 1 ? v : nir_channel(&b, v, comp);
+                  }
                }
                k += cnt;
             }
@@ -3957,12 +4076,12 @@ m5_version_dynamic_buffer_clusters(nir_function_impl *impl,
                slow_vals[k] =
                   c->grp_constant
                      ? nir_load_global_constant_bounded(
-                          &b, 1, 32, base, k_off, bound,
+                          &b, c->nr_comps[k], 32, base, k_off, bound,
                           .align_mul = nir_intrinsic_align_mul(orig),
                           .align_offset = nir_intrinsic_align_offset(orig),
                           .access = nir_intrinsic_access(orig))
                      : nir_load_global_bounded(
-                          &b, 1, 32, base, k_off, bound,
+                          &b, c->nr_comps[k], 32, base, k_off, bound,
                           .align_mul = nir_intrinsic_align_mul(orig),
                           .align_offset = nir_intrinsic_align_offset(orig),
                           .access = nir_intrinsic_access(orig));
@@ -5037,11 +5156,21 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
          util_dynarray_clear(&reads);
          util_dynarray_clear(&planned);
          util_dynarray_clear(&replacements);
+         unsigned block_multi_comp_dyn = 0;
 
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+            if (in->num_components > 1 && in->num_components <= 4 &&
+                in->def.bit_size == 32 &&
+                (in->intrinsic == nir_intrinsic_load_global_bounded ||
+                 in->intrinsic == nir_intrinsic_load_global_constant_bounded) &&
+                g16_load_is_mergeable(in) && nir_intrinsic_align(in) >= 4 &&
+                !nir_src_is_const(in->src[1])) {
+               block_multi_comp_dyn++;
+               continue;
+            }
             if (in->num_components != 1 || !g16_load_is_mergeable(in))
                continue;
             const unsigned bit_size = in->def.bit_size;
@@ -5087,6 +5216,11 @@ hk_nir_g16_merge_bounded_loads(nir_shader *nir,
                util_dynarray_append(&reads, r);
             }
          }
+
+         if (block_multi_comp_dyn >= 2 ||
+             (block_multi_comp_dyn >= 1 &&
+              util_dynarray_num_elements(&reads, struct g16_word_read) >= 1))
+            has_unmerged_dynamic_cluster = true;
 
          unsigned n = util_dynarray_num_elements(&reads, struct g16_word_read);
          if (n < 2)
@@ -14062,11 +14196,13 @@ hk_strip_coherent_reorder_intr(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
       return false;
 
    const enum gl_access_qualifier access = nir_intrinsic_access(intr);
-   if (!(access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC)))
-      return false;
+   /* The memory model has been lowered. Drop the temporary distinction
+    * before later passes compare access flags for combining operations.
+    */
+   enum gl_access_qualifier stripped = access & ~ACCESS_VULKAN_PRIVATE;
+   if (access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_ATOMIC))
+      stripped &= ~(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
 
-   const enum gl_access_qualifier stripped =
-      access & ~(ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
    if (stripped == access)
       return false;
 
@@ -17482,6 +17618,8 @@ hk_lower_hw_vs(struct hk_device *dev, nir_shader *nir, struct hk_shader *shader,
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, kill_psiz_write,
                nir_metadata_control_flow, NULL);
    }
+
+   NIR_PASS(_, nir, agx_nir_lower_position_inf);
 
    if (clip_m1_1)
       NIR_PASS(_, nir, agx_nir_lower_clip_m1_1);
@@ -22400,7 +22538,8 @@ hk_first_fan_variant_matches(const struct hk_shader *main,
           variant->info.stage == MESA_SHADER_FRAGMENT &&
           main->info.fs.needs_first_fan_variant &&
           !variant->info.fs.needs_first_fan_variant &&
-          !variant->first_fan_variant && !variant->static_tests_variant &&
+          !variant->first_fan_variant && !variant->first_fan_source &&
+          !variant->static_tests_variant &&
           main->info.fs.g17p_samples == variant->info.fs.g17p_samples &&
           main->info.fs.uses_sample_shading ==
              variant->info.fs.uses_sample_shading &&
@@ -22418,20 +22557,120 @@ hk_first_fan_variant_matches(const struct hk_shader *main,
 static void hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
                                bool owns_payload);
 
+static void
+hk_first_fan_source_destroy(struct hk_first_fan_source *src)
+{
+   if (!src)
+      return;
+   simple_mtx_destroy(&src->lock);
+   free(src->nir);
+   free(src);
+}
+
+static struct hk_first_fan_source *
+hk_first_fan_source_create(const nir_shader *nir,
+                           VkShaderCreateFlagsEXT shader_flags,
+                           const struct vk_pipeline_robustness_state *rs,
+                           const struct hk_fs_key *fs_key,
+                           enum hk_feature_key features, bool hw,
+                           unsigned set_count, uint8_t static_set_mask,
+                           bool fast_compile)
+{
+   struct hk_first_fan_source *src = calloc(1, sizeof(*src));
+   if (!src)
+      return NULL;
+
+   if (!hk_serialize_nested_nir(nir, &src->nir, &src->nir_size)) {
+      free(src);
+      return NULL;
+   }
+
+   simple_mtx_init(&src->lock, mtx_plain);
+   src->key = *fs_key;
+   src->flags = shader_flags;
+   if (rs) {
+      src->has_robustness = true;
+      src->robustness = *rs;
+   }
+   src->features = features;
+   src->set_count = set_count;
+   src->static_set_mask = static_set_mask;
+   src->hw = hw;
+   src->fast_compile = fast_compile;
+   return src;
+}
+
+static struct hk_first_fan_source *
+hk_first_fan_source_clone(const struct hk_first_fan_source *from)
+{
+   struct hk_first_fan_source *src = calloc(1, sizeof(*src));
+   if (!src)
+      return NULL;
+
+   void *nir = malloc(from->nir_size);
+   if (!nir) {
+      free(src);
+      return NULL;
+   }
+   memcpy(nir, from->nir, from->nir_size);
+   *src = *from;
+   src->nir = nir;
+   simple_mtx_init(&src->lock, mtx_plain);
+   return src;
+}
+
+/* Whether agx_nir_lower_interpolation() can emit load_is_first_fan_agx for
+ * this fragment NIR (flat load_input, PerVertexKHR load_input_vertex which
+ * lowers to flat load_input, or barycentric coord intrinsics). */
+static bool
+hk_fs_nir_may_fold_first_fan(const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+            case nir_intrinsic_load_input:
+            case nir_intrinsic_load_input_vertex:
+            case nir_intrinsic_load_barycentric_coord_pixel:
+            case nir_intrinsic_load_barycentric_coord_centroid:
+            case nir_intrinsic_load_barycentric_coord_sample:
+            case nir_intrinsic_load_barycentric_coord_at_sample:
+            case nir_intrinsic_load_barycentric_coord_at_offset:
+            case nir_intrinsic_load_is_first_fan_agx:
+               return true;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return false;
+}
+
+static void
+hk_first_fan_variant_sync_to(const struct hk_shader *main,
+                             struct hk_shader *variant)
+{
+   variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
+   variant->info.fs.input_attachment_mask = main->info.fs.input_attachment_mask;
+   variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
+   variant->info.fs.copy_1to1 = main->info.fs.copy_1to1;
+   variant->info.reads_external_memory = main->info.reads_external_memory;
+   variant->info.reads_ubo = main->info.reads_ubo;
+   variant->info.reads_global_memory = main->info.reads_global_memory;
+}
+
 /* Compile the form of fragment main `main` that first-provoking-fan draws
  * bind (hk_bound_fs()): the same shader with the coefficient B/C select of
  * load_is_first_fan_agx kept, as every compile had it before the main part
  * folded it. Consumes `nir`. */
 static VkResult
 hk_compile_first_fan_variant(struct hk_device *dev,
-                             const VkAllocationCallbacks *pAllocator,
-                             nir_shader *nir, VkShaderCreateFlagsEXT shader_flags,
-                             const struct vk_pipeline_robustness_state *rs,
-                             const union hk_key *key,
-                             enum hk_feature_key features,
-                             struct hk_shader *main, bool hw,
-                             unsigned set_count, uint8_t static_set_mask,
-                             bool fast_compile)
+                             const struct hk_first_fan_source *src,
+                             nir_shader *nir, const struct hk_shader *main,
+                             struct hk_shader **variant_out)
 {
    struct hk_shader *variant = calloc(1, sizeof(*variant));
    if (!variant) {
@@ -22439,24 +22678,40 @@ hk_compile_first_fan_variant(struct hk_device *dev,
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
    }
 
-   union hk_key fan_key = *key;
+   union hk_key fan_key = {0};
+   fan_key.fs = src->key;
    fan_key.fs.first_fan_select = true;
-   VkResult result =
-      hk_compile_nir_impl(dev, pAllocator, nir, shader_flags, rs, &fan_key,
-                          features, variant, MESA_SHADER_FRAGMENT, hw, NULL,
-                          set_count, static_set_mask, true, fast_compile,
-                          false);
-   if (result == VK_SUCCESS && !hk_first_fan_variant_matches(main, variant))
-      result = vk_errorf(dev, VK_ERROR_UNKNOWN,
-                         "first-provoking-fan fragment form differs from "
-                         "its main part");
+   VkResult result = hk_compile_nir_impl(
+      dev, NULL, nir, src->flags, src->has_robustness ? &src->robustness : NULL,
+      &fan_key, src->features, variant, MESA_SHADER_FRAGMENT, src->hw, NULL,
+      src->set_count, src->static_set_mask, true, src->fast_compile, false);
+   if (result == VK_SUCCESS) {
+      /* API-level metadata (has_ia, ia_mask, g17p_collapsed_sample_shading,
+       * copy_1to1, reads_external_memory) was finalized on `main` after
+       * hk_compile_nir(); verify the raw compile did not introduce features
+       * absent from `main`, then copy the finalized facts before matching. */
+      if ((variant->info.fs.uses_sample_shading &&
+           !main->info.fs.uses_sample_shading) ||
+          (variant->info.fs.has_input_attachments &&
+           !main->info.fs.has_input_attachments)) {
+         result = vk_errorf(dev, VK_ERROR_UNKNOWN,
+                            "first-provoking-fan fragment form differs from "
+                            "its main part");
+      } else {
+         hk_first_fan_variant_sync_to(main, variant);
+         if (!hk_first_fan_variant_matches(main, variant))
+            result = vk_errorf(dev, VK_ERROR_UNKNOWN,
+                               "first-provoking-fan fragment form differs from "
+                               "its main part");
+      }
+   }
    if (result != VK_SUCCESS) {
       hk_shader_destroy(dev, variant, true);
       free(variant);
       return result;
    }
 
-   main->first_fan_variant = variant;
+   *variant_out = variant;
    return VK_SUCCESS;
 }
 
@@ -22492,10 +22747,13 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
       alternate = nir_shader_clone(NULL, nir);
 
    /* The main part folds the first-provoking-fan select. Unless the pipeline
-    * rules those draws out, keep the NIR to compile their form if it did. */
+    * rules those draws out or the NIR has no flat/barycentric input that can
+    * emit load_is_first_fan_agx, clone the NIR so we can stash its deferred
+    * compile source if folding actually fired, and compile first_fan_variant
+    * lazily only when a first-provoking triangle fan draw binds it. */
    nir_shader *fan_nir = NULL;
    if (sw_stage == MESA_SHADER_FRAGMENT && hk_fs_folds_first_fan(dev, key) &&
-       !key->fs.static_non_first_fan)
+       !key->fs.static_non_first_fan && hk_fs_nir_may_fold_first_fan(nir))
       fan_nir = nir_shader_clone(NULL, nir);
 
    /* Tier-0 fragment shaders are superseded by their Tier-1 twin, so skip
@@ -22506,13 +22764,18 @@ hk_compile_nir_ex(struct hk_device *dev, const VkAllocationCallbacks *pAllocator
                                         rs, key, features, shader, sw_stage,
                                         hw, xfb_info, set_count, static_set_mask,
                                         !fast_compile, fast_compile, false);
-   if (fan_nir && result == VK_SUCCESS &&
+   if (sw_stage == MESA_SHADER_FRAGMENT && result == VK_SUCCESS &&
        shader->info.fs.needs_first_fan_variant) {
-      result = hk_compile_first_fan_variant(dev, pAllocator, fan_nir,
-                                            shader_flags, rs, key, features,
-                                            shader, hw, set_count,
-                                            static_set_mask, fast_compile);
-      fan_nir = NULL;
+      assert(fan_nir != NULL);
+      if (!fan_nir) {
+         result = vk_error(dev, VK_ERROR_UNKNOWN);
+      } else {
+         shader->first_fan_source = hk_first_fan_source_create(
+            fan_nir, shader_flags, rs, &key->fs, features, hw, set_count,
+            static_set_mask, fast_compile);
+         if (!shader->first_fan_source)
+            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
    }
    ralloc_free(fan_nir);
    if (!alternate)
@@ -22569,17 +22832,12 @@ hk_compile_nir(struct hk_device *dev, const VkAllocationCallbacks *pAllocator,
 static void
 hk_first_fan_variant_sync(struct hk_shader *main)
 {
-   struct hk_shader *variant = main->first_fan_variant;
+   struct hk_shader *variant =
+      __atomic_load_n(&main->first_fan_variant, __ATOMIC_ACQUIRE);
    if (!variant)
       return;
 
-   variant->info.fs.has_input_attachments = main->info.fs.has_input_attachments;
-   variant->info.fs.input_attachment_mask = main->info.fs.input_attachment_mask;
-   variant->info.fs.uses_sample_shading = main->info.fs.uses_sample_shading;
-   variant->info.fs.copy_1to1 = main->info.fs.copy_1to1;
-   variant->info.reads_external_memory = main->info.reads_external_memory;
-   variant->info.reads_ubo = main->info.reads_ubo;
-   variant->info.reads_global_memory = main->info.reads_global_memory;
+   hk_first_fan_variant_sync_to(main, variant);
 }
 
 static void
@@ -22622,6 +22880,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
     * links nothing itself. */
    *s = *api;
    s->first_fan_variant = NULL;
+   s->first_fan_source = NULL;
    s->b = *part;
    part->binary = NULL;
    s->code_ptr = s->b.binary;
@@ -22819,6 +23078,8 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
       free(s->first_fan_variant);
       s->first_fan_variant = NULL;
    }
+   hk_first_fan_source_destroy(s->first_fan_source);
+   s->first_fan_source = NULL;
 }
 
 static void
@@ -23484,11 +23745,11 @@ hk_prepare_local_read_nir(struct hk_device *dev, nir_shader *nir,
    NIR_PASS(_, nir, agx_nir_lower_interpolation, true);
    /* This program stands in for `shader`, so it may read C directly only
     * where `shader` itself is never bound for a first-provoking fan draw: the
-    * pipeline rules those draws out or they bind its first_fan_variant. */
+    * pipeline rules those draws out or they lazily bind its first_fan_variant. */
    hk_fs_lower_first_fan(dev, nir,
                          hk_fs_folds_first_fan(dev, key) &&
                             (key->fs.static_non_first_fan ||
-                             shader->first_fan_variant));
+                             shader->info.fs.needs_first_fan_variant));
 
    unsigned root = AGX_ABI_FUNI_ROOT;
    meta.set_count = set_count;
@@ -23852,7 +24113,7 @@ hk_fs_sample_variant_cache_key(struct hk_device *dev,
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   static const char tag[] = "hk fs sample variant v5";
+   static const char tag[] = "hk fs sample variant v6";
    _mesa_blake3_update(&ctx, tag, sizeof(tag));
    _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
    _mesa_blake3_update(&ctx, &dev_flags, sizeof(dev_flags));
@@ -24298,6 +24559,7 @@ static int
 hk_tier1_reopt_cold_resume_thread(void *data)
 {
    struct hk_device *dev = data;
+   hk_device_bg_compile_apply_low_priority();
    u_thread_setname("hk:reopt-idle");
 
    mtx_lock(&dev->reopt.pause_mtx);
@@ -25884,6 +26146,7 @@ hk_tier1_reopt_acquire_cancel(void *data)
 static void
 hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
 {
+   hk_device_bg_compile_apply_thread_placement();
    struct hk_tier1_reopt *requeue = NULL;
    bool token_consumed = false;
    bool requeue_was_promoted = false;
@@ -26853,6 +27116,236 @@ hk_fs_build_sample_variant(struct hk_device *dev, struct hk_api_shader *obj,
                hk_fs_sample_variant_store(dev, &obj->variants[i], key);
          } else {
             result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
+      }
+   }
+   simple_mtx_unlock(&src->lock);
+   return result;
+}
+
+/* Disk-cache key for a lazily compiled Tier-1 first-provoking-fan fragment
+ * form. Hashes every device/compile input that affects hk_compile_nir_impl()
+ * plus the API-level metadata verified by hk_first_fan_variant_matches(). */
+static bool
+hk_first_fan_variant_cache_key(struct hk_device *dev,
+                               const struct hk_shader *main,
+                               const struct hk_first_fan_source *src,
+                               cache_key out)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache || !src || !src->nir || !src->nir_size)
+      return false;
+
+   const uint32_t binary_version = hk_shader_binary_version(dev->dev.chip);
+   const uint32_t fs_structure_flags = agx_get_fs_structure_flags();
+   const struct agx_device_key dev_key = agx_gather_device_key(&dev->dev);
+   const enum hk_feature_key uab =
+      (src->features & HK_FEAT_DESCRIPTOR_BUFFER) ? 0 :
+      hk_image_uab_key(dev->dev.chip, &dev->vk.enabled_features,
+                       VK_SHADER_STAGE_FRAGMENT_BIT, 0);
+   const uint32_t dev_flags =
+      ((uab & HK_FEAT_SAMPLED_IMAGE_UPDATE_AFTER_BIND) ? (1u << 0) : 0u) |
+      ((uab & HK_FEAT_STORAGE_IMAGE_UPDATE_AFTER_BIND) ? (1u << 1) : 0u) |
+      (dev->gen1_native_rq ? (1u << 2) : 0u) |
+      (dev->m5_rt.enabled ? (1u << 3) : 0u) |
+      (agx_dev_native_graphics_preamble(&dev->dev) ? (1u << 4) : 0u) |
+      (hk_fragment_launch_takes_optional_scratch(&dev->dev) ? (1u << 5) : 0u) |
+      (dev->m5_native_as ? (1u << 6) : 0u) |
+      (dev->vk.enabled_features.sparseResidencyBuffer ? (1u << 7) : 0u) |
+      ((dev->vk.enabled_features.rayTracingPositionFetch ||
+        dev->vk.enabled_features.rayTracingInvocationReorder)
+          ? (1u << 8)
+          : 0u) |
+      (main->info.fs.has_input_attachments ? (1u << 9) : 0u) |
+      (main->info.fs.uses_sample_shading ? (1u << 10) : 0u) |
+      ((uint32_t)main->info.fs.input_attachment_mask << 16);
+
+   /* Pack explicit normalized hk_fs_key fields so bitfield/tail padding never
+    * perturbs disk-cache keys across runs. */
+   const struct hk_fs_key *fs = &src->key;
+   const uint16_t fs_bits =
+      (fs->static_tests ? (1u << 0) : 0u) |
+      (fs->dynamic_tests ? (1u << 1) : 0u) |
+      (fs->static_non_first_fan ? (1u << 2) : 0u) |
+      (fs->first_fan_select ? (1u << 3) : 0u) |
+      (fs->discard_color_outputs ? (1u << 4) : 0u) |
+      (fs->static_a2c ? (1u << 5) : 0u) |
+      (fs->dynamic_zs_self_dep ? (1u << 6) : 0u) |
+      (fs->output_interface_later ? (1u << 7) : 0u) |
+      (fs->default_layer ? (1u << 8) : 0u) |
+      (fs->depth_no_signed_zero ? (1u << 9) : 0u);
+   const uint8_t fs_canon[7] = {
+      fs->zs_self_dep ? 1u : 0u,
+      fs->force_sample_shading ? 1u : 0u,
+      fs->g17p_samples,
+      fs->m5_position_samples,
+      (uint8_t)(fs_bits & 0xffu),
+      (uint8_t)(fs_bits >> 8),
+      fs->color_no_signed_zero,
+   };
+
+   struct mesa_blake3 ctx;
+   blake3_hash hash;
+   _mesa_blake3_init(&ctx);
+   static const char tag[] = "hk first fan variant v1";
+   _mesa_blake3_update(&ctx, tag, sizeof(tag));
+   _mesa_blake3_update(&ctx, &binary_version, sizeof(binary_version));
+   _mesa_blake3_update(&ctx, &dev_key, sizeof(dev_key));
+   _mesa_blake3_update(&ctx, &dev_flags, sizeof(dev_flags));
+   _mesa_blake3_update(&ctx, &fs_structure_flags, sizeof(fs_structure_flags));
+   _mesa_blake3_update(&ctx, fs_canon, sizeof(fs_canon));
+   _mesa_blake3_update(&ctx, &src->flags, sizeof(src->flags));
+   const uint8_t has_rs = src->has_robustness ? 1 : 0;
+   _mesa_blake3_update(&ctx, &has_rs, sizeof(has_rs));
+   if (src->has_robustness) {
+      _mesa_blake3_update(&ctx, &src->robustness.storage_buffers,
+                          sizeof(src->robustness.storage_buffers));
+      _mesa_blake3_update(&ctx, &src->robustness.uniform_buffers,
+                          sizeof(src->robustness.uniform_buffers));
+      _mesa_blake3_update(&ctx, &src->robustness.vertex_inputs,
+                          sizeof(src->robustness.vertex_inputs));
+      _mesa_blake3_update(&ctx, &src->robustness.images,
+                          sizeof(src->robustness.images));
+      const uint8_t rs_bits =
+         (src->robustness.null_uniform_buffer_descriptor ? (1u << 0) : 0u) |
+         (src->robustness.null_storage_buffer_descriptor ? (1u << 1) : 0u) |
+         (src->robustness.shader_64bit_indexing ? (1u << 2) : 0u);
+      _mesa_blake3_update(&ctx, &rs_bits, sizeof(rs_bits));
+   }
+   _mesa_blake3_update(&ctx, &src->features, sizeof(src->features));
+   _mesa_blake3_update(&ctx, &src->set_count, sizeof(src->set_count));
+   _mesa_blake3_update(&ctx, &src->static_set_mask,
+                       sizeof(src->static_set_mask));
+   const uint8_t hw_byte = src->hw ? 1 : 0;
+   _mesa_blake3_update(&ctx, &hw_byte, sizeof(hw_byte));
+   _mesa_blake3_update(&ctx, src->nir, src->nir_size);
+   _mesa_blake3_final(&ctx, hash);
+
+   disk_cache_compute_key(cache, hash, sizeof(hash), out);
+   return true;
+}
+
+static bool
+hk_first_fan_variant_load(struct hk_device *dev, const struct hk_shader *main,
+                          const cache_key key, struct hk_shader **variant_out)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache)
+      return false;
+
+   size_t size;
+   void *data = disk_cache_get(cache, key, &size);
+   if (!data)
+      return false;
+
+   struct hk_shader *variant = calloc(1, sizeof(*variant));
+   if (!variant) {
+      free(data);
+      return false;
+   }
+
+   struct blob_reader blob;
+   blob_reader_init(&blob, data, size);
+   bool ok = hk_deserialize_shader(dev, &blob, variant, false, false) ==
+             VK_SUCCESS;
+   const uint32_t mono_size = ok ? blob_read_uint32(&blob) : 0;
+   if (ok && mono_size) {
+      const void *mono_nir = blob_read_bytes(&blob, mono_size);
+      const void *mono_key =
+         blob_read_bytes(&blob, sizeof(variant->g17p_mono_key));
+      const uint8_t mono_preopt = blob_read_uint8(&blob);
+      variant->g17p_mono_nir =
+         (blob.overrun || mono_preopt > 1) ? NULL : malloc(mono_size);
+      ok = variant->g17p_mono_nir != NULL;
+      if (ok) {
+         memcpy(variant->g17p_mono_nir, mono_nir, mono_size);
+         variant->g17p_mono_nir_size = mono_size;
+         memcpy(&variant->g17p_mono_key, mono_key,
+                sizeof(variant->g17p_mono_key));
+         variant->g17p_mono_preoptimized = mono_preopt != 0;
+      }
+   }
+   if (ok) {
+      hk_first_fan_variant_sync_to(main, variant);
+      ok = !blob.overrun && blob.current == blob.end &&
+           hk_first_fan_variant_matches(main, variant);
+   }
+   free(data);
+   if (!ok) {
+      hk_shader_destroy(dev, variant, true);
+      free(variant);
+      disk_cache_remove(cache, key);
+      return false;
+   }
+
+   *variant_out = variant;
+   return true;
+}
+
+static void
+hk_first_fan_variant_store(struct hk_device *dev,
+                           const struct hk_shader *variant, const cache_key key)
+{
+   struct disk_cache *cache = hk_device_physical(dev)->vk.disk_cache;
+   if (!cache)
+      return;
+
+   struct blob blob;
+   blob_init(&blob);
+   hk_shader_serialize(&dev->vk, variant, &blob);
+   const uint32_t mono_size =
+      variant->g17p_mono_nir ? variant->g17p_mono_nir_size : 0;
+   blob_write_uint32(&blob, mono_size);
+   if (mono_size) {
+      blob_write_bytes(&blob, variant->g17p_mono_nir, mono_size);
+      blob_write_bytes(&blob, &variant->g17p_mono_key,
+                       sizeof(variant->g17p_mono_key));
+      blob_write_uint8(&blob, variant->g17p_mono_preoptimized ? 1 : 0);
+   }
+   if (!blob.out_of_memory)
+      disk_cache_put(cache, key, blob.data, blob.size, NULL);
+   blob_finish(&blob);
+}
+
+VkResult
+hk_fs_build_first_fan_variant(struct hk_device *dev, struct hk_shader *main)
+{
+   if (!main || main->info.stage != MESA_SHADER_FRAGMENT ||
+       !main->info.fs.needs_first_fan_variant)
+      return VK_SUCCESS;
+   if (__atomic_load_n(&main->first_fan_variant, __ATOMIC_ACQUIRE))
+      return VK_SUCCESS;
+
+   struct hk_first_fan_source *src = main->first_fan_source;
+   if (!src)
+      return vk_error(dev, VK_ERROR_UNKNOWN);
+
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&src->lock);
+   if (!__atomic_load_n(&main->first_fan_variant, __ATOMIC_ACQUIRE)) {
+      struct hk_shader *variant = NULL;
+      cache_key key;
+      const bool cacheable =
+         !src->fast_compile &&
+         hk_first_fan_variant_cache_key(dev, main, src, key);
+      if (cacheable && hk_first_fan_variant_load(dev, main, key, &variant)) {
+         __atomic_store_n(&main->first_fan_variant, variant, __ATOMIC_RELEASE);
+      } else {
+         const nir_shader_compiler_options *nir_options = hk_get_nir_options(
+            dev->vk.physical, MESA_SHADER_FRAGMENT,
+            src->has_robustness ? &src->robustness : &vk_robustness_disabled);
+         nir_shader *nir = hk_deserialize_nested_nir_with_options(
+            NULL, src->nir, src->nir_size, MESA_SHADER_FRAGMENT, nir_options);
+         if (!nir) {
+            result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         } else {
+            result = hk_compile_first_fan_variant(dev, src, nir, main, &variant);
+            if (result == VK_SUCCESS) {
+               if (cacheable)
+                  hk_first_fan_variant_store(dev, variant, key);
+               __atomic_store_n(&main->first_fan_variant, variant,
+                                __ATOMIC_RELEASE);
+            }
          }
       }
    }
@@ -30489,6 +30982,7 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
 
       NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, agx_nir_lower_position_inf);
       const bool sw_task = agx_chip_gen1_mesh(dev->dev.chip) &&
          !(info->flags & VK_SHADER_CREATE_NO_TASK_SHADER_BIT_EXT);
       if (agx_chip_agx3bc_path(dev->dev.chip))
@@ -34663,6 +35157,27 @@ hk_apply_shader_object_ssbo_robustness(
       hk_get_nir_options(dev->vk.physical, info->stage, info->robustness);
 }
 
+/* The first first-provoking fan draw replaces a deferred first_fan_source with
+ * the compiled form in hk_shader_serialize(), and the first draw with another
+ * sample count adds that variant. Both change the binary's size. Call before
+ * the runtime copies the flag into its pipeline cache object. */
+static void
+hk_api_shader_init_variable_size(struct hk_api_shader *obj)
+{
+   /* A replay may have built Tier 1 already, and that is what serializes. */
+   struct hk_api_shader *tier1 =
+      __atomic_load_n(&obj->tier1_twin, __ATOMIC_ACQUIRE);
+   struct hk_api_shader *binary = tier1 ? tier1 : obj;
+   hk_foreach_variant(binary, shader) {
+      if (shader->first_fan_source)
+         obj->vk.variable_binary_size = true;
+   }
+   if (binary->sample_source &&
+       (~p_atomic_read(&binary->sample_source->ready_mask) &
+        BITFIELD_MASK(hk_api_num_variants(binary))))
+      obj->vk.variable_binary_size = true;
+}
+
 static VkResult
 hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
                    struct vk_shader_compile_info *infos,
@@ -35631,6 +36146,11 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       }
    }
 
+   for (uint32_t i = 0; i < shader_count; i++) {
+      hk_api_shader_init_variable_size(
+         container_of(shaders_out[i], struct hk_api_shader, vk));
+   }
+
    if (shader_count == 1)
       hk_twin_prebuild_add(
          dev, container_of(shaders_out[0], struct hk_api_shader, vk),
@@ -35778,12 +36298,14 @@ hk_needs_first_fan_variant(const struct hk_shader_info *info)
           info->fs.needs_first_fan_variant;
 }
 
-/* Read what hk_shader_serialize() writes for shader->first_fan_variant. A
- * shell deserialized without upload (skip) is never drawn: skip it. */
+/* Read what hk_shader_serialize() writes for shader->first_fan_variant or
+ * shader->first_fan_source. A shell deserialized without upload (skip) is
+ * never drawn: skip it. */
 static VkResult
 hk_deserialize_first_fan_variant(struct hk_device *dev,
                                  struct blob_reader *blob,
-                                 struct hk_shader *shader, bool skip)
+                                 struct hk_shader *shader, bool skip,
+                                 bool cache_candidate)
 {
    const uint32_t size = blob_read_uint32(blob);
    const void *payload = size ? blob_read_bytes(blob, size) : NULL;
@@ -35797,12 +36319,69 @@ hk_deserialize_first_fan_variant(struct hk_device *dev,
    if (!size)
       return VK_SUCCESS;
 
+   struct blob_reader sub;
+   blob_reader_init(&sub, payload, size);
+   const uint8_t kind = blob_read_uint8(&sub);
+   if (sub.overrun)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   if (kind == HK_FIRST_FAN_TRAILER_SOURCE) {
+      struct hk_first_fan_source *src = calloc(1, sizeof(*src));
+      if (!src)
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+      blob_copy_bytes(&sub, &src->key, sizeof(src->key));
+      src->flags = blob_read_uint32(&sub);
+      const uint8_t has_rs = blob_read_uint8(&sub);
+      src->has_robustness = has_rs != 0;
+      if (has_rs == 1)
+         blob_copy_bytes(&sub, &src->robustness, sizeof(src->robustness));
+      src->features = blob_read_uint32(&sub);
+      src->set_count = blob_read_uint32(&sub);
+      src->static_set_mask = blob_read_uint8(&sub);
+      const uint8_t hw = blob_read_uint8(&sub);
+      const uint8_t fast_compile = blob_read_uint8(&sub);
+      src->hw = hw != 0;
+      src->fast_compile = fast_compile != 0;
+      src->nir_size = blob_read_uint32(&sub);
+      const void *nir = blob_read_bytes(&sub, src->nir_size);
+      if (sub.overrun || sub.current != sub.end || has_rs > 1 || hw > 1 ||
+          fast_compile > 1 || !src->nir_size || src->key.first_fan_select ||
+          src->key.static_non_first_fan ||
+          !hk_is_bool(&src->key.zs_self_dep) ||
+          !hk_is_bool(&src->key.force_sample_shading) ||
+          (src->has_robustness &&
+           (!hk_is_bool(&src->robustness.null_uniform_buffer_descriptor) ||
+            !hk_is_bool(&src->robustness.null_storage_buffer_descriptor) ||
+            !hk_is_bool(&src->robustness.shader_64bit_indexing))) ||
+          !hk_nested_nir_valid(nir, src->nir_size, MESA_SHADER_FRAGMENT)) {
+         free(src);
+         return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+      }
+
+      src->nir = malloc(src->nir_size);
+      if (!src->nir) {
+         free(src);
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+      memcpy(src->nir, nir, src->nir_size);
+      simple_mtx_init(&src->lock, mtx_plain);
+      shader->first_fan_source = src;
+      return VK_SUCCESS;
+   }
+
+   if (kind != HK_FIRST_FAN_TRAILER_COMPILED)
+      return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+
+   /* A binary-cache template shares its payload with every clone; a shader
+    * with an already-compiled first-provoking-fan form owns that form itself. */
+   if (cache_candidate)
+      return VK_NOT_READY;
+
    struct hk_shader *variant = calloc(1, sizeof(*variant));
    if (!variant)
       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   struct blob_reader sub;
-   blob_reader_init(&sub, payload, size);
    VkResult result =
       hk_deserialize_shader_ex(dev, &sub, variant, false, false, false);
    const uint32_t mono_size = result == VK_SUCCESS ? blob_read_uint32(&sub) : 0;
@@ -35879,10 +36458,6 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
        (fs2cs_sets && (info.stage != MESA_SHADER_COMPUTE ||
                        info.uvs.relocatable || info.set_count != *fs2cs_sets)))
       return vk_error(dev, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
-   /* A binary-cache template shares its payload with every clone; a shader
-    * with a first-provoking-fan form owns that form itself. */
-   if (cache_candidate && hk_needs_first_fan_variant(&info))
-      return VK_NOT_READY;
    const uint32_t root_descriptor_size = blob_read_uint32(blob);
    uint8_t mesh_primitive_comps[64] = {0}, mesh_vertex_comps[64] = {0};
    if (agx_chip_gen1_mesh(dev->dev.chip) && info.stage == MESA_SHADER_MESH) {
@@ -35970,7 +36545,8 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
       shader->agx3_vdm_state_update = agx3_vdm_state_update;
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = 0;
-      return hk_deserialize_first_fan_variant(dev, blob, shader, false);
+      return hk_deserialize_first_fan_variant(dev, blob, shader, false,
+                                              cache_candidate);
    }
 
    if (skip_upload) {
@@ -35988,7 +36564,8 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
       shader->pack_loop_bound = pack_loop_bound;
       shader->b.info.binary_size = code_size;
       shader->compiled = true;
-      return hk_deserialize_first_fan_variant(dev, blob, shader, true);
+      return hk_deserialize_first_fan_variant(dev, blob, shader, true,
+                                              cache_candidate);
    }
 
    VkResult result = hk_init_link_ht(shader, info.stage);
@@ -36040,7 +36617,8 @@ hk_deserialize_shader_impl(struct hk_device *dev, struct blob_reader *blob,
    if (result != VK_SUCCESS)
       return vk_error(dev, result);
    shader->compiled = true;
-   return hk_deserialize_first_fan_variant(dev, blob, shader, false);
+   return hk_deserialize_first_fan_variant(dev, blob, shader, false,
+                                           cache_candidate);
 }
 
 static VkResult
@@ -37766,8 +38344,9 @@ hk_shader_binary_payload_cacheable(struct hk_api_shader *obj)
          continue;
       if (shader->bo || shader->only_linked || !hk_shader_has_link_ht(shader))
          return false;
-      /* Clones would share the first-provoking-fan form it owns. */
-      if (shader->first_fan_variant)
+      /* Clones would share the compiled first-provoking-fan form it owns.
+       * A deferred first_fan_source is safe: each clone duplicates it. */
+      if (__atomic_load_n(&shader->first_fan_variant, __ATOMIC_ACQUIRE))
          return false;
    }
 
@@ -37951,6 +38530,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       /* hk_shader_binary_payload_cacheable() keeps owned forms out. */
       assert(!src->first_fan_variant);
       *dst = *src;
+      dst->first_fan_variant = NULL;
+      dst->first_fan_source = NULL;
       memset(&dst->linked, 0, sizeof(dst->linked));
       dst->only_linked = NULL;
       dst->uvs_linked = NULL;
@@ -38008,6 +38589,14 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       /* Every compiled variant links on demand, including one whose main
        * compiled to zero bytes. */
       dst->linked.lazy_ht = src->compiled;
+      if (src->first_fan_source) {
+         dst->first_fan_source =
+            hk_first_fan_source_clone(src->first_fan_source);
+         if (!dst->first_fan_source) {
+            hk_api_shader_destroy(&dev->vk, &obj->vk, pAllocator);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+      }
    }
 
    if (src_obj->byte_stencil) {
@@ -38195,6 +38784,7 @@ hk_deserialize_api_shader(struct vk_device *vk_dev, struct blob_reader *blob,
    if (result == VK_SUCCESS) {
       struct hk_api_shader *obj =
          container_of(*shader_out, struct hk_api_shader, vk);
+      hk_api_shader_init_variable_size(obj);
       /* Warm-cache pipelines deserialized from VkPipelineCache or the Mesa
        * disk cache still need their prolog/epilog linked for the pipeline's
        * output/vertex state; queue prelinking on the pipeline-creation thread
@@ -38234,24 +38824,47 @@ hk_shader_serialize(struct vk_device *vk_dev, const struct hk_shader *shader,
    blob_write_bytes(blob, shader->code_ptr, shader->code_size);
    blob_write_bytes(blob, shader->data_ptr, shader->data_size);
 
-   /* A fragment main's first-provoking-fan form, size-prefixed (0: none),
-    * with the inline-blend NIR its fast-link rebuilds from, so a shader from
-    * a cache or a binary draws fans exactly like a freshly compiled one. */
-   const struct hk_shader *fan = shader->first_fan_variant;
-   if (!fan) {
+   /* A fragment main's first-provoking-fan form, size-prefixed (0: none):
+    * either the already-compiled variant (with its inline-blend NIR) or its
+    * deferred compile source, so a shader from a cache or binary draws fans
+    * lazily without eagerly compiling an unreachable second Tier-1 copy. */
+   const struct hk_shader *fan =
+      __atomic_load_n(&shader->first_fan_variant, __ATOMIC_ACQUIRE);
+   const struct hk_first_fan_source *fan_src = shader->first_fan_source;
+   if (!fan && !fan_src) {
       blob_write_uint32(blob, 0);
       return;
    }
 
    struct blob sub;
    blob_init(&sub);
-   hk_shader_serialize(vk_dev, fan, &sub);
-   const uint32_t mono_size = fan->g17p_mono_nir ? fan->g17p_mono_nir_size : 0;
-   blob_write_uint32(&sub, mono_size);
-   if (mono_size) {
-      blob_write_bytes(&sub, fan->g17p_mono_nir, mono_size);
-      blob_write_bytes(&sub, &fan->g17p_mono_key, sizeof(fan->g17p_mono_key));
-      blob_write_uint8(&sub, fan->g17p_mono_preoptimized ? 1 : 0);
+   if (fan) {
+      blob_write_uint8(&sub, HK_FIRST_FAN_TRAILER_COMPILED);
+      hk_shader_serialize(vk_dev, fan, &sub);
+      const uint32_t mono_size =
+         fan->g17p_mono_nir ? fan->g17p_mono_nir_size : 0;
+      blob_write_uint32(&sub, mono_size);
+      if (mono_size) {
+         blob_write_bytes(&sub, fan->g17p_mono_nir, mono_size);
+         blob_write_bytes(&sub, &fan->g17p_mono_key,
+                          sizeof(fan->g17p_mono_key));
+         blob_write_uint8(&sub, fan->g17p_mono_preoptimized ? 1 : 0);
+      }
+   } else {
+      blob_write_uint8(&sub, HK_FIRST_FAN_TRAILER_SOURCE);
+      blob_write_bytes(&sub, &fan_src->key, sizeof(fan_src->key));
+      blob_write_uint32(&sub, fan_src->flags);
+      blob_write_uint8(&sub, fan_src->has_robustness ? 1 : 0);
+      if (fan_src->has_robustness)
+         blob_write_bytes(&sub, &fan_src->robustness,
+                          sizeof(fan_src->robustness));
+      blob_write_uint32(&sub, fan_src->features);
+      blob_write_uint32(&sub, fan_src->set_count);
+      blob_write_uint8(&sub, fan_src->static_set_mask);
+      blob_write_uint8(&sub, fan_src->hw ? 1 : 0);
+      blob_write_uint8(&sub, fan_src->fast_compile ? 1 : 0);
+      blob_write_uint32(&sub, fan_src->nir_size);
+      blob_write_bytes(&sub, fan_src->nir, fan_src->nir_size);
    }
    if (sub.out_of_memory || sub.size > UINT32_MAX) {
       blob->out_of_memory = true;

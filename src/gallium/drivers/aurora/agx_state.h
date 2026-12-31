@@ -474,6 +474,7 @@ struct agx_uncompiled_shader {
       /* Samplers whose LOD bias the shader adds itself (nir_lower_tex's
        * sampler bias lowering), through a direct lod_bias query. */
       uint32_t lod_bias_samplers;
+      uint8_t clip_distance_size;
       uint8_t cull_distance_size;
       bool has_edgeflags;
       bool uses_fbfetch;
@@ -1584,6 +1585,8 @@ struct agx_context {
    } tess_split;
 
    struct blitter_context *blitter;
+   void *clear_ds_rast;
+   bool force_clear_ds_rast;
    struct asahi_blitter compute_blitter;
 
    /* A multisample resolve the application asked for that has not run yet, see
@@ -1802,6 +1805,8 @@ bool agx_level_renderable(struct agx_context *ctx,
                           struct pipe_resource *prsc,
                           enum pipe_format format, unsigned level,
                           unsigned layer);
+bool agx_surface_renderable(struct agx_context *ctx,
+                            const struct pipe_surface *surf);
 void agx_g17g_split_mrt_clear(struct agx_context *ctx, unsigned buffers,
                               uint32_t color_clear_mask,
                               uint8_t stencil_clear_mask,
@@ -1880,6 +1885,11 @@ struct agx_query {
    uint64_t reader_generation[AGX_MAX_BATCHES];
    struct agx_bo *bo;
    struct agx_ptr ptr;
+
+   /* What the driver counted itself, on top of what the GPU writes to ptr.
+    * Unlike a CPU write to ptr, adding here needs no wait for the GPU.
+    */
+   uint64_t cpu_value;
 };
 
 enum agx_native_sampler_entry {
@@ -2068,6 +2078,11 @@ struct agx_resource {
     */
    uint64_t last_shared_decompress_seq;
 
+   /* A writable image bind may race a pending upload in another context.
+    * Keep using in-place decompression even after that context exits.
+    */
+   bool cross_context_image;
+
    /* Behavior tracking for small private Gen9 compressed textures: st/mesa
     * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
     * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
@@ -2079,7 +2094,16 @@ struct agx_resource {
    uint64_t create_context_seq;
    uint8_t subdata_uploads;
    bool rendered_to;
-   /* True if this private Gen9 texture was kept uncompressed at creation or
+   /* Set atomically once any view, framebuffer, shader image, blit, copy,
+    * export, or layout query has observed this resource. While false and
+    * data_valid/invalidated_levels are empty, no descriptor, batch, or
+    * foreign context can have observed the resource's layout or modifier,
+    * so a first full-level CPU upload to a small private 2D texture may
+    * switch its layout in place from GPU_TILED_COMPRESSED to GPU_TILED
+    * without reallocating rsrc->bo or issuing a staging blit.
+    */
+   bool ever_bound;
+   /* True if this private texture was kept uncompressed at creation or
     * converted from compression at runtime by the small/dynamic upload gate.
     * While another context may have seen the resource and this context has an
     * unsignalled server wait (glWaitSync), synchronized CPU uploads route
@@ -2112,6 +2136,13 @@ static inline struct agx_resource *
 agx_resource(struct pipe_resource *pctx)
 {
    return (struct agx_resource *)pctx;
+}
+
+static inline void
+agx_resource_mark_bound(struct agx_resource *rsrc)
+{
+   if (rsrc && !p_atomic_read_relaxed(&rsrc->ever_bound))
+      p_atomic_set(&rsrc->ever_bound, true);
 }
 
 static inline void
@@ -2267,8 +2298,8 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
 static inline bool
 agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
-       rsrc->layout.tiling != AIL_TILING_GPU)
+   if (!rsrc->layout.compressed || rsrc->layout.tiling != AIL_TILING_GPU ||
+       (!agx_resource_is_shared(rsrc) && !p_atomic_read(&rsrc->cross_context_image)))
       return false;
 
    const enum agx_descriptor_generation generation =
@@ -2713,6 +2744,14 @@ void agx_add_timestamp_end_query(struct agx_context *ctx, struct agx_query *q);
 
 void agx_query_increment_cpu(struct agx_context *ctx, struct agx_query *query,
                              uint64_t increment);
+
+/* Counts without waiting for the GPU, see agx_query::cpu_value */
+static inline void
+agx_query_count_cpu(struct agx_query *query, uint64_t increment)
+{
+   if (query)
+      query->cpu_value += increment;
+}
 
 enum asahi_blitter_op /* bitmask */
 {

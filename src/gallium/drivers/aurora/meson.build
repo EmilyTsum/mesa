@@ -649,6 +649,37 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  asahi_m5_swtnl_tgsi_test = executable(
+    'asahi-m5-swtnl-tgsi',
+    files('tests/test-agx-m5-swtnl-tgsi.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+    build_by_default : false,
+  )
+  foreach chip : ['g17s', 'g17s-kernel', 'g17d-kernel']
+    test(
+      'asahi-' + chip + '-m5-swtnl-tgsi',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_m5_swtnl_tgsi_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # What agx_swtnl_lower_for_draw() hands the TGSI interpreter.
   if with_any_opengl
     asahi_swtnl_lower_test = executable(
@@ -1177,7 +1208,8 @@ if with_tests and with_tools.contains('drm-shim')
   asahi_submit_test = executable(
     'asahi-submit',
     files('tests/test-agx-submit.c'),
-    link_args : ['-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmIoctl', '-Wl,--wrap=poll'],
+    link_args : ['-Wl,--wrap=drmSyncobjWait', '-Wl,--wrap=drmSyncobjSignal',
+                 '-Wl,--wrap=drmIoctl', '-Wl,--wrap=poll'],
     include_directories : [
       inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
       inc_virtio_gpu, inc_virtio_vdrm,
@@ -1739,6 +1771,36 @@ if with_tests and with_tools.contains('drm-shim')
       'asahi-' + chip + '-zs-layers',
       prog_python,
       args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_zs_layers_test],
+      env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'] +
+            (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',
+                               'ASAHI_SHIM_G18G_ACCEPT_SUBMIT=1'] : []),
+      suite : ['asahi'],
+    )
+  endforeach
+
+  asahi_clear_texture_test = executable(
+    'asahi-clear-texture',
+    files('tests/test-agx-clear-texture.c'),
+    include_directories : [
+      inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+      inc_virtio_gpu, inc_virtio_vdrm,
+    ],
+    dependencies : [
+      idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+      idep_libagx_shaders_h, idep_xmlconfig,
+    ],
+    link_with : [
+      libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+      libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+    ],
+  )
+  foreach chip : ['g13g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p', 'g17s',
+                  'g17s-kernel', 'g17d-kernel', 'g18g']
+    test(
+      'asahi-' + chip + '-clear-texture',
+      prog_python,
+      args : [files('tests/run-shim.py'), libasahi_noop_drm_shim, asahi_clear_texture_test],
       env : ['ASAHI_SHIM_CHIP=' + chip, 'ASAHI_SHIM_M5_EXPECT_VALID=1',
              'MESA_SHADER_CACHE_DISABLE=true'] +
             (chip == 'g18g' ? ['ASAHI_GL_NOOP_SHIM=1',

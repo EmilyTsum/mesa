@@ -207,8 +207,10 @@ struct hk_image {
     * VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT, which writes nothing on Gen10. Not
     * for g17p_storage_decomp, whose reset keeps the old body. */
    bool undefined_reads_zero;
-   /* Atomic count of live entries for this image in dev_st->mem_binds. */
+   /* Atomic count of live per-memory g17p_storage_mem_binds entries for this
+    * image (up to 3 planes), guarded by dev->g17p_storage_decomp.lock. */
    uint32_t g17p_storage_mem_bind_count;
+   struct hk_g17p_storage_mem_bind g17p_storage_mem_binds[3];
    uint32_t g17p_storage_dev_dirty;
    /* 0 = no app STORAGE_BIT VkImageView created yet (zero-overhead dormant);
     * 1 = first STORAGE_BIT view registering (promoting dormant entries);
@@ -651,6 +653,10 @@ bool hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          VkImageAspectFlags aspect, uint32_t level,
                          uint32_t layer, const VkRect2D *rect,
                          const uint32_t *clear_value);
+bool hk_whole_layer_uses_fast_clear(struct hk_cmd_buffer *cmd,
+                                    struct hk_image *image, unsigned plane,
+                                    uint32_t level, uint32_t base_layer,
+                                    uint32_t layer_count, bool record);
 void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        enum pipe_format view_format,
                        const uint32_t *clear_value,
