@@ -20563,7 +20563,6 @@ agx_nir_fragment_output_temporaries(nir_shader *nir, bool sink_tile_stores)
    NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
    return true;
 }
@@ -30267,10 +30266,8 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
       NIR_PASS(idiv_lowered, nir, agx_nir_lower_integer_division,
                form_preamble && agx_preamble_allowed(nir));
 
-      if (idiv_lowered || needs_bit_size) {
+      if (idiv_lowered || needs_bit_size)
          NIR_PASS(_, nir, nir_opt_constant_folding);
-         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-      }
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                lower_load_from_texture_handle, nir_metadata_control_flow, NULL);
 
