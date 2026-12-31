@@ -2110,6 +2110,7 @@ compile_shader_for_robust_check(struct mock_hk_env *env, nir_shader *nir,
    VkResult vr = hk_device_shader_ops.compile(
       &env->dev->vk, 1, &info, NULL, features, &env->dev->vk.alloc, &vk_shader);
    CHECK(vr == VK_SUCCESS && vk_shader != NULL);
+   CHECK(info.robustness == rs);
    return container_of(vk_shader, struct hk_api_shader, vk);
 }
 
@@ -2193,6 +2194,28 @@ test_shader_object_ssbo_robustness(void)
    CHECK(hw_so_norobust->code_size == hw_pipe_null->code_size);
    CHECK(memcmp(hw_so_norobust->code_ptr, hw_pipe_null->code_ptr,
                 hw_pipe_null->code_size) == 0);
+
+   /* 5. Early error return on a shader object must also leave caller-owned
+    *    infos[i].robustness untouched (never dangling into a freed frame). */
+   env.dev->perftest = 0;
+   {
+      nir_shader *err_nir = build_real_workload(0, env.pdev, &rs_null_only);
+      hk_device_shader_ops.preprocess_nir(&env.pdev->vk, err_nir,
+                                          &rs_null_only);
+      struct vk_shader_compile_info err_info = {
+         .stage = err_nir->info.stage,
+         .nir = err_nir,
+         .robustness = &rs_null_only,
+         .set_layout_count = 0,
+         .set_layouts = NULL,
+      };
+      struct vk_shader *err_shader = (struct vk_shader *)(uintptr_t)0xdeadbeef;
+      VkResult err_vr = hk_device_shader_ops.compile(
+         &env.dev->vk, 1, &err_info, NULL, NULL, &env.dev->vk.alloc,
+         &err_shader);
+      CHECK(err_vr != VK_SUCCESS && err_shader == NULL);
+      CHECK(err_info.robustness == &rs_null_only);
+   }
 
    hk_api_shader_destroy(&env.dev->vk, &so_norobust->vk, &env.dev->vk.alloc);
    hk_api_shader_destroy(&env.dev->vk, &so_v1->vk, &env.dev->vk.alloc);

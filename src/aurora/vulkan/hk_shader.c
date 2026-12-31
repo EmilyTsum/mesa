@@ -35179,12 +35179,12 @@ hk_api_shader_init_variable_size(struct hk_api_shader *obj)
 }
 
 static VkResult
-hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
-                   struct vk_shader_compile_info *infos,
-                   const struct vk_graphics_pipeline_state *state,
-                   const struct vk_features *features,
-                   const VkAllocationCallbacks *pAllocator,
-                   struct vk_shader **shaders_out)
+hk_compile_shaders_impl(struct vk_device *vk_dev, uint32_t shader_count,
+                        struct vk_shader_compile_info *infos,
+                        const struct vk_graphics_pipeline_state *state,
+                        const struct vk_features *features,
+                        const VkAllocationCallbacks *pAllocator,
+                        struct vk_shader **shaders_out)
 {
    struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
    struct hk_compute_pair_info compute_pair_info = {0};
@@ -35238,14 +35238,8 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
    memset(pack_loop_bounds, 0, sizeof(pack_loop_bounds));
    struct hk_lazy_emulation lazy[shader_count];
    bool can_post_lower[shader_count];
-   struct vk_pipeline_robustness_state shader_obj_rs[shader_count];
    memset(lazy, 0, sizeof(lazy));
    memset(can_post_lower, 0, sizeof(can_post_lower));
-   if (features == NULL) {
-      for (uint32_t i = 0; i < shader_count; i++)
-         hk_apply_shader_object_ssbo_robustness(dev, &infos[i],
-                                                &shader_obj_rs[i]);
-   }
    for (uint32_t i = 0; i < shader_count; i++) {
       hk_warn_pixel_interlock_msaa(infos[i].nir, state);
       vs_covers[i] = (struct hk_vs_cover_info){0};
@@ -36156,6 +36150,62 @@ hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
          dev, container_of(shaders_out[0], struct hk_api_shader, vk),
          pAllocator);
    return VK_SUCCESS;
+}
+
+static VkResult
+hk_compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
+                   struct vk_shader_compile_info *infos,
+                   const struct vk_graphics_pipeline_state *state,
+                   const struct vk_features *features,
+                   const VkAllocationCallbacks *pAllocator,
+                   struct vk_shader **shaders_out)
+{
+   if (features != NULL || shader_count == 0)
+      return hk_compile_shaders_impl(vk_dev, shader_count, infos, state,
+                                     features, pAllocator, shaders_out);
+
+   struct hk_device *dev = container_of(vk_dev, struct hk_device, vk);
+   struct vk_shader_compile_info stack_infos[MESA_SHADER_MESH + 1];
+   struct vk_pipeline_robustness_state stack_rs[MESA_SHADER_MESH + 1];
+   struct vk_shader_compile_info *local_infos = stack_infos;
+   struct vk_pipeline_robustness_state *local_rs = stack_rs;
+
+   if (shader_count > ARRAY_SIZE(stack_infos)) {
+      local_infos = calloc(shader_count, sizeof(*local_infos));
+      local_rs = calloc(shader_count, sizeof(*local_rs));
+      if (!local_infos || !local_rs) {
+         free(local_infos);
+         free(local_rs);
+         for (uint32_t i = 0; i < shader_count; i++) {
+            ralloc_free(infos[i].nir);
+            infos[i].nir = NULL;
+         }
+         memset(shaders_out, 0, shader_count * sizeof(*shaders_out));
+         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+      }
+   }
+
+   for (uint32_t i = 0; i < shader_count; i++) {
+      local_infos[i] = infos[i];
+      hk_apply_shader_object_ssbo_robustness(dev, &local_infos[i],
+                                             &local_rs[i]);
+   }
+
+   VkResult result = hk_compile_shaders_impl(vk_dev, shader_count, local_infos,
+                                             state, features, pAllocator,
+                                             shaders_out);
+
+   /* Write back only NIR ownership updates on every return; never leave a
+    * dangling local_rs pointer in caller-owned infos[i].robustness. */
+   for (uint32_t i = 0; i < shader_count; i++)
+      infos[i].nir = local_infos[i].nir;
+
+   if (local_infos != stack_infos) {
+      free(local_infos);
+      free(local_rs);
+   }
+
+   return result;
 }
 
 /* Per-variant marker in a serialized hk_api_shader (shader binary version
