@@ -452,6 +452,29 @@ emit_att_barrier(VkCommandBuffer vk_cmd)
    PROC(CmdPipelineBarrier2)(vk_cmd, &dep);
 }
 
+static void
+begin_atlas_pass(VkCommandBuffer cb, VkPipeline atlas, VkImageView view,
+                 VkRect2D area)
+{
+   const VkRenderingAttachmentInfo color = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = area,
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color,
+   };
+   PROC(CmdBeginRendering)(cb, &ri);
+   PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, atlas);
+   PROC(CmdSetScissor)(cb, 0, 1, &area);
+}
+
 static unsigned
 count_vdm_streams(const struct hk_cmd_buffer *cmd, struct hk_cs **first_out)
 {
@@ -784,7 +807,7 @@ main(void)
 
    VkPipeline atlas =
       make_dyn_pipeline_ex(layout_empty, vs_mod, fs2_mod, 1, false, 0, true);
-   /* One atlas, four LOAD/STORE scopes. Keep the first area's far edge
+   /* One atlas, five LOAD/STORE scopes. Keep the first area's far edge
     * and the next area's bottom edge when reopening the stream. */
    for (unsigned hazard = 0; agx_chip_native_agx3(hk_dev->dev.chip) && hazard < 2;
         ++hazard) {
@@ -792,7 +815,7 @@ main(void)
       VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
       const VkRect2D chain[] = {
          {{41, 4}, {16, 12}}, {{6, 39}, {13, 15}},
-         {{9, 45}, {16, 13}}, {{5, 8}, {12, 12}},
+         {{6, 39}, {13, 15}}, {{9, 45}, {16, 13}}, {{5, 8}, {12, 12}},
       };
       /* The origin scope ends its stream. The second rectangle doesn't
        * depend on it. A third, disjoint rectangle shares the first tile
@@ -802,22 +825,8 @@ main(void)
       };
       const VkRect2D *boxes = hazard ? separate : chain;
       const unsigned num = hazard ? ARRAY_SIZE(separate) : ARRAY_SIZE(chain);
-      const VkImageLayout layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-      const VkRenderingAttachmentInfo color = {
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = iv_c[0], .imageLayout = layout,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
-         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
-      };
       for (unsigned i = 0; i < num; ++i) {
-         const VkRenderingInfo ri = {
-            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = boxes[i], .layerCount = 1,
-            .colorAttachmentCount = 1, .pColorAttachments = &color,
-         };
-         PROC(CmdBeginRendering)(cb, &ri);
-         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, atlas);
-         PROC(CmdSetScissor)(cb, 0, 1, &boxes[i]);
+         begin_atlas_pass(cb, atlas, iv_c[0], boxes[i]);
          for (unsigned draw = 0; draw < (hazard ? 6 : 1); ++draw)
             PROC(CmdDraw)(cb, 3, 1, 0, 0);
          PROC(CmdEndRendering)(cb);
@@ -837,9 +846,50 @@ main(void)
          CHECK(!first->cr.whole_attachments && !first->cr.process_empty_tiles);
          CHECK(!first->intra_pack_valid);
          CHECK(!cmd->render_pack.head && !cmd->render_pack.tail);
+         /* The repeated rectangle still has the same writer. */
          CHECK(util_dynarray_num_elements(&cmd->sync_pass_records,
-                                          struct hk_sync_pass_record) == num);
+                                          struct hk_sync_pass_record) == num - 1);
       }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* A -> B -> B reopens the same stream twice. Exhaust its scissor
+    * indices during the repeated B so the last draw needs a new stream. */
+   if (agx_chip_native_agx3(hk_dev->dev.chip)) {
+      VkCommandBuffer cb = alloc_and_begin(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkRect2D a = {{41, 4}, {16, 12}}, b = {{12, 12}, {16, 16}};
+      for (unsigned i = 0; i < 2; ++i) {
+         begin_atlas_pass(cb, atlas, iv_c[0], i ? b : a);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         PROC(CmdEndRendering)(cb);
+         emit_att_barrier(cb);
+      }
+      begin_atlas_pass(cb, atlas, iv_c[0], b);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      struct hk_cs *first = cmd->current_cs.gfx;
+      CHECK(first && first->multiple_render_areas && first->stats.cmds == 3);
+      CHECK(util_dynarray_resize_bytes_zero(&first->scissor, UINT16_MAX,
+                                            AGX_SCISSOR_LENGTH));
+      const VkRect2D inset = {{13, 13}, {14, 14}};
+      PROC(CmdSetScissor)(cb, 0, 1, &inset);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      struct hk_cs *writer = cmd->current_cs.gfx;
+      CHECK(writer && writer != first && writer->stats.cmds == 1);
+      PROC(CmdEndRendering)(cb);
+
+      /* A disjoint origin rectangle shares B's tile. No API barrier
+       * supplies this wait, so it must come from the tile footprint. */
+      begin_atlas_pass(cb, atlas, iv_c[0], (VkRect2D){{0, 0}, {8, 8}});
+      /* Keep the consumer on the graphics queue. */
+      for (unsigned draw = 0; draw <= HK_FS2CS_MAX_DRAWS; ++draw)
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      CHECK(count_vdm_streams(cmd, NULL) == 3);
+      const struct hk_cs *last =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(last->sync.dep_ta[HK_SYNC_VDM].cut == writer);
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    }
    PROC(DestroyPipeline)(device, atlas, NULL);

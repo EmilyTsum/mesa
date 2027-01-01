@@ -15025,6 +15025,18 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const struct hk_cs *last = cs ? cs : cmd->sync.pass_tile_last;
    hk_split_pass_keeps_clears(cmd, last, zls_elided);
 
+   /* Repeating the last rectangle of a mixed stream reuses its committed
+    * footprint. If the pass split, that record still names the old writer.
+    * Publish the current rectangle with the final stream just as we do
+    * for an area change, without duplicating records on unsplit repeats. */
+   const struct hk_cs *first = cmd->sync.pass_tile_first;
+   if (unlikely(first != last) && first && first->multiple_render_areas &&
+       !cmd->sync.pass_fp_count) {
+      const struct hk_attachment *att = &render->color_att[0];
+      hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
+                               att->layout, render->area, 1, false, true);
+   }
+
    /* Depth/stencil stores of a single-stream pass on a whole 2D single-mip
     * single-layer image (depth-only, stencil-only, or combined D32S8/D24S8)
     * may turn out dead; see hk_take_pending_z_store(). */
