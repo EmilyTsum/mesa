@@ -20,6 +20,7 @@
 #include <string.h>
 
 #ifdef VK_QUEUE_TEST_WRAP_THREAD
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -45,6 +46,7 @@ static int fail_alloc_at;
 static int last_alloc_scope;
 
 #ifdef VK_QUEUE_TEST_WRAP_THREAD
+static int fail_sync_file_reset;
 static uintptr_t expected_temporary;
 static int temporary_seen;
 static int pause_complete_wait;
@@ -183,6 +185,10 @@ mock_reset(struct vk_device *device, struct vk_sync *sync)
 {
    struct mock_sync *ms = (struct mock_sync *)sync;
    p_atomic_inc(&reset_calls);
+#ifdef VK_QUEUE_TEST_WRAP_THREAD
+   if (p_atomic_read(&fail_sync_file_reset))
+      return VK_ERROR_UNKNOWN;
+#endif
    p_atomic_set(&ms->pending_point, 0);
    p_atomic_set(&ms->complete_point, 0);
    return VK_SUCCESS;
@@ -298,6 +304,18 @@ mock_wait_many(struct vk_device *device, uint32_t wait_count,
 static int fd_export_calls;
 static int fd_import_calls;
 static int fd_export_source;
+static int last_sync_file_fd;
+static bool export_signaled_sync_file;
+
+static VkResult
+mock_export_sync_file(struct vk_device *device, struct vk_sync *sync, int *fd)
+{
+   last_sync_file_fd = export_signaled_sync_file ? -1 : dup(fd_export_source);
+   if (!export_signaled_sync_file && last_sync_file_fd < 0)
+      return VK_ERROR_TOO_MANY_OBJECTS;
+   *fd = last_sync_file_fd;
+   return VK_SUCCESS;
+}
 
 static VkResult
 mock_export_fd(struct vk_device *device, struct vk_sync *sync, int *fd)
@@ -337,6 +355,8 @@ static const struct vk_sync_type mock_sync_type = {
 #ifdef VK_QUEUE_TEST_WRAP_THREAD
    .import_opaque_fd = mock_import_fd,
    .export_opaque_fd = mock_export_fd,
+   .import_sync_file = mock_import_fd,
+   .export_sync_file = mock_export_sync_file,
 #endif
 };
 
@@ -916,6 +936,119 @@ test_escalation_failures(struct vk_device *device, struct vk_queue *queue)
    destroy_sem(device, first);
    destroy_sem(device, block);
 }
+static VkResult
+export_sync_file(struct vk_device *device, VkFence fence,
+                 struct vk_semaphore *sem, int *fd)
+{
+   if (sem) {
+      const VkSemaphoreGetFdInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+         .semaphore = vk_semaphore_to_handle(sem),
+         .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT,
+      };
+      return vk_common_GetSemaphoreFdKHR(vk_device_to_handle(device), &info, fd);
+   }
+
+   const VkFenceGetFdInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR,
+      .fence = fence,
+      .handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+   };
+   return vk_common_GetFenceFdKHR(vk_device_to_handle(device), &info, fd);
+}
+
+/* Export has produced a new FD, but permanent-payload reset can still fail.
+ * The unsuccessful operation must retain FD ownership, close it, and leave
+ * the caller's output alone. A temporary payload never needs that reset. */
+static void
+test_sync_file_reset_failure(struct vk_device *device)
+{
+   int pipe_fds[2];
+   require(pipe(pipe_fds) == 0, "pipe failed");
+   fd_export_source = pipe_fds[0];
+
+   for (unsigned is_sem = 0; is_sem < 2; is_sem++) {
+      const VkExportFenceCreateInfo export_info = {
+         .sType = VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO,
+         .handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT,
+      };
+      const VkFenceCreateInfo create = {
+         .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+         .pNext = &export_info,
+         .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+      };
+      VkFence fence = VK_NULL_HANDLE;
+      struct vk_semaphore *sem = NULL;
+      if (is_sem)
+         sem = create_sem(device, VK_SEMAPHORE_TYPE_BINARY,
+                          VK_SYNC_IS_SHAREABLE, 1);
+      else
+         require(vk_common_CreateFence(vk_device_to_handle(device), &create,
+                                       NULL, &fence) == VK_SUCCESS,
+                 "signaled exportable fence creation failed");
+
+      struct vk_fence *fence_obj = vk_fence_from_handle(fence);
+      struct vk_sync *permanent = sem ? &sem->permanent : &fence_obj->permanent;
+      struct vk_sync **temporary = sem ? &sem->temporary : &fence_obj->temporary;
+
+      for (unsigned signaled_fd = 0; signaled_fd < 2; signaled_fd++) {
+         export_signaled_sync_file = signaled_fd;
+         p_atomic_set(&fail_sync_file_reset, 1);
+         int before = p_atomic_read(&reset_calls);
+         int fd = -123;
+         require(export_sync_file(device, fence, sem, &fd) == VK_ERROR_UNKNOWN,
+                 "export swallowed reset failure");
+         require(p_atomic_read(&reset_calls) == before + 1,
+                 "permanent export did not attempt reset");
+         if (!signaled_fd) {
+            require(last_sync_file_fd >= 0, "provider did not export a real FD");
+            require(fcntl(last_sync_file_fd, F_GETFD) == -1 && errno == EBADF,
+                    "failed export leaked the provider FD");
+         } else {
+            require(last_sync_file_fd == -1, "signaled export FD mismatch");
+         }
+         require(fd == -123, "failed export published its FD");
+
+         p_atomic_set(&fail_sync_file_reset, 0);
+         before = p_atomic_read(&reset_calls);
+         require(export_sync_file(device, fence, sem, &fd) == VK_SUCCESS,
+                 "successful export failed after reset injection");
+         require(fd == last_sync_file_fd &&
+                 p_atomic_read(&reset_calls) == before + 1,
+                 "successful export changed FD or reset semantics");
+         if (fd >= 0) {
+            require(fcntl(fd, F_GETFD) >= 0, "successful export closed caller FD");
+            close(fd);
+         }
+         require(vk_sync_signal(device, permanent, 0) == VK_SUCCESS,
+                 "could not re-signal permanent payload");
+      }
+
+      export_signaled_sync_file = false;
+      require(vk_sync_create(device, &mock_sync_type, 0, 1, temporary) == VK_SUCCESS,
+              "temporary export payload creation failed");
+      p_atomic_set(&fail_sync_file_reset, 1);
+      int before = p_atomic_read(&reset_calls);
+      int fd = -123;
+      require(export_sync_file(device, fence, sem, &fd) == VK_SUCCESS &&
+              fd >= 0 && fcntl(fd, F_GETFD) >= 0 &&
+              *temporary == NULL && p_atomic_read(&reset_calls) == before,
+              "temporary export incorrectly reset or lost its payload");
+      p_atomic_set(&fail_sync_file_reset, 0);
+      close(fd);
+
+      if (sem)
+         destroy_sem(device, sem);
+      else
+         vk_common_DestroyFence(vk_device_to_handle(device), fence, NULL);
+   }
+   require(fcntl(pipe_fds[0], F_GETFD) >= 0 &&
+           fcntl(pipe_fds[1], F_GETFD) >= 0,
+           "export closed provider's original descriptor");
+   close(pipe_fds[0]);
+   close(pipe_fds[1]);
+}
+
 static VkResult
 submit_temp_batches(struct vk_queue *queue, struct vk_semaphore *block,
                     struct vk_semaphore *published, struct vk_semaphore *external,
@@ -2721,6 +2854,8 @@ main(int argc, char **argv)
          test_sibling_teardown(&device, &q0, &q1, &qinfo, true);
       else if (strcmp(argv[1], "failure") == 0)
          test_escalation_failures(&device, &q0);
+      else if (strcmp(argv[1], "sync_file_reset_failure") == 0)
+         test_sync_file_reset_failure(&device);
       else if (strcmp(argv[1], "temporary_submit2") == 0)
          test_rejected_batches(&device, &q0, false, false);
       else if (strcmp(argv[1], "temporary_bind_sparse") == 0)

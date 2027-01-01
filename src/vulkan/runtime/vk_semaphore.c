@@ -684,7 +684,8 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
             return result;
       }
 
-      result = vk_sync_export_sync_file(device, sync, pFd);
+      int fd;
+      result = vk_sync_export_sync_file(device, sync, &fd);
       if (unlikely(result != VK_SUCCESS))
          return result;
 
@@ -702,9 +703,14 @@ vk_common_GetSemaphoreFdKHR(VkDevice _device,
        */
       if (sync == &semaphore->permanent) {
          result = vk_sync_reset(device, sync);
-         if (unlikely(result != VK_SUCCESS))
+         if (unlikely(result != VK_SUCCESS)) {
+            /* Ownership is transferred only on successful export. */
+            if (fd >= 0)
+               close(fd);
             return result;
+         }
       }
+      *pFd = fd;
       break;
 
    default:
