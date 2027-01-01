@@ -807,6 +807,7 @@ hk_get_device_features(
 
       /* VK_KHR_video_maintenance1 */
       .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
+      .videoDecodeVP9 = supported_extensions->KHR_video_decode_vp9,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
