@@ -5,6 +5,7 @@
  */
 
 #include "asahi_clc.h"
+#include "clc_output.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_chip.h"
@@ -1007,7 +1008,7 @@ main(int argc, char **argv)
    }
 
    off_t spirv_len = lseek(fd, 0, SEEK_END);
-   const void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
+   void *spirv_map = mmap(NULL, spirv_len, PROT_READ, MAP_PRIVATE, fd, 0);
    close(fd);
    if (spirv_map == MAP_FAILED) {
       fprintf(stderr, "Failed to mmap the file: errno=%d, %s\n", errno,
@@ -1016,8 +1017,14 @@ main(int argc, char **argv)
       return 1;
    }
 
-   FILE *fp_h = fopen(outh_file, "w");
-   FILE *fp_c = fopen(outc_file, "w");
+   struct clc_output header = {0}, source = {0};
+   int result = 1;
+   if (!clc_output_open(&header, outh_file) ||
+       !clc_output_open(&source, outc_file))
+      goto cleanup;
+
+   FILE *fp_h = header.fp;
+   FILE *fp_c = source.fp;
    glsl_type_singleton_init_or_ref();
 
    nir_precomp_print_header(fp_c, fp_h, "The Asahi Linux Contributors",
@@ -1062,11 +1069,13 @@ main(int argc, char **argv)
            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
    if (shared == MAP_FAILED) {
       perror("asahi_clc: mmap");
-      return 1;
+      goto finish;
    }
 
-   if (!compile_variants(fp_c, nir, &opt, job_list, nr_jobs, shared))
-      return 1;
+   if (!compile_variants(fp_c, nir, &opt, job_list, nr_jobs, shared)) {
+      munmap(shared, shared_size);
+      goto finish;
+   }
 
    /* The workers saw their own copies of the library: merge their results. */
    for (unsigned i = 0; i < nr_jobs; ++i) {
@@ -1106,9 +1115,15 @@ main(int argc, char **argv)
       fprintf(stderr, "\n");
    }
 
+   if (clc_outputs_publish(&header, &source))
+      result = 0;
+
+finish:
    glsl_type_singleton_decref();
-   fclose(fp_c);
-   fclose(fp_h);
+cleanup:
+   clc_output_discard(&source);
+   clc_output_discard(&header);
+   munmap(spirv_map, spirv_len);
    ralloc_free(mem_ctx);
-   return 0;
+   return result;
 }
