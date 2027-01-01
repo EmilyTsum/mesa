@@ -911,7 +911,12 @@ hk_pass_merge_accessed_info(const VkRenderingInfo *info,
 
 /* A series of subrectangles can keep a single tilebuffer if every instance
  * preserves it. In particular a later DONT_CARE store, even on the last
- * rectangle again, cannot discard writes to a different rectangle. */
+ * rectangle again, cannot discard writes to a different rectangle.
+ *
+ * Changing areas relies on native AGX3 republishing the indexed scissor
+ * through its bind tail and splitting before the 16-bit index wraps.
+ * AGX2 emits legacy PPP state and HAL300 uses absolute scissor pointers.
+ * Their continuation paths need separate handling of that state. */
 static __attribute__((noinline)) bool
 hk_pass_merge_preserves_areas(enum agx_chip chip,
                               const struct hk_pass_merge_pass_desc *prev,
