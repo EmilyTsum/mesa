@@ -5749,3 +5749,135 @@ TEST_F(HoistLoads, ComputeUncappedLocalLoadNeverCrossesHazards)
          run_hazard(t, kind);
    }
 }
+
+TEST_F(HoistLoads, Agx3ComputeWideDevAndLocalLoadHeadroomGuard)
+{
+   /* Verify the high-register AGX3 compute headroom guard:
+    * 1. AGX_HOIST_RA_CAP_TIER with prog_ra_peak in [225..232] (headroom < 8
+    *    under the 232 tier) steps up one tier (to 248) and hoists wide
+    *    (>= 8-half) device_loads when the block mixes >= 4 wide device_loads
+    *    with non-coherent local_loads (iq4_nl n=8 pattern).
+    * 2. Negative control: identical high-register block WITHOUT local_loads
+    *    (q4_0 n=8 pattern) stays capped at 232 and does NOT step up.
+    * 3. Fail-closed explicit numeric cap: ra_cap = 232 with < 8 halves
+    *    headroom in a mixed wide-dev + local_load block refuses hoisting
+    *    rather than starving wide device_load MLP. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G18G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+   };
+
+   auto run_case = [](enum agx_chip chip, bool with_local, unsigned ra_cap) {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->m5_hoist_ra_cap = ra_cap;
+
+      agx_index base = agx_uniform(0, AGX_SIZE_64);
+      agx_index idx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+
+      /* Hold 105 live 32-bit values (210 halves) across the block; combined
+       * with idx, acc, and the 16-half live overlap across `split(vec4)`, peak
+       * RA demand sits at ~230 halves (within 8 halves of the 232 tier ceiling,
+       * leaving < 8 halves to overlap another 8-half vec4 device_load under
+       * cap 232, while stepping up to 248 provides headroom for multiple wide
+       * loads). */
+      std::vector<agx_index> live;
+      live.reserve(105);
+      for (unsigned i = 0; i < 105; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_iadd_to(b, v, idx, agx_immediate(i + 1), 0);
+         live.push_back(v);
+      }
+
+      /* Dependent ALU chain to give the hoister distance to move loads above. */
+      agx_index alu_chain = live[0];
+      agx_instr *barrier_alu = NULL;
+      for (unsigned i = 0; i < 12; ++i) {
+         agx_index nxt = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *ins = agx_fadd_to(b, nxt, alu_chain, live[1 + (i % 4)]);
+         if (i == 0)
+            barrier_alu = ins;
+         alu_chain = nxt;
+      }
+
+      agx_index acc = alu_chain;
+      if (with_local) {
+         agx_index ll = agx_temp(b->shader, AGX_SIZE_32);
+         agx_local_load_to(b, ll, agx_immediate(0), idx, AGX_FORMAT_I32, 0x1);
+         acc = agx_fadd(b, acc, ll);
+      }
+
+      /* Four wide (8-half, vec4 f32) non-coherent device_loads whose offsets
+       * only depend on idx, sitting below barrier_alu. */
+      std::vector<agx_instr *> wide_loads;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index off = agx_iadd(b, idx, agx_immediate(16 * (i + 1)), 0);
+         agx_index w = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *dl = agx_device_load_to(b, w, base, off, AGX_FORMAT_I32,
+                                            0xf, 0, false);
+         dl->memory_can_reorder = true;
+         wide_loads.push_back(dl);
+         agx_instr *sp = agx_split(b, 4, w);
+         for (unsigned c = 0; c < 4; ++c) {
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+            acc = agx_fadd(b, acc, sp->dest[c]);
+         }
+      }
+
+      /* Consume all 111 live values at the bottom so they stay live across
+       * the loads. */
+      for (unsigned i = 0; i < live.size(); ++i)
+         acc = agx_fadd(b, acc, live[i]);
+      agx_unit_test(b, acc);
+
+      agx_validate(b->shader, "before wide-dev headroom guard");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "after wide-dev headroom guard");
+
+      unsigned pos = 0, p_bar = ~0u, hoisted = 0;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == barrier_alu)
+            p_bar = pos;
+         pos++;
+      }
+      pos = 0;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         for (agx_instr *dl : wide_loads) {
+            if (I == dl && pos < p_bar)
+               hoisted++;
+         }
+         pos++;
+      }
+      ralloc_free(local);
+      return hoisted;
+   };
+
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      const unsigned with_local_tier =
+         run_case(chip, true, AGX_HOIST_RA_CAP_TIER);
+      const unsigned no_local_tier =
+         run_case(chip, false, AGX_HOIST_RA_CAP_TIER);
+      const unsigned explicit_cap_232 = run_case(chip, true, 232);
+      /* On AGX3C/AGX3D (G18G/G17S/G17G, budget >= 248), stepping up 232 -> 248
+       * allows overlapping >= 2 wide device_loads; without local_loads the cap
+       * stays at 232 (at most 1 wide load fits). On AGX3B (G17P), budget caps
+       * below 248 so the step-up stays bounded by budget. On all chips, an
+       * explicit numeric cap of 232 fails closed (0 hoisted). */
+      if (chip == AGX_CHIP_G17P) {
+         EXPECT_LE(with_local_tier, 1u);
+         EXPECT_LE(no_local_tier, 1u);
+      } else {
+         EXPECT_GE(with_local_tier, 2u);
+         EXPECT_LE(no_local_tier, 1u);
+         EXPECT_GT(with_local_tier, no_local_tier);
+      }
+      EXPECT_EQ(explicit_cap_232, 0u);
+   }
+}
