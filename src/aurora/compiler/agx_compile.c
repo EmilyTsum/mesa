@@ -8429,10 +8429,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
 
          /* On G18G, 32-bit FCMPSEL only accepts a half comparand in the
           * single-half boolean 0/1 form; widen half comparands otherwise.
-          * For untied 16-bit FCMPSEL, widen half comparands whenever both
-          * comparands are half, a comparand is a uniform half, or both
-          * selected operands are registers (so the f32-comparand reg/imm
-          * select path handles it). */
+          * For untied 16-bit FCMPSEL, native fseli16 encodes half comparands
+          * directly unless the select is saturated. */
          if (g18g) {
             const bool tied_half_minmax =
                I->dest[0].size == AGX_SIZE_16 && agx_fcmpsel_is_tied_minmax(I) &&
@@ -8458,7 +8456,8 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
                      progress = true;
                   }
                }
-            } else if (I->dest[0].size == AGX_SIZE_16 && !tied_half_minmax) {
+            } else if (I->dest[0].size == AGX_SIZE_16 && !tied_half_minmax &&
+                       I->saturate) {
                const bool widen_all_halves =
                   both_half_cmp || cmp_any_imm || !sel_any_imm;
                for (unsigned s = 0; s < 2; ++s) {
@@ -9520,8 +9519,12 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
       .dest = 0,
       .cmp0 = 0,
       .cmp0_16 = cmp0.size == AGX_SIZE_16,
+      .cmp0_abs = cmp0.abs,
+      .cmp0_neg = cmp0.neg,
       .cmp1 = cmp1.type == AGX_INDEX_IMMEDIATE ? cmp1.value : 0,
       .cmp1_16 = cmp1.type != AGX_INDEX_IMMEDIATE && cmp1.size == AGX_SIZE_16,
+      .cmp1_abs = cmp1.type != AGX_INDEX_IMMEDIATE && cmp1.abs,
+      .cmp1_neg = cmp1.type != AGX_INDEX_IMMEDIATE && cmp1.neg,
       .cmp1_immediate = cmp1.type == AGX_INDEX_IMMEDIATE,
       .sel_immediate = {sel0.type == AGX_INDEX_IMMEDIATE,
                         sel1.type == AGX_INDEX_IMMEDIATE},
@@ -10084,43 +10087,9 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
          I->src[0] = agx3c_widen_f16_to_f32(&b, I->src[0]);
       }
 
-      /* A native G17G/G18G half-result FSEL accepts a full comparator
-       * followed by a half comparator and a half-register/zero choice.
-       * Widening one binary16 comparator is exact and leaves the selected
-       * half bit patterns and every other use of the input unchanged. */
-      if (agx_is_agx3d(&ctx->key->dev) &&
-          I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
-          I->dest[0].size == AGX_SIZE_16 && !I->saturate &&
-          I->src[0].type != AGX_INDEX_IMMEDIATE &&
-          I->src[1].type != AGX_INDEX_IMMEDIATE &&
-          I->src[0].size == AGX_SIZE_16 && I->src[1].size == AGX_SIZE_16 &&
-          !I->src[0].memory && !I->src[1].memory) {
-         bool zero_half_choice = false;
-         for (unsigned s = 2; s < 4; ++s) {
-            const agx_index zero = I->src[s];
-            const agx_index reg = I->src[s == 2 ? 3 : 2];
-            zero_half_choice |= zero.type == AGX_INDEX_IMMEDIATE &&
-               !zero.value && !zero.abs && !zero.neg && !zero.memory &&
-               reg.type != AGX_INDEX_IMMEDIATE && reg.size == AGX_SIZE_16 &&
-               !reg.abs && !reg.neg && !reg.memory;
-         }
-         /* FSEL's selected immediates are integer bit patterns. The
-          * native mixed-comparator half-result form also accepts an exact
-          * boolean pair, so preserve those literals without conversion. */
-         const agx_index yes = I->src[2], no = I->src[3];
-         const bool boolean_choice =
-            yes.type == AGX_INDEX_IMMEDIATE &&
-            no.type == AGX_INDEX_IMMEDIATE &&
-            yes.value <= 1 && no.value <= 1 && yes.value + no.value == 1 &&
-            !yes.abs && !yes.neg && !yes.memory &&
-            !no.abs && !no.neg && !no.memory;
-         if (zero_half_choice || boolean_choice)
-            I->src[0] = agx3c_widen_f16_to_f32(&b, I->src[0]);
-      }
-
-   /* G18G's full-result FCMPSEL routes 16-bit comparands natively through
-    * agx3_m5_fcmpsel_gpu1_desc() (fseli32); only modified or saturated
-    * comparands are materialized below. */
+      /* G18G's full-result FCMPSEL routes 16-bit comparands natively through
+       * agx3_m5_fcmpsel_gpu1_desc() (fseli32); only modified or saturated
+       * comparands are materialized below. */
 
       /* AGX3C's tied min/max consumes full register operands in both
        * positions. Keep constants tied after compact-constant folding.
@@ -10218,15 +10187,18 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                }
             }
          }
+         /* On G18G (AGX3D), native fseli16 (agx3_alu_fcmp_select16_gpu1)
+          * encodes f16 comparands (including .abs/.neg and uniform/immediate
+          * partners) directly for all non-saturated 16-bit FCMPSEL forms.
+          * Widen only saturated or non-G18G forms. */
          if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
              I->op == AGX_OPCODE_FCMPSEL &&
              I->dest[0].size == AGX_SIZE_16 &&
+             (!agx_is_agx3d(&ctx->key->dev) ||
+              I->saturate || I->fcmpsel_minifloat_select) &&
              !(agx_fcmpsel_is_tied_minmax(I) &&
                !I->src[0].abs && !I->src[0].neg &&
                !I->src[1].abs && !I->src[1].neg)) {
-            /* Only the tied native half min/max form accepts two half
-             * comparators. Widen general comparisons exactly, independently
-             * of the bit-pattern width of their selected alternatives. */
             for (unsigned c = 0; c < 2; ++c) {
                if (I->src[c].type == AGX_INDEX_IMMEDIATE ||
                    I->src[c].type == AGX_INDEX_UNIFORM ||
