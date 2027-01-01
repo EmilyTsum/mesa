@@ -7957,6 +7957,64 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
    return NULL;
 }
 
+/* Reject different rectangles before building two full pass descriptors on
+ * paths that cannot merge them. The shared evaluator checks the full contract. */
+static inline bool
+hk_may_change_area(enum agx_chip chip, const struct hk_rendering_state *prev,
+                   const VkRenderingInfo *next)
+{
+   return agx_chip_native_agx3(chip) &&
+          (prev->area.offset.x || prev->area.offset.y) &&
+          (next->renderArea.offset.x || next->renderArea.offset.y) &&
+          prev->color_att_count == 1 && next->colorAttachmentCount == 1 &&
+          prev->color_att[0].iview ==
+             hk_image_view_from_handle(next->pColorAttachments[0].imageView);
+}
+
+/* A merge normally reuses the first instance's tile hazard check. For a
+ * different rectangle require that tiling already waits for each earlier
+ * writer of any cell we are about to add. The reopened stream itself is
+ * ordered by the tilebuffer. Check before committing to the continuation. */
+static bool
+hk_can_continue_area(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                     const struct hk_rendering_state *prev,
+                     const VkRenderingInfo *next, bool different_area)
+{
+   const struct hk_attachment *att = &prev->color_att[0];
+   if ((cs->m5_continued_pass && !cs->multiple_render_areas) ||
+       att->feedback_loop || cs->cr.process_empty_tiles || cs->bg_clear_rect ||
+       cs->cclear || att->initial_transition ||
+       prev->m5_attachments_alias_image || prev->m5_attachments_reach_memory ||
+       !hk_pass_merge_att_pnext_is_noop(next->pColorAttachments[0].pNext))
+      return false;
+
+   /* Unchanged bounds already have the first instance's tile waits. */
+   if (!different_area)
+      return true;
+
+   const VkRect2D r = next->renderArea;
+   if (!r.extent.width || !r.extent.height)
+      return false;
+
+   const unsigned shift = HK_SYNC_TILE_CELL_LOG2;
+   const int32_t x0 = r.offset.x >> shift, y0 = r.offset.y >> shift;
+   const int32_t x1 = (r.offset.x + r.extent.width - 1) >> shift;
+   const int32_t y1 = (r.offset.y + r.extent.height - 1) >> shift;
+   const struct vk_image_view *v = &att->iview->vk;
+   util_dynarray_foreach(&cmd->sync_pass_records, struct hk_sync_pass_record, rec) {
+      const struct hk_sync_footprint *fp = &rec->fp;
+      if (!rec->last || rec->last == cs || fp->image != v->image ||
+          fp->level != v->base_mip_level || fp->layer0 > v->base_array_layer ||
+          fp->layer1 <= v->base_array_layer || fp->cx0 > x1 || fp->cx1 < x0 ||
+          fp->cy0 > y1 || fp->cy1 < y0)
+         continue;
+      const struct hk_cs *cut = cs->sync.dep_ta[hk_sync_sq(rec->last)].cut;
+      if (!cut || hk_sync_before(cut, rec->last))
+         return false;
+   }
+   return true;
+}
+
 /* Whether `next` is expected to continue the tile pass of the open pass, once
  * that has ended as a render with its only draw. `between` holds the commands
  * recorded since the application ended it.
@@ -7980,12 +8038,11 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
    /* Cheap O(1) pre-screen matching the unconditional geometry/flags/count
     * guards at the top of hk_pass_merge_eval_subset_ex(), avoiding ~1.4 KiB
     * of prev_desc/next_desc initialization on trivially incompatible passes. */
+   const bool different_area =
+      memcmp(&render->area, &next->renderArea, sizeof(render->area)) != 0;
    if ((next->flags &
         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
-       render->area.offset.x != next->renderArea.offset.x ||
-       render->area.offset.y != next->renderArea.offset.y ||
-       render->area.extent.width != next->renderArea.extent.width ||
-       render->area.extent.height != next->renderArea.extent.height ||
+       (different_area && !hk_may_change_area(chip, render, next)) ||
        next->layerCount != render->layer_count ||
        next->viewMask != render->view_mask || render->view_mask != 0 ||
        render->color_att_count > HK_PASS_MERGE_MAX_COLOR ||
@@ -7997,9 +8054,13 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
    struct hk_pass_merge_pass_desc prev_desc, next_desc;
    struct hk_pass_merge_subset_result subset;
    hk_m5_pass_desc_from_render(&prev_desc, render);
+   prev_desc.multiple_areas = cs->multiple_render_areas;
    prev_desc.descriptor_reachable = cs->m5_att_descriptor_reachable;
    hk_m5_pass_desc_from_info(&next_desc, next);
    if (hk_pass_merge_eval_subset(chip, &prev_desc, &next_desc, &subset))
+      return false;
+   if ((different_area || cs->multiple_render_areas) &&
+       !hk_can_continue_area(cmd, cs, render, next, different_area))
       return false;
 
    const struct hk_fs2cs_pending *fs2cs = &cmd->state.fs2cs;
@@ -8906,6 +8967,15 @@ hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
 
    m->valid = false;
 
+   /* Reject incompatible rectangles before resolving unused attachments
+    * and checking the stream. Unbinding can only remove the required view. */
+   const bool different_area =
+      memcmp(&prev->area, &info->renderArea, sizeof(prev->area)) != 0;
+   if (different_area && !hk_may_change_area(dev->dev.chip, prev, info)) {
+      hk_frame_anatomy_note(dev, "pass-merge end: geometry");
+      return false;
+   }
+
    struct hk_pass_merge_accessed accessed;
    info = hk_pass_merge_accessed_info(
       info, hk_m5_pass_merge_allow_color_unbind(cmd), &accessed);
@@ -8956,11 +9026,15 @@ hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
 retry_eval:
    if (!why) {
       hk_m5_pass_desc_from_render(&prev_desc, prev);
+      prev_desc.multiple_areas = cs->multiple_render_areas;
       prev_desc.descriptor_reachable =
          m->att_descriptor_reachable || cs->m5_att_descriptor_reachable;
       hk_m5_pass_desc_from_info(&next_desc, info);
       why = hk_pass_merge_eval_subset_ex(dev->dev.chip, &prev_desc, &next_desc,
                                          allow_upgrade, &subset);
+      if (!why && (different_area || cs->multiple_render_areas) &&
+          !hk_can_continue_area(cmd, cs, prev, info, different_area))
+         why = "area hazard";
       slot = subset.slot;
       if (why && !slot && !strcmp(why, "geometry")) {
          hk_frame_anatomy_note(
@@ -9776,6 +9850,23 @@ retry_eval:
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
    hk_copy_rendering_state(render, prev);
+   if (different_area) {
+      /* Keep the API rectangle and scissor state specific to this instance.
+       * Only the limit on which tiles the hardware visits spans both. No
+       * empty tiles are processed, and each touched tile loads its contents. */
+      render->area = info->renderArea;
+      cs->area_x1 = MAX2(cs->area_x1,
+                         render->area.offset.x + render->area.extent.width);
+      cs->area_y1 = MAX2(cs->area_y1,
+                         render->area.offset.y + render->area.extent.height);
+      cs->multiple_render_areas = true;
+      cs->intra_pack_has_first = false;
+      BITSET_SET(cmd->vk.dynamic_graphics_state.dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+      if (cmd->render_pack.head_stream == cs) {
+         cmd->render_pack.head = false;
+         cmd->render_pack.head_why = "multiple render areas";
+      }
+   }
    render->lazy_clears.count = 0;
    render->lazy_clear_pass_cs = NULL;
    render->carried_z_store.cs = NULL;
@@ -10769,6 +10860,11 @@ retry_eval:
    }
 
    hk_sync_merge_rendering(cmd, cs);
+   if (different_area) {
+      const struct hk_attachment *att = &render->color_att[0];
+      hk_note_render_footprint(cmd, att->iview, VK_IMAGE_ASPECT_COLOR_BIT,
+                               att->layout, render->area, 1, false, true);
+   }
    if (superset_waited_prior_rec)
       hk_sync_restore_usc_inval(cmd, cs);
    if (color_added || subset.added_color_mask || depth_added || stencil_added) {
@@ -14752,6 +14848,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    bool continuable = !refusal;
    const char *rpack_refusal =
       !cs                            ? "no stream"
+      : cs->multiple_render_areas     ? "multiple render areas"
       : cmd->state.oq_pending_render ? "occlusion query"
       : cs->stats.cmds == 0          ? "no draws"
       : cs->timestamp.start.handle   ? "start timestamp"

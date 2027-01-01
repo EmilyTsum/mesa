@@ -4829,6 +4829,8 @@ struct hk_cs {
     * passes or meta compute_attachments list overflow). Application compute
     * dispatches leave this false and are checked via sync_events/reach. */
    bool dead_clear_cdm_unknown;
+   /* A single STORE must preserve the writes of several render areas. */
+   bool multiple_render_areas;
    /* Non-NULL when this standalone/coalesced zero-draw clear VDM is eligible
     * for submit-time stripping if every plane it stores is wholly overwritten
     * before being read. Owned by cmd->cclear.dead_clears. */
@@ -5354,7 +5356,7 @@ struct hk_cs {
    } preamble_hoist[4];
    uint8_t preamble_hoist_next;
 
-   /* Bottom-right corner of the render area, or 0 where it is not known (a
+   /* Maximum bottom-right corner of the render areas, or 0 where it is not known (a
     * secondary command buffer continuing a render pass). Tiles past it hold
     * nothing the render may change, so the render need not visit them. */
    uint32_t area_x1, area_y1;

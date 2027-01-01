@@ -19,6 +19,52 @@ static unsigned checks;
 int
 main(void)
 {
+   /* Offset UI rectangles sharing one view. The next instance can only
+    * keep a mixed-area stream when it preserves all the earlier stores. */
+   {
+      const struct hk_pass_merge_att_desc att = {
+         .iview = &checks, .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE, .samples = 1,
+      };
+      struct hk_pass_merge_pass_desc a = {
+         .area = {{4, 8}, {24, 16}}, .layer_count = 1, .color_count = 1,
+         .samples = 1, .width = 128, .height = 128, .color = {att},
+      };
+      struct hk_pass_merge_pass_desc b = a;
+      b.area = (VkRect2D){{37, 41}, {19, 17}};
+      struct hk_pass_merge_subset_result res;
+#define ACCEPTS() (hk_pass_merge_eval_subset(AGX_CHIP_G16G, &a, &b, &res) == NULL)
+      CHECK(ACCEPTS());
+      CHECK(res.active_color_mask == 1 && !res.color_eot_changed);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17S, &a, &b, &res) != NULL);
+      b.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      CHECK(!ACCEPTS());
+      b.color[0] = att;
+      b.color[0].aliasable = true;
+      CHECK(!ACCEPTS());
+      b.color[0] = att;
+      b.color[0].iview = &a;
+      CHECK(!ACCEPTS());
+      b.color[0] = att;
+      b.depth = att;
+      CHECK(!ACCEPTS());
+      b.depth = (struct hk_pass_merge_att_desc){0};
+      b.color[0].layout = VK_IMAGE_LAYOUT_GENERAL;
+      CHECK(!ACCEPTS());
+      b.color[0] = att;
+      b.color[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
+      CHECK(!ACCEPTS());
+      b = a;
+      a.multiple_areas = true;
+      CHECK(ACCEPTS());
+      b.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(!ACCEPTS());
+      a.multiple_areas = false;
+      CHECK(ACCEPTS());
+#undef ACCEPTS
+   }
+
    static const unsigned sample_counts[] = {0, 1, 2, 4, 8, 16};
    static const unsigned sample_sizes[] = {0, 4, 8, 12, 16, 32, 64};
 
