@@ -818,11 +818,16 @@ check_rt_binary_load_and_api_null_guards(void)
     * request changes the success code only, never a failure. */
    VkDeferredOperationKHR op;
    CHECK(vk_common_CreateDeferredOperationKHR(device, &alloc, &op) == VK_SUCCESS);
+   CHECK(hk_device_entrypoints.GetDeferredOperationMaxConcurrencyKHR ==
+         hk_GetDeferredOperationMaxConcurrencyKHR);
+   CHECK(hk_GetDeferredOperationMaxConcurrencyKHR(device, op) == 0);
    CHECK(hk_CreateRayTracingPipelinesKHR(device, op, VK_NULL_HANDLE, 1, &ci,
                                          &alloc, &pipe) ==
          VK_OPERATION_NOT_DEFERRED_KHR);
    CHECK(pipe != VK_NULL_HANDLE);
    CHECK(vk_common_GetDeferredOperationResultKHR(device, op) == VK_SUCCESS);
+   CHECK(hk_GetDeferredOperationMaxConcurrencyKHR(device, op) == 0);
+   CHECK(vk_common_DeferredOperationJoinKHR(device, op) == VK_SUCCESS);
    destroy(pipe);
    VkRayTracingPipelineCreateInfoKHR broken = ci;
    broken.pStages = NULL;
@@ -830,6 +835,8 @@ check_rt_binary_load_and_api_null_guards(void)
                                          &alloc, &pipe) ==
          VK_ERROR_INITIALIZATION_FAILED);
    CHECK(pipe == VK_NULL_HANDLE);
+   CHECK(hk_GetDeferredOperationMaxConcurrencyKHR(device, op) == 0);
+   CHECK(vk_common_GetDeferredOperationResultKHR(device, op) == VK_SUCCESS);
    vk_common_DestroyDeferredOperationKHR(device, op, &alloc);
 
    /* Capture a valid 1-raygen executable pipeline binary, then tamper with
