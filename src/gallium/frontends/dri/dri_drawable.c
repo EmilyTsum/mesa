@@ -36,6 +36,7 @@
 
 #include "pipe/p_screen.h"
 #include "util/format/u_format.h"
+#include "util/os_time.h"
 #include "util/u_memory.h"
 #include "util/u_inlines.h"
 
@@ -266,6 +267,9 @@ dri_destroy_drawable(struct dri_drawable *drawable)
 
    screen->base.screen->fence_reference(screen->base.screen,
          &drawable->throttle_fence, NULL);
+   if (drawable->older_throttle_fence)
+      screen->base.screen->fence_reference(screen->base.screen,
+            &drawable->older_throttle_fence, NULL);
 
    /* Notify the st manager that this drawable is no longer valid */
    st_api_destroy_drawable(&drawable->base);
@@ -622,6 +626,48 @@ notify_before_flush_cb(void* _args)
    pipe->flush_resource(pipe, args->drawable->textures[ST_ATTACHMENT_BACK_LEFT]);
 }
 
+/* If two more swaps would have fit into the preceding throttle wait,
+ * completions are likely arriving in bursts. Count only the actual wait,
+ * so CPU work and time outside SwapBuffers cannot trigger deeper queues.
+ * Compare against the application's own cadence without polling the GPU.
+ */
+static void
+dri_update_swap_throttle(struct dri_drawable *draw, int64_t start)
+{
+   int64_t end = os_time_get_nano();
+   if (!draw->pacing.last_end) {
+      draw->pacing.last_end = draw->pacing.window_start = end;
+      return;
+   }
+
+   int64_t period = end - draw->pacing.last_end;
+   draw->pacing.last_end = end;
+   draw->pacing.longest = MAX2(draw->pacing.longest, period);
+   if (period < draw->pacing.last_wait / 2)
+      draw->pacing.bursts++;
+   draw->pacing.last_wait = end - start;
+
+   /* Allow several pairs of long and short swaps before increasing
+    * depth. Keep the extra slot only while it cuts elapsed time by
+    * at least a quarter. The margin accounts for queueing latency
+    * and avoids keeping a deeper queue on timing noise alone.
+    */
+   const unsigned window = 16;
+   if (++draw->pacing.swaps == window) {
+      /* Exclude one outlier so a pause cannot inflate the baseline. */
+      int64_t elapsed = end - draw->pacing.window_start - draw->pacing.longest;
+      draw->pacing.longest = 0;
+      if (draw->pacing.baseline) {
+         if (elapsed > draw->pacing.baseline - draw->pacing.baseline / 4)
+            draw->pacing.baseline = 0;
+      } else if (draw->pacing.bursts >= window / 4) {
+         draw->pacing.baseline = elapsed;
+      }
+      draw->pacing.window_start = end;
+      draw->pacing.swaps = draw->pacing.bursts = 0;
+   }
+}
+
 /**
  * DRI2 flush extension, the flush_with_flags function.
  *
@@ -693,12 +739,34 @@ dri_flush(struct dri_context *ctx,
 
       st_context_flush(st, flush_flags, &new_fence, args.ctx ? notify_before_flush_cb : NULL, &args);
 
-      /* throttle on the previous fence */
-      if (drawable->throttle_fence) {
+      bool adaptive = (flags & __DRI2_FLUSH_UNCAPPED_WINDOW) &&
+                      screen->caps.adaptive_swap_throttle && new_fence;
+      int64_t start = adaptive ? os_time_get_nano() : 0;
+
+      /* Retire the oldest swap first. Dropping back to the normal limit
+       * must drain both slots, even when the fences belong to different
+       * contexts. Never defer a wait across a flush without a new fence.
+       */
+      if (drawable->older_throttle_fence) {
+         screen->fence_finish(screen, NULL, drawable->older_throttle_fence,
+                              OS_TIMEOUT_INFINITE);
+         screen->fence_reference(screen, &drawable->older_throttle_fence, NULL);
+      }
+
+      if (adaptive && drawable->pacing.baseline) {
+         /* Transfer the owned reference without taking another one. */
+         drawable->older_throttle_fence = drawable->throttle_fence;
+      } else if (drawable->throttle_fence) {
          screen->fence_finish(screen, NULL, drawable->throttle_fence, OS_TIMEOUT_INFINITE);
          screen->fence_reference(screen, &drawable->throttle_fence, NULL);
       }
       drawable->throttle_fence = new_fence;
+
+      if (adaptive) {
+         dri_update_swap_throttle(drawable, start);
+      } else if (drawable->pacing.last_end) {
+         memset(&drawable->pacing, 0, sizeof(drawable->pacing));
+      }
    }
    else if (flags & (__DRI2_FLUSH_DRAWABLE | __DRI2_FLUSH_CONTEXT)) {
       st_context_flush(st, flush_flags, NULL, args.ctx ? notify_before_flush_cb : NULL, &args);
