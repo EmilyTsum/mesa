@@ -644,6 +644,8 @@ struct tc_vertex_buffers {
    struct pipe_vertex_buffer slot[0]; /* more will be allocated if needed */
 };
 
+struct set;
+
 struct threaded_context {
    struct pipe_context base;
    struct pipe_context *pipe;
@@ -761,6 +763,10 @@ struct threaded_context {
    struct pipe_resource *fb_resolve;
    /* accessed by main thread; preserves info across batches */
    struct tc_renderpass_info *renderpass_info_recording;
+   /* non-buffer textures bound to graphics stages during an MSAA renderpass */
+   struct set *rp_bound_textures;
+   /* set if rp_bound_textures allocation or insertion failed (fail closed) */
+   bool rp_bound_textures_unknown;
    /* number of batch overflows in the current renderpass (main thread only) */
    unsigned renderpass_batches;
    /* internal-only: if dsa/fs are bound between render passes */

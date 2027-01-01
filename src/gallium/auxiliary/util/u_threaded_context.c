@@ -34,6 +34,7 @@
 #include "driver_trace/tr_context.h"
 #include "util/log.h"
 #include "util/perf/cpu_trace.h"
+#include "util/set.h"
 #include "util/thread_sched.h"
 #include "compiler/shader_info.h"
 
@@ -353,6 +354,9 @@ tc_batch_increment_renderpass_info(struct threaded_context *tc, unsigned batch_i
       }
    } else {
       tc->renderpass_batches = 0;
+      if (tc->rp_bound_textures && tc->rp_bound_textures->entries)
+         _mesa_set_clear(tc->rp_bound_textures, NULL);
+      tc->rp_bound_textures_unknown = !tc->rp_bound_textures;
       /* selectively copy: only the CSO metadata is copied, and a new framebuffer state will be added later */
       tc_info[batch->renderpass_info_idx].info.data = 0;
       tc_info[batch->renderpass_info_idx].ended_before_batch = false;
@@ -396,7 +400,7 @@ tc_check_fb_access(struct threaded_context *tc, struct pipe_resource *src, struc
 {
    bool fb_access = false;
 
-   if (tc->renderpass_info_recording->ended)
+   if (tc->renderpass_info_recording->ended && !tc->in_renderpass)
       return false;
 
    for (unsigned i = 0; i < tc->nr_cbufs; i++) {
@@ -404,11 +408,13 @@ tc_check_fb_access(struct threaded_context *tc, struct pipe_resource *src, struc
    }
    fb_access |= tc->fb_resources[PIPE_MAX_COLOR_BUFS] && (tc->fb_resources[PIPE_MAX_COLOR_BUFS] == src || tc->fb_resources[PIPE_MAX_COLOR_BUFS] == dst);
    fb_access |= tc->fb_resolve && (tc->fb_resolve == src || tc->fb_resolve == dst);
-   if (fb_access && !tc->renderpass_info_recording->ended) {
+   if (fb_access) {
       tc->in_renderpass = false;
-      tc->renderpass_info_recording->ended = true;
-      tc_signal_renderpass_info_ready(tc);
-      return true;
+      if (!tc->renderpass_info_recording->ended) {
+         tc->renderpass_info_recording->ended = true;
+         tc_signal_renderpass_info_ready(tc);
+         return true;
+      }
    }
    return false;
 }
@@ -889,6 +895,9 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
          for (unsigned i = 0; i < ARRAY_SIZE(tc->renderpass_info_recording->resolve); i++)
             pipe_resource_reference(&tc->renderpass_info_recording->resolve[i], NULL);
       }
+      if (tc->rp_bound_textures && tc->rp_bound_textures->entries)
+         _mesa_set_clear(tc->rp_bound_textures, NULL);
+      tc->rp_bound_textures_unknown = !tc->rp_bound_textures;
       tc->renderpass_info_recording->ended = false;
       /* the batch has executed, so a reused info must not match calls recorded after this */
       tc_batch_rp_info(tc->renderpass_info_recording)->end_call = NULL;
@@ -1789,6 +1798,9 @@ tc_set_framebuffer_state(struct pipe_context *_pipe,
           */
          tc->batch_slots[tc->next].renderpass_info_idx = 0;
          tc->renderpass_info_recording->has_resolve = false;
+         if (tc->rp_bound_textures && tc->rp_bound_textures->entries)
+            _mesa_set_clear(tc->rp_bound_textures, NULL);
+         tc->rp_bound_textures_unknown = !tc->rp_bound_textures;
          tc_parse_pending_rp_info(tc);
       }
       assert(!tc->renderpass_info_recording->resolve[0] &&
@@ -2151,8 +2163,16 @@ tc_set_sampler_views(struct pipe_context *_pipe,
             if (views[i]->target == PIPE_BUFFER)
                tc_bind_buffer(&tc->sampler_buffers[shader][start + i], next,
                               views[i]->texture);
-            else
+            else {
                tc_set_resource_batch_usage(tc, views[i]->texture);
+               if (tc->options.parse_renderpass_info && tc->in_renderpass &&
+                   shader != MESA_SHADER_COMPUTE && tc_fb_has_msaa(tc)) {
+                  if (!tc->rp_bound_textures ||
+                      (!tc->rp_bound_textures_unknown &&
+                       !_mesa_set_add(tc->rp_bound_textures, views[i]->texture)))
+                     tc->rp_bound_textures_unknown = true;
+               }
+            }
          } else {
             tc_unbind_buffer(&tc->sampler_buffers[shader][start + i]);
          }
@@ -2298,6 +2318,13 @@ tc_set_shader_images(struct pipe_context *_pipe,
                }
             } else {
                tc_set_resource_batch_usage(tc, resource);
+               if (tc->options.parse_renderpass_info && tc->in_renderpass &&
+                   shader != MESA_SHADER_COMPUTE && tc_fb_has_msaa(tc)) {
+                  if (!tc->rp_bound_textures ||
+                      (!tc->rp_bound_textures_unknown &&
+                       !_mesa_set_add(tc->rp_bound_textures, resource)))
+                     tc->rp_bound_textures_unknown = true;
+               }
             }
          } else {
             tc_unbind_buffer(&tc->image_buffers[shader][start + i]);
@@ -5319,6 +5346,18 @@ tc_blit_enqueue(struct threaded_context *tc, const struct pipe_blit_info *info)
    return blit;
 }
 
+static bool
+tc_resolve_geometry_matches(const struct tc_renderpass_info *info,
+                            const struct pipe_box *box)
+{
+   return info->resolve_geometry.x == box->x &&
+          info->resolve_geometry.y == box->y &&
+          info->resolve_geometry.z == box->z &&
+          info->resolve_geometry.width == box->width &&
+          info->resolve_geometry.height == box->height &&
+          info->resolve_geometry.depth == box->depth;
+}
+
 static void
 tc_blit(struct pipe_context *_pipe, const struct pipe_blit_info *info)
 {
@@ -5367,7 +5406,12 @@ tc_blit(struct pipe_context *_pipe, const struct pipe_blit_info *info)
    struct pipe_resource *src = !is_depth ? tc->fb_resources[0] : tc->fb_resources[PIPE_MAX_COLOR_BUFS];
    bool is_resolve = false;
    bool ended = tc->renderpass_info_recording->ended;
-   if (tc->fb_resolve == info->dst.resource) {
+   bool can_merge_resolve = !tc->renderpass_info_recording->has_resolve ||
+                            tc_resolve_geometry_matches(tc->renderpass_info_recording, &info->src.box);
+   bool dst_bound_in_rp = !tc->rp_bound_textures || tc->rp_bound_textures_unknown ||
+                          (tc->rp_bound_textures->entries &&
+                           _mesa_set_search(tc->rp_bound_textures, info->dst.resource) != NULL);
+   if (can_merge_resolve && !dst_bound_in_rp && tc->fb_resolve == info->dst.resource) {
 #if TC_DEBUG >= 3
       tc_printf("WSI RESOLVE MERGE");
 #endif
@@ -5375,7 +5419,8 @@ tc_blit(struct pipe_context *_pipe, const struct pipe_blit_info *info)
       tc->renderpass_info_recording->has_resolve = true;
       tc->renderpass_info_recording->ended = true;
       is_resolve = true;
-   } else if (src == info->src.resource && (is_depth || !tc->fb_resolve) &&
+   } else if (can_merge_resolve && !dst_bound_in_rp &&
+              src == info->src.resource && (is_depth || !tc->fb_resolve) &&
               (!tc->renderpass_info_recording->resolve[is_depth] ||
                tc->renderpass_info_recording->resolve[is_depth] == info->dst.resource)) {
 #if TC_DEBUG >= 3
@@ -5384,11 +5429,21 @@ tc_blit(struct pipe_context *_pipe, const struct pipe_blit_info *info)
       /* only optimizing out one depth and one color resolve: a resolve into
        * any other target is a normal blit
        */
+      bool first_for_aspect = !tc->renderpass_info_recording->resolve[is_depth];
       pipe_resource_reference(&tc->renderpass_info_recording->resolve[is_depth], info->dst.resource);
       tc_set_resource_batch_usage(tc, info->dst.resource);
       if (tc->renderpass_info_recording->has_resolve) {
          assert(tc->renderpass_info_recording->ended);
-         /* driver will already expect a rp-terminating resolve, don't send a second one */
+         /* If this is the first resolve for the other aspect (e.g., depth
+          * after color), still enqueue the blit so drivers that reject the
+          * inline resolve still execute it; drivers that resolved both inline
+          * can skip it. Identical repeat resolves for the same aspect remain
+          * dropped.
+          */
+         if (first_for_aspect) {
+            struct tc_blit_call *blit = tc_blit_enqueue(tc, info);
+            blit->base.call_id = TC_CALL_resolve;
+         }
          return;
       }
       tc->renderpass_info_recording->has_resolve = true;
@@ -5532,9 +5587,10 @@ tc_invalidate_resource(struct pipe_context *_pipe,
    struct tc_renderpass_info *info = tc_get_renderpass_info(tc);
    /* A non-inline framebuffer access already consumed the attachment.
     * Invalidating it afterwards must not discard the earlier pass's stores.
-    * Inline resolves can still discard their multisample source.
+    * Inline resolves can still discard their multisample source unless a later
+    * non-inline access cleared in_renderpass.
     */
-   if (info && (!info->ended || info->has_resolve)) {
+   if (info && (!info->ended || (info->has_resolve && tc->in_renderpass))) {
       if (tc->fb_resources[PIPE_MAX_COLOR_BUFS] == resource) {
          info->zsbuf_invalidate = true;
          tc->seen_fb_state = true;
@@ -6198,6 +6254,11 @@ tc_destroy(struct pipe_context *_pipe)
 
       for (unsigned i = 0; i < TC_MAX_BATCHES; i++) {
          util_queue_fence_destroy(&tc->batch_slots[i].fence);
+         util_dynarray_foreach(&tc->batch_slots[i].renderpass_infos,
+                               struct tc_batch_rp_info, info) {
+            for (unsigned j = 0; j < ARRAY_SIZE(info->info.resolve); j++)
+               pipe_resource_reference(&info->info.resolve[j], NULL);
+         }
          util_dynarray_fini(&tc->batch_slots[i].renderpass_infos);
          assert(!tc->batch_slots[i].token);
       }
@@ -6216,6 +6277,9 @@ tc_destroy(struct pipe_context *_pipe)
    for (unsigned i = 0; i < ARRAY_SIZE(tc->fb_resources); i++)
       pipe_resource_reference(&tc->fb_resources[i], NULL);
    pipe_resource_reference(&tc->fb_resolve, NULL);
+
+   if (tc->rp_bound_textures)
+      _mesa_set_destroy(tc->rp_bound_textures, NULL);
 
    FREE_CL(tc);
 }
@@ -6337,6 +6401,11 @@ threaded_context_create(struct pipe_context *pipe,
       goto fail;
 
    tc->last_completed = -1;
+   if (tc->options.parse_renderpass_info) {
+      tc->rp_bound_textures = _mesa_pointer_set_create(NULL);
+      if (!tc->rp_bound_textures)
+         tc->rp_bound_textures_unknown = true;
+   }
    for (unsigned i = 0; i < TC_MAX_BATCHES; i++) {
 #if !defined(NDEBUG) && TC_DEBUG >= 1
       tc->batch_slots[i].sentinel = TC_SENTINEL;
