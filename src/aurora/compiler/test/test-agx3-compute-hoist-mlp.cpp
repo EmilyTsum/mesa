@@ -44,6 +44,14 @@ TEST(Agx3ComputeHoistMlp, ProtectsSingleTierCollapseRejectsMultiTierAndSmallDrop
    EXPECT_TRUE(
       agx3_compute_unhoist_collapses_loop_mlp(&fa_hoisted, &fa_unhoisted));
 
+   /* Positive 2b (q4_0 n=4 remat-unhoist shape): 160g (640 thr) -> 144g
+    * (704 thr, +10.0%) collapsing loop_mem_overlaps 763 -> 329 (2.32x) and
+    * issue_dist 6856 -> 1736 (3.95x). */
+   struct agx_shader_info q4_hoisted = make_compute_info(160, 168, 763, 6856);
+   struct agx_shader_info q4_unhoisted = make_compute_info(144, 168, 329, 1736);
+   EXPECT_TRUE(
+      agx3_compute_unhoist_collapses_loop_mlp(&q4_hoisted, &q4_unhoisted));
+
    /* Positive 3: exact threshold boundary (ldl=64, lm_ovl=512 -> 256,
     * lm_dist=3000 -> 1000, 384 -> 448 thr). */
    struct agx_shader_info edge_hoisted = make_compute_info(248, 64, 512, 3000);

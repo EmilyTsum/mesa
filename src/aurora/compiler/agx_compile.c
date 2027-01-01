@@ -40592,9 +40592,13 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
               (trials[i].pressure_first || trials[i].unhoist)) ||
             agx3b_compute_occ_preserves_sample_overlap(out, &info);
 
+         const bool compute_unhoist_mlp_ok =
+            !((m5_main || g18g_main) && m5_compute && trials[i].unhoist &&
+              agx3_compute_unhoist_collapses_loop_mlp(out, &info));
+
          const bool accepted =
             ok && fits && ssbo_loads_ok && vertex_remat_ok &&
-            agx3b_sample_overlap_ok &&
+            agx3b_sample_overlap_ok && compute_unhoist_mlp_ok &&
             (!trials[i].cliff_rescue ||
              agx3b_cliff_unhoist_better(out, &info)) &&
             (!trials[i].gfx_split_remat ||
