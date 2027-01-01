@@ -30744,6 +30744,16 @@ agx_nir_lower_indexed_temps(nir_shader *nir, bool scratch_words)
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    }
 
+   /* Promote loop-invariant indirect local array accesses into scalar/vector
+    * temps before scratch or if-else csel-tree lowering. */
+   bool loop_prom_progress = false;
+   NIR_PASS(loop_prom_progress, nir, agx_nir_opt_promote_loop_temp_deref);
+   if (loop_prom_progress) {
+      progress = true;
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Lower large arrays to scratch and small arrays to csel */
    NIR_PASS(progress, nir, nir_lower_vars_to_scratch,
             AGX_SCRATCH_ARRAY_THRESHOLD_B, glsl_get_natural_size_align_bytes,
@@ -40582,9 +40592,13 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
               (trials[i].pressure_first || trials[i].unhoist)) ||
             agx3b_compute_occ_preserves_sample_overlap(out, &info);
 
+         const bool compute_unhoist_mlp_ok =
+            !((m5_main || g18g_main) && m5_compute && trials[i].unhoist &&
+              agx3_compute_unhoist_collapses_loop_mlp(out, &info));
+
          const bool accepted =
             ok && fits && ssbo_loads_ok && vertex_remat_ok &&
-            agx3b_sample_overlap_ok &&
+            agx3b_sample_overlap_ok && compute_unhoist_mlp_ok &&
             (!trials[i].cliff_rescue ||
              agx3b_cliff_unhoist_better(out, &info)) &&
             (!trials[i].gfx_split_remat ||
