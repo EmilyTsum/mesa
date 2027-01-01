@@ -731,4 +731,196 @@ TEST(AGX3CFirstPassLegalize, EndToEndMediumpFragmentCompile)
    }
 }
 
+static unsigned
+count_opcode(const agx_context *ctx, enum agx_opcode op)
+{
+   unsigned n = 0;
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == op)
+         ++n;
+   }
+   return n;
+}
+
+TEST(AGX3CFirstPassLegalize, G18GNativeHalfComparandFcmpsel)
+{
+   const agx3c_target g18g = {"G18G", AGX_CHIP_G18G, true};
+
+   /* Verify that all non-saturated untied 16-bit FCMPSEL forms keep native
+    * f16 comparands on G18G without inserting f16->f32 FADD widening:
+    *   0: h0 < h1 ? h2 : h3 (reg/reg)
+    *   1: |h0| < -h1 ? h2 : h3 (reg/reg with abs/neg modifiers)
+    *   2: |h0| == u0h ? u1h : h0 (packed FP8 E4M3 decode shape)
+    *   3: h0 > h1 ? h0 : #0 (zero-half choice)
+    *   4: h0 < h1 ? #1 : #0 (boolean 0/1 choice)
+    *   5: h0 < #0.0 ? h2 : h3 (half vs immediate zero)
+    */
+   for (unsigned shape = 0; shape < 6; ++shape) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index h3 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index u0 = agx_uniform(0, AGX_SIZE_16);
+      agx_index u1 = agx_uniform(1, AGX_SIZE_16);
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+
+      agx_instr *sel = NULL;
+      switch (shape) {
+      case 0:
+         sel = agx_fcmpsel_to(b, dst, h0, h1, h2, h3, AGX_FCOND_LT);
+         break;
+      case 1:
+         sel = agx_fcmpsel_to(b, dst, agx_abs(h0), agx_neg(h1), h2, h3,
+                              AGX_FCOND_LT);
+         break;
+      case 2:
+         sel = agx_fcmpsel_to(b, dst, agx_abs(h0), u0, u1, h0, AGX_FCOND_EQ);
+         break;
+      case 3:
+         sel = agx_fcmpsel_to(b, dst, h0, h1, h0, agx_immediate(0),
+                              AGX_FCOND_GT);
+         break;
+      case 4:
+         sel = agx_fcmpsel_to(b, dst, h0, h1, agx_immediate(1),
+                              agx_immediate(0), AGX_FCOND_LT);
+         break;
+      case 5:
+         sel = agx_fcmpsel_to(b, dst, h0, agx_immediate(0), h2, h3,
+                              AGX_FCOND_LT);
+         break;
+      }
+
+      agx_unit_test(b, dst);
+      agx_stop(b);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 0u)
+         << "shape=" << shape;
+      EXPECT_EQ(sel->src[0].size, AGX_SIZE_16) << "shape=" << shape;
+      if (shape != 5) {
+         EXPECT_EQ(sel->src[1].size, AGX_SIZE_16) << "shape=" << shape;
+      }
+
+      EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << "shape=" << shape;
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3CFirstPassLegalize, G18GHalfComparandFcmpselControls)
+{
+   const agx3c_target g18g = {"G18G", AGX_CHIP_G18G, true};
+   const agx3c_target m5 = {"M5", AGX_CHIP_G17C, false};
+
+   /* 1. Compact-constants compacts exact f16 32-bit constants for non-saturated
+    * 16-bit FCMPSEL on G18G, but keeps them 32-bit when saturated. */
+   for (bool saturate : {false, true}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_builder *b = make_agx3c_builder(mem, &key, g18g);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index h3 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index one = agx_mov_imm(b, 32, 0x3f800000u /* 1.0f */);
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *sel = agx_fcmpsel_to(b, dst, h0, one, h2, h3, AGX_FCOND_LT);
+      sel->saturate = saturate;
+      agx_unit_test(b, dst);
+      agx_stop(b);
+
+      agx_opt_compact_constants(b->shader);
+      EXPECT_EQ(sel->src[1].size, saturate ? AGX_SIZE_32 : AGX_SIZE_16)
+         << "saturate=" << saturate;
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_uniform_sources(b->shader);
+
+      if (saturate) {
+         EXPECT_GT(count_opcode(b->shader, AGX_OPCODE_FADD), 0u);
+      } else {
+         EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_FADD), 0u);
+         EXPECT_TRUE(legalize_ra_and_pack(b->shader));
+      }
+      ralloc_free(mem);
+   }
+
+   /* 2. Negative control: non-3D AGX3C (G17C / M5) retains existing widening
+    * behavior on untied 16-bit FCMPSEL and packs cleanly. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key;
+      agx_builder *b = make_agx3c_builder(mem, &key, m5);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h2 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index h3 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fcmpsel_to(b, dst, agx_abs(h0), h1, h2, h3, AGX_FCOND_EQ);
+      agx_unit_test(b, dst);
+      agx_stop(b);
+
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_agx3c_unsupported_operands(b->shader);
+      agx_materialize_agx3_alu_constants(b->shader);
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_GE(count_opcode(b->shader, AGX_OPCODE_FADD), 2u);
+      EXPECT_TRUE(legalize_ra_and_pack(b->shader));
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3CFirstPassLegalize, G18GPackedFp8DecodeNoWidening)
+{
+   unsigned g18g_size = 0, g17c_size = 0;
+
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "packed_fp8_e4m3_decode");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *packed = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *lanes[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *byte = nir_u2u8(&b, nir_ushr_imm(&b, packed, i * 8));
+         lanes[i] = nir_f2f16(&b, nir_e4m3fn2f(&b, byte));
+      }
+      nir_store_global(&b, nir_vec(&b, lanes, 4),
+                       nir_iadd_imm(&b, addr, 16), .align_mul = 8);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << "chip=" << (int)chip;
+      EXPECT_GT(part.info.main_size, 0u) << "chip=" << (int)chip;
+      if (chip == AGX_CHIP_G18G)
+         g18g_size = part.info.main_size;
+      else if (chip == AGX_CHIP_G17C)
+         g17c_size = part.info.main_size;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* G18G skips the 4x f16->f32 FADD widenings before fseli16. */
+   EXPECT_LT(g18g_size, g17c_size);
+}
+
 } // namespace

@@ -119,7 +119,8 @@ agx_opt_compact_constants(agx_context *ctx)
               ((I->dest[0].size == AGX_SIZE_32 &&
                 (!agx3d_fcmpsel_bool32 ||
                  I->src[s ^ 1].size == AGX_SIZE_16)) ||
-               I->dest[0].size == AGX_SIZE_16)));
+               (I->dest[0].size == AGX_SIZE_16 &&
+                (I->saturate || I->fcmpsel_minifloat_select)))));
 
          if (agx_is_float_src(I, s) && !half_pair) {
             BITSET_SET(src_float, I->src[s].value);
