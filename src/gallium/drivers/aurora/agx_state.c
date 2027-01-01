@@ -16992,8 +16992,18 @@ agx_batch_init_state(struct agx_batch *batch)
          if (!batch->ctx->blitter->running)
             rsrc->rendered_to = true;
 
-         if (!ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format)) {
-            if (agx_resource_decompresses_in_place(rsrc)) {
+         const bool decompress_in_place =
+            agx_resource_decompresses_in_place(rsrc);
+         const bool rt_incompatible =
+            !ail_is_view_compatible(&rsrc->layout, batch->key.cbufs[i].format);
+         const bool rt_needs_uncompressed_pbe =
+            !rt_incompatible && decompress_in_place &&
+            util_format_linear(batch->key.cbufs[i].format) !=
+               util_format_linear(rsrc->layout.format) &&
+            !agx_surface_renderable(batch->ctx, &batch->key.cbufs[i]);
+
+         if (rt_incompatible || rt_needs_uncompressed_pbe) {
+            if (decompress_in_place) {
                if (ail_is_level_logically_compressed(&rsrc->layout, level) &&
                    !(batch->feedback & (PIPE_CLEAR_COLOR0 << i)) &&
                    !(agx_tilebuffer_spills(&batch->tilebuffer_layout) &&
