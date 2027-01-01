@@ -10554,6 +10554,7 @@ bool hk_defer_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        uint32_t range_count,
                        const VkImageSubresourceRange *ranges,
                        bool layout_hidden);
+bool hk_deferred_clear_prefers_fill(struct hk_cmd_buffer *cmd, unsigned first);
 void hk_drop_deferred_clear_vdm(struct hk_cmd_buffer *cmd,
                                 struct hk_cs *vdm_cs);
 bool hk_deferred_clear_tilebuffer_fits(const struct hk_device *dev,

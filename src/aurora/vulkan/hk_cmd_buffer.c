@@ -21915,6 +21915,34 @@ hk_unkeep_deferred_clear_vdms_masked(struct hk_cmd_buffer *cmd,
 
 #define HK_FAST_CLEAR_MIN_BYTES (100ull << 20)
 
+/* The first entry of a retained clear decides for the entire render. Keep
+ * this choice available when a smaller draw could continue the clear. */
+bool
+hk_deferred_clear_prefers_fill(struct hk_cmd_buffer *cmd, unsigned first)
+{
+   const unsigned count = cmd->state.deferred_clear_count;
+   const struct hk_cs *vdm = cmd->state.deferred_clear[first].vdm_cs;
+   assert(vdm);
+   uint64_t size_B = 0;
+   bool compressed = true;
+   for (unsigned j = 0; j < count && compressed; ++j) {
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[j];
+      if (e->vdm_cs != vdm)
+         continue;
+      const struct ail_layout *layout = &e->image->planes[0].layout;
+      compressed =
+         e->from_gfx && e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+         e->image->plane_count == 1 &&
+         hk_whole_layer_uses_fast_clear(cmd, e->image, 0, e->base_mip_level,
+                                        e->base_array_layer, 1, false);
+      size_B +=
+         (uint64_t)u_minify(e->image->vk.extent.width, e->base_mip_level) *
+         u_minify(e->image->vk.extent.height, e->base_mip_level) *
+         util_format_get_blocksize(layout->format);
+   }
+   return compressed && size_B >= HK_FAST_CLEAR_MIN_BYTES;
+}
+
 /* A compute fast clear writes metadata and a color per tile. The
  * corresponding clear-only render stores every pixel, and compute wins from
  * 100 MiB, measured on G15C. Turn the large kept clear-only renders among the
@@ -21938,24 +21966,7 @@ hk_unkeep_large_clear_vdms(struct hk_cmd_buffer *cmd, const bool *flush)
          continue;
       }
 
-      uint64_t size_B = 0;
-      bool compressed = true;
-      for (unsigned j = 0; j < count && compressed; ++j) {
-         const struct hk_deferred_clear *e = &cmd->state.deferred_clear[j];
-         if (e->vdm_cs != vdm)
-            continue;
-         const struct ail_layout *layout = &e->image->planes[0].layout;
-         compressed =
-            e->from_gfx && e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-            e->image->plane_count == 1 &&
-            hk_whole_layer_uses_fast_clear(cmd, e->image, 0, e->base_mip_level,
-                                           e->base_array_layer, 1, false);
-         size_B +=
-            (uint64_t)u_minify(e->image->vk.extent.width, e->base_mip_level) *
-            u_minify(e->image->vk.extent.height, e->base_mip_level) *
-            util_format_get_blocksize(layout->format);
-      }
-      fill[i] = compressed && size_B >= HK_FAST_CLEAR_MIN_BYTES;
+      fill[i] = hk_deferred_clear_prefers_fill(cmd, i);
    }
    hk_unkeep_deferred_clear_vdms_masked(cmd, fill);
 

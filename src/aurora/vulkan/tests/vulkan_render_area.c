@@ -403,6 +403,29 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* Non-tile-aligned draw over a full clear. Check both the boundary
+   * tiles and the empty tiles beyond the draw's bottom-right corner. */
+  const VkRect2D small = {{0, 0}, {127, 63}};
+  CHECK(vkBeginCommandBuffer(
+     cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+  BARRIER(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  pass((VkRect2D){{0, 0}, {W, H}}, area_colour(1, true), true);
+  pass(small, area_colour(2, false), false);
+  BARRIER(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  readback(img, buf, &whole);
+  for (uint32_t y = 0; y < H; y++) {
+    for (uint32_t x = 0; x < W; x++) {
+      const bool drawn = x < small.extent.width && y < small.extent.height;
+      uint32_t want = drawn ? area_colour(2, false) : area_colour(1, true);
+      if (px[y * W + x] != want && bad++ < 8)
+        fprintf(stderr, "full clear (%u, %u): %08x, expected %08x\n", x, y,
+                px[y * W + x], want);
+    }
+  }
+
   /* Cost of a small-area pass on a large attachment. */
   const uint32_t big = 8192, timed = 1000;
   VkImage big_img;
@@ -441,8 +464,9 @@ int main(int argc, char **argv) {
               .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     BARRIER(VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     pass((VkRect2D){{0, 0}, {big, big}}, area_colour(0, true), true);
-    /* Alternate the height by a row so that no pass continues the previous
-     * one: each must be its own render. Run 0 only clears, as reference. */
+    /* The large compressed clear should still use a metadata fill when
+     * followed by a small draw. Alternate heights to separate later draws.
+     * Run 0 only clears, as reference. */
     for (unsigned i = 0; run && i < timed; i++)
       pass((VkRect2D){{0, 0}, {128, 64 - (i & 1)}}, area_colour(i & 7, false),
            false);

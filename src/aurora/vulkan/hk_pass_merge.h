@@ -664,6 +664,7 @@ struct hk_pass_merge_pass_desc {
    bool descriptor_reachable;
    uint32_t width, height;
    bool multiple_areas;
+   bool owned_full_clear;
    struct hk_pass_merge_att_desc color[HK_PASS_MERGE_MAX_COLOR];
    struct hk_pass_merge_att_desc depth;
    struct hk_pass_merge_att_desc stencil;
@@ -924,7 +925,25 @@ hk_pass_merge_preserves_areas(enum agx_chip chip,
 {
    const struct hk_pass_merge_att_desc *a = &prev->color[0];
    const struct hk_pass_merge_att_desc *b = &next->color[0];
-   return agx_chip_native_agx3(chip) && !prev->whole_attachments &&
+   /* Only a still-owned clear can cover tiles outside the next draw.
+    * Never extend this exception to a third instance or a partial clear. */
+   if (prev->owned_full_clear) {
+      if (prev->multiple_areas || !prev->whole_attachments ||
+          a->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR ||
+          prev->area.offset.x || prev->area.offset.y ||
+          next->area.offset.x || next->area.offset.y ||
+          !next->area.extent.width || !next->area.extent.height ||
+          next->area.extent.width > prev->area.extent.width ||
+          next->area.extent.height > prev->area.extent.height)
+         return false;
+   } else if (prev->whole_attachments ||
+              a->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
+              (!prev->area.offset.x && !prev->area.offset.y) ||
+              (!next->area.offset.x && !next->area.offset.y)) {
+      return false;
+   }
+
+   return agx_chip_native_agx3(chip) &&
           prev->samples == 1 && prev->layer_count == 1 &&
           prev->color_count == 1 && next->color_count == 1 &&
           !prev->depth.iview && !prev->stencil.iview &&
@@ -933,13 +952,10 @@ hk_pass_merge_preserves_areas(enum agx_chip chip,
           hk_pass_merge_layout_excludes_descriptors(a->layout) &&
           !a->aliasable && !b->aliasable && !a->flags && !b->flags &&
           !a->feedback_loop && !b->feedback_loop &&
-          a->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
           b->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
           a->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
           b->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
-          !a->resolve_mode && !b->resolve_mode &&
-          (prev->area.offset.x || prev->area.offset.y) &&
-          (next->area.offset.x || next->area.offset.y);
+          !a->resolve_mode && !b->resolve_mode;
 }
 
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
