@@ -54,6 +54,35 @@ agx_low_bits_zero(nir_scalar s, uint64_t mask, unsigned depth)
       uint64_t shift = nir_scalar_as_uint(sh) & (s.def->bit_size - 1);
       return shift > 0 && (((UINT64_C(1) << shift) - 1) & mask) == mask;
    }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (!nir_scalar_is_const(sh))
+         return false;
+      unsigned shift = (unsigned)nir_scalar_as_uint(sh) & (s.def->bit_size - 1);
+      unsigned bits = util_bitcount64(mask);
+      unsigned check = MIN2(bits, s.def->bit_size - shift);
+      if (check == 0)
+         return true;
+      return agx_low_bits_zero(nir_scalar_chase_alu_src(s, 0),
+                               BITFIELD64_MASK(shift + check), depth - 1);
+   }
+   case nir_op_ubitfield_extract: {
+      nir_scalar s_off = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar s_bits = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 2));
+      if (!nir_scalar_is_const(s_off) || !nir_scalar_is_const(s_bits))
+         return false;
+      uint64_t off = nir_scalar_as_uint(s_off);
+      uint64_t w = nir_scalar_as_uint(s_bits);
+      if (w == 0)
+         return true;
+      unsigned bits = util_bitcount64(mask);
+      uint64_t check = MIN2((uint64_t)bits, w);
+      if (off >= s.def->bit_size || w > s.def->bit_size ||
+          off + w > s.def->bit_size || off + check > s.def->bit_size)
+         return false;
+      return agx_low_bits_zero(nir_scalar_chase_alu_src(s, 0),
+                               BITFIELD64_MASK(off + check), depth - 1);
+   }
    case nir_op_imadshl_agx:
    case nir_op_imsubshl_agx: {
       bool mul_zero =
@@ -76,74 +105,79 @@ agx_low_bits_zero(nir_scalar s, uint64_t mask, unsigned depth)
 
 static inline bool
 agx_src_low_bits_zero(const nir_alu_instr *instr, unsigned src,
-                      const uint8_t *swizzle, uint64_t mask)
+                      unsigned num_components, const uint8_t *swizzle,
+                      uint64_t mask)
 {
-   return agx_low_bits_zero(
-      nir_get_scalar(instr->src[src].src.ssa, swizzle[0]), mask, 6);
+   for (unsigned i = 0; i < num_components; i++) {
+      if (!agx_low_bits_zero(
+             nir_get_scalar(instr->src[src].src.ssa, swizzle[i]), mask, 6))
+         return false;
+   }
+   return true;
 }
 
 static inline bool
 agx_is_multiple_of_2(UNUSED const nir_search_state *state,
                      const nir_alu_instr *instr, unsigned src,
-                     UNUSED unsigned num_components, const uint8_t *swizzle)
+                     unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 1);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 1);
 }
 
 static inline bool
 agx_is_multiple_of_4(UNUSED const nir_search_state *state,
                      const nir_alu_instr *instr, unsigned src,
-                     UNUSED unsigned num_components, const uint8_t *swizzle)
+                     unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 3);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 3);
 }
 
 static inline bool
 agx_is_multiple_of_8(UNUSED const nir_search_state *state,
                      const nir_alu_instr *instr, unsigned src,
-                     UNUSED unsigned num_components, const uint8_t *swizzle)
+                     unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 7);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 7);
 }
 
 static inline bool
 agx_is_multiple_of_16(UNUSED const nir_search_state *state,
                       const nir_alu_instr *instr, unsigned src,
-                      UNUSED unsigned num_components, const uint8_t *swizzle)
+                      unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 15);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 15);
 }
 
 static inline bool
 agx_is_multiple_of_32(UNUSED const nir_search_state *state,
                       const nir_alu_instr *instr, unsigned src,
-                      UNUSED unsigned num_components, const uint8_t *swizzle)
+                      unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 31);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 31);
 }
 
 static inline bool
 agx_is_multiple_of_64(UNUSED const nir_search_state *state,
                       const nir_alu_instr *instr, unsigned src,
-                      UNUSED unsigned num_components, const uint8_t *swizzle)
+                      unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 63);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 63);
 }
 
 static inline bool
 agx_is_multiple_of_128(UNUSED const nir_search_state *state,
                        const nir_alu_instr *instr, unsigned src,
-                       UNUSED unsigned num_components, const uint8_t *swizzle)
+                       unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 127);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 127);
 }
 
 static inline bool
 agx_is_multiple_of_256(UNUSED const nir_search_state *state,
                        const nir_alu_instr *instr, unsigned src,
-                       UNUSED unsigned num_components, const uint8_t *swizzle)
+                       unsigned num_components, const uint8_t *swizzle)
 {
-   return agx_src_low_bits_zero(instr, src, swizzle, 255);
+   return agx_src_low_bits_zero(instr, src, num_components, swizzle, 255);
 }
 
 static inline bool
@@ -242,6 +276,8 @@ agx_extract_iand_const(nir_scalar s, nir_scalar *base_out, uint64_t *mask_out)
       return false;
    nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
    nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   if (nir_scalar_is_const(s0) && nir_scalar_is_const(s1))
+      return false;
    if (nir_scalar_is_const(s1)) {
       *base_out = s0;
       *mask_out = nir_scalar_as_uint(s1);
@@ -368,7 +404,7 @@ agx_match_imul_const32(nir_scalar s, nir_scalar *a_out, uint32_t *c_out)
 {
    s = nir_scalar_chase_movs(s);
    if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_imul ||
-       s.def->bit_size != 32 || s.def->num_components != 1)
+       s.def->bit_size != 32)
       return false;
    nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
    nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
@@ -480,4 +516,84 @@ agx_is_cancelling_imadshl32(const nir_alu_instr *instr)
    uint32_t d = (uint32_t)nir_scalar_as_uint(sd);
    unsigned shift = (unsigned)nir_scalar_as_uint(ss) & 31u;
    return (uint32_t)(c + (d << shift)) == 0u;
+}
+
+/* True when 32-bit scalar `ishl(ubitfield_extract(a, #off, #bits), #s)` has
+ * `a` provably zero in its low `off` bits, `s > 0`, `off >= s`, and
+ * `bits + s < 32`, so shifting left simply widens the extracted field down to
+ * offset `off - s` (`ubitfield_extract(a, off - s, bits + s)`). */
+static inline bool
+agx_is_aligned_ubfe_shl32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_ishl || instr->def.bit_size != 32 ||
+       instr->def.num_components != 1)
+      return false;
+   nir_scalar s_sh = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[1].src.ssa, instr->src[1].swizzle[0]));
+   if (!nir_scalar_is_const(s_sh))
+      return false;
+   unsigned k = (unsigned)nir_scalar_as_uint(s_sh) & 31u;
+   if (k == 0)
+      return false;
+
+   nir_scalar inner = nir_scalar_chase_movs(
+      nir_get_scalar(instr->src[0].src.ssa, instr->src[0].swizzle[0]));
+   if (!nir_scalar_is_alu(inner) ||
+       nir_scalar_alu_op(inner) != nir_op_ubitfield_extract ||
+       inner.def->bit_size != 32 || inner.def->num_components != 1)
+      return false;
+
+   nir_scalar s_off =
+      nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+   nir_scalar s_bits =
+      nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 2));
+   if (!nir_scalar_is_const(s_off) || !nir_scalar_is_const(s_bits))
+      return false;
+
+   uint64_t off = nir_scalar_as_uint(s_off);
+   uint64_t bits = nir_scalar_as_uint(s_bits);
+   if (off < k || off >= 32u || bits == 0 || off + bits > 32u ||
+       bits + k >= 32u)
+      return false;
+
+   return agx_low_bits_zero(nir_scalar_chase_alu_src(inner, 0),
+                            BITFIELD64_MASK(off), 6);
+}
+
+/* True when 32-bit scalar `iand(iadd(a, #c), #m)` adds a constant `c` whose
+ * active low bits are provably zero in `a` (so `a + c == a | c` with no carry)
+ * and disjoint from mask `m` (`(c & m) == 0`), so `(a + c) & m == a & m`. */
+static inline bool
+agx_is_no_carry_iadd_iand32(const nir_alu_instr *instr)
+{
+   if (instr->op != nir_op_iand || instr->def.bit_size != 32 ||
+       instr->def.num_components != 1)
+      return false;
+
+   for (unsigned side = 0; side < 2; side++) {
+      nir_scalar sm = nir_scalar_chase_movs(
+         nir_get_scalar(instr->src[side].src.ssa, instr->src[side].swizzle[0]));
+      nir_scalar add = nir_scalar_chase_movs(
+         nir_get_scalar(instr->src[1 - side].src.ssa,
+                        instr->src[1 - side].swizzle[0]));
+      if (!nir_scalar_is_const(sm) || !nir_scalar_is_alu(add) ||
+          nir_scalar_alu_op(add) != nir_op_iadd)
+         continue;
+
+      uint32_t m = (uint32_t)nir_scalar_as_uint(sm);
+      for (unsigned k = 0; k < 2; k++) {
+         nir_scalar sc = nir_scalar_chase_movs(nir_scalar_chase_alu_src(add, k));
+         nir_scalar a =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(add, 1 - k));
+         if (!nir_scalar_is_const(sc) || nir_scalar_is_const(a))
+            continue;
+         uint32_t c = (uint32_t)nir_scalar_as_uint(sc);
+         if (c == 0 || c >= (1u << 31) || (c & m) != 0)
+            continue;
+         unsigned top = 32u - (unsigned)__builtin_clz(c);
+         if (agx_low_bits_zero(a, BITFIELD64_MASK(top), 6))
+            return true;
+      }
+   }
+   return false;
 }
