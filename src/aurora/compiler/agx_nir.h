@@ -438,6 +438,7 @@ bool agx_nir_needs_texture_crawl(struct nir_instr *instr);
 #define AGX_SCRATCH_ARRAY_THRESHOLD_B 256
 
 bool agx_nir_opt_readonly_array_copies(struct nir_shader *nir);
+bool agx_nir_opt_promote_loop_temp_deref(struct nir_shader *nir);
 
 /* The step of agx_preprocess_nir() that does so, for passes that add such
  * arrays after it: the backend cannot take a variable with an indirect index.

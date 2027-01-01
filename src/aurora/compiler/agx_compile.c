@@ -30744,6 +30744,16 @@ agx_nir_lower_indexed_temps(nir_shader *nir, bool scratch_words)
       NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    }
 
+   /* Promote loop-invariant indirect local array accesses into scalar/vector
+    * temps before scratch or if-else csel-tree lowering. */
+   bool loop_prom_progress = false;
+   NIR_PASS(loop_prom_progress, nir, agx_nir_opt_promote_loop_temp_deref);
+   if (loop_prom_progress) {
+      progress = true;
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Lower large arrays to scratch and small arrays to csel */
    NIR_PASS(progress, nir, nir_lower_vars_to_scratch,
             AGX_SCRATCH_ARRAY_THRESHOLD_B, glsl_get_natural_size_align_bytes,
