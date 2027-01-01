@@ -271,7 +271,10 @@ struct hk_shader_info {
          /* G17P: the shader may leave pixels unwritten: it discards, demotes
           * or writes the sample mask. */
          bool may_kill;
-         bool m5_inline_sample_shading;
+         /* AGX3B/M5: per-sample colour exports exceed the split register file;
+          * the main shader and epilog are compiled and unrolled as one
+          * program. */
+         bool inline_sample_shading;
          /* G17P: the main part applies alpha-to-coverage in the coverage
           * update that tests (agx_fs_epilog_key::a2c_in_main). */
          bool a2c_in_main;

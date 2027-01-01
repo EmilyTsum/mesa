@@ -608,6 +608,10 @@ struct agx_fs_epilog_key {
     * (preventing HSR from culling overlapping side-effecting fragments while
     * allowing triangle merging) and close the pixel transaction cleanly. */
    bool attachmentless_sidefx;
+   /* Leave demote_samples unlowered when defer_monolithic_msaa is set so an
+    * inline sample-shading caller can unroll main and epilog together and
+    * emit a single testing coverage update after unrolling. */
+   bool defer_sample_mask;
    unsigned viewport_cut_root_B;
 };
 
