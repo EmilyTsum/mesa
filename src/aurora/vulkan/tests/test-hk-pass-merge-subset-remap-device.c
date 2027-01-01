@@ -297,7 +297,8 @@ make_view(VkImage img, VkFormat fmt, VkImageAspectFlags aspect)
 static VkPipeline
 make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
                      VkShaderModule fs_mod, uint32_t color_count,
-                     bool has_stencil, VkPipelineCreateFlags flags)
+                     bool has_stencil, VkPipelineCreateFlags flags,
+                     bool atlas)
 {
    VkFormat fmts[8];
    VkPipelineColorBlendAttachmentState blends[8] = {0};
@@ -313,8 +314,8 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = color_count,
       .pColorAttachmentFormats = fmts,
-      .depthAttachmentFormat = color_count == 1 ? VK_FORMAT_UNDEFINED
-                                                : VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .depthAttachmentFormat = atlas ? VK_FORMAT_UNDEFINED
+                                     : VK_FORMAT_D32_SFLOAT_S8_UINT,
       .stencilAttachmentFormat =
          has_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED,
    };
@@ -361,7 +362,7 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
    };
    VkPipelineDepthStencilStateCreateInfo ds = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable = color_count != 1,
+      .depthTestEnable = !atlas,
       .depthWriteEnable = VK_FALSE,
       .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
       .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
@@ -404,7 +405,7 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
       .pVertexInputState = &vi,
       .pInputAssemblyState = &ia,
       .pViewportState = &vps,
-      .pDynamicState = color_count == 1 ? &dynamic : NULL,
+      .pDynamicState = atlas ? &dynamic : NULL,
       .pRasterizationState = &rs,
       .pMultisampleState = &ms,
       .pDepthStencilState = &ds,
@@ -422,7 +423,7 @@ make_dyn_pipeline(VkPipelineLayout layout, VkShaderModule vs_mod,
                   VkShaderModule fs_mod, uint32_t color_count, bool has_stencil)
 {
    return make_dyn_pipeline_ex(layout, vs_mod, fs_mod, color_count, has_stencil,
-                               0);
+                               0, false);
 }
 
 static void
@@ -781,7 +782,8 @@ main(void)
    VkCommandPool pool = VK_NULL_HANDLE;
    CHECK(PROC(CreateCommandPool)(device, &cp_ci, NULL, &pool) == VK_SUCCESS);
 
-   VkPipeline atlas = make_dyn_pipeline(layout_empty, vs_mod, fs2_mod, 1, false);
+   VkPipeline atlas =
+      make_dyn_pipeline_ex(layout_empty, vs_mod, fs2_mod, 1, false, 0, true);
    /* One atlas, four LOAD/STORE scopes. Keep the first area's far edge
     * and the next area's bottom edge when reopening the stream. */
    for (unsigned hazard = 0; agx_chip_native_agx3(hk_dev->dev.chip) && hazard < 2;
@@ -1647,7 +1649,7 @@ main(void)
             VK_SUCCESS);
       VkPipeline pipe_db_samp = make_dyn_pipeline_ex(
          layout_db, vs_mod, fsl_mod, 2, false,
-         VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT);
+         VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, false);
 
       VkCommandBuffer vk_cmd = alloc_and_begin(pool);
       VkDescriptorBufferBindingInfoEXT dbbi = {
