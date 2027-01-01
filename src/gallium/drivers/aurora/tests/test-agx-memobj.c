@@ -224,65 +224,56 @@ static void
 check_content_preservation_and_compression(struct pipe_screen *screen)
 {
    const struct agx_device *dev = agx_device(screen);
-   const bool is_agx3 = agx_gallium_descriptor_generation_is_agx3(
-      agx_chip_descriptor_generation(dev->chip));
 
-   /* 256x256 RGBA8 is large enough to trigger compression where allowed. */
-   struct pipe_resource templ = {
-      .target = PIPE_TEXTURE_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
-      .width0 = 256,
-      .height0 = 256,
-      .depth0 = 1,
-      .array_size = 1,
-      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   /* Verify that across all generations (AGX2 and AGX3), opaque-fd imports
+    * always select uncompressed GPU_TILED regardless of dimensions, mipmaps,
+    * or surplus BO size (matching Borealis hk_can_compress_create_info()).
+    */
+   static const struct {
+      unsigned w, h, last_level;
+   } cases[] = {
+      { 32, 32, 0 },
+      { 256, 256, 0 },
+      { 256, 256, 8 },
+      { 1920, 1080, 0 },
    };
 
-   /* Allocate a BO large enough for either compressed or uncompressed layout,
-    * pre-filled with sentinel bytes simulating producer-written data.
-    */
-   const size_t big_size = 512 * 1024;
+   const size_t big_size = 16 * 1024 * 1024;
    struct pipe_memory_object *pmemobj =
-      create_memobj_with_size(screen, big_size, true, 0x5A);
+      create_memobj_with_size(screen, big_size, false, 0x5A);
    struct agx_memory_object *memobj = agx_memory_object(pmemobj);
 
-   struct pipe_resource *prsc =
-      screen->resource_from_memobj(screen, &templ, pmemobj, 0);
-   CHECK(prsc != NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct pipe_resource templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = cases[i].w,
+         .height0 = cases[i].h,
+         .depth0 = 1,
+         .array_size = 1,
+         .last_level = cases[i].last_level,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET |
+                 PIPE_BIND_SHADER_IMAGE,
+      };
 
-   struct agx_resource *rsrc = agx_resource(prsc);
-   CHECK(rsrc->bo == memobj->bo);
-   CHECK(p_atomic_read(&memobj->bo->refcnt) == 2);
-   CHECK(rsrc->base.is_shared);
-   CHECK(agx_resource_is_shared(rsrc));
-   CHECK(rsrc->bo_offset == 0);
-   CHECK(agx_map_gpu(rsrc) == rsrc->bo->va->addr);
+      /* Suballocated at nonzero offset inside a large block. */
+      const uint64_t off = 65536;
+      struct pipe_resource *prsc =
+         screen->resource_from_memobj(screen, &templ, pmemobj, off);
+      CHECK(prsc != NULL);
 
-   if (is_agx3) {
-      /* On AGX3, Borealis Vulkan keeps VK_IMAGE_TILING_OPTIMAL external images
-       * uncompressed; Gallium must agree even when BO size could fit metadata.
-       */
+      struct agx_resource *rsrc = agx_resource(prsc);
+      CHECK(rsrc->bo == memobj->bo);
+      CHECK(p_atomic_read(&memobj->bo->refcnt) == 2);
+      CHECK(rsrc->base.is_shared);
+      CHECK(agx_resource_is_shared(rsrc));
+      CHECK(rsrc->bo_offset == off);
+      CHECK(agx_map_gpu(rsrc) == rsrc->bo->va->addr + off);
       CHECK(rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED);
       CHECK(!rsrc->layout.compressed);
       CHECK(rsrc->layout.writeable_image);
-   } else {
-      CHECK(rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED);
-      CHECK(rsrc->layout.compressed);
-   }
 
-   /* Producer bytes must remain untouched (no zeroing, no Gen9 meta init). */
-   const uint8_t *map = agx_bo_map(memobj->bo);
-   for (size_t i = 0; i < big_size; ++i)
-      CHECK(map[i] == 0x5A);
-
-   pipe_resource_reference(&prsc, NULL);
-   CHECK(p_atomic_read(&memobj->bo->refcnt) == 1);
-   screen->memobj_destroy(screen, pmemobj);
-
-   /* On AGX2, verify fallback to uncompressed tiled when BO fits uncompressed
-    * layout only (matching VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT).
-    */
-   if (!is_agx3) {
+      /* Also check exact plain-sized dedicated BO (no compression metadata). */
       struct ail_layout plain = {
          .policy = ail_layout_policy_for_descriptor_generation(
             agx_chip_descriptor_generation(dev->chip)),
@@ -293,23 +284,35 @@ check_content_preservation_and_compression(struct pipe_screen *screen)
          .height_px = templ.height0,
          .depth_px = 1,
          .sample_count_sa = 1,
-         .levels = 1,
+         .levels = templ.last_level + 1,
          .writeable_image = true,
          .renderable = true,
       };
       ail_make_miptree(&plain);
+      CHECK(rsrc->layout.size_B == plain.size_B);
 
       struct pipe_memory_object *tight =
          create_memobj_with_size(screen, plain.size_B, true, 0xA5);
-      struct pipe_resource *fb =
+      struct pipe_resource *ded =
          screen->resource_from_memobj(screen, &templ, tight, 0);
-      CHECK(fb != NULL);
-      CHECK(agx_resource(fb)->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED);
-      CHECK(!agx_resource(fb)->layout.compressed);
+      CHECK(ded != NULL);
+      CHECK(agx_resource(ded)->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED);
+      CHECK(!agx_resource(ded)->layout.compressed);
+      CHECK(agx_resource(ded)->layout.size_B == plain.size_B);
 
-      pipe_resource_reference(&fb, NULL);
+      pipe_resource_reference(&ded, NULL);
       screen->memobj_destroy(screen, tight);
+
+      pipe_resource_reference(&prsc, NULL);
+      CHECK(p_atomic_read(&memobj->bo->refcnt) == 1);
    }
+
+   /* Producer bytes must remain untouched (no zeroing, no metadata init). */
+   const uint8_t *map = agx_bo_map(memobj->bo);
+   for (size_t i = 0; i < 65536 + 4096; ++i)
+      CHECK(map[i] == 0x5A);
+
+   screen->memobj_destroy(screen, pmemobj);
 }
 
 static void

@@ -1750,6 +1750,18 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
     * transitions out of VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT
     * (brl_discard_init_record()). */
 
+   /* Never share a VK_IMAGE_TILING_OPTIMAL image compressed without an
+    * explicit DRM format modifier: GL_EXT_memory_object_fd imports cannot
+    * distinguish compressed from uncompressed layouts (e.g. STORAGE_BIT or
+    * MUTABLE_FORMAT_BIT inside a larger suballocated BO) from BO size alone.
+    * AGX3 private policies already exclude hk_image_chain_is_shared(); enforce
+    * the same contract on AGX2 while keeping DRM_FORMAT_MODIFIER_EXT sharing
+    * compressed.
+    */
+   if (info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+       hk_image_chain_is_shared(info->pNext))
+      return false;
+
    /* AGX3: native AGX3B / Gen9 (G15*, G16G, G17P) and HAL300 / Gen10 (M5 and
     * G18G) compress every image hk_g17p_compression.h admits. */
    const bool m5_storage =

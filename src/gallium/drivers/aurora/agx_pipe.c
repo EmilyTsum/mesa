@@ -1569,15 +1569,12 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
 static struct pipe_resource *
 agx_resource_from_memobj(struct pipe_screen *pscreen,
                          const struct pipe_resource *tmpl,
-                         struct pipe_memory_object *pmemobj, uint64_t offset,
-                         bool allow_compressed)
+                         struct pipe_memory_object *pmemobj, uint64_t offset)
 {
    if (!pmemobj || !tmpl)
       return NULL;
 
    struct agx_memory_object *memobj = agx_memory_object(pmemobj);
-   struct pipe_resource *prsc = NULL;
-
    if (!memobj->bo)
       return NULL;
 
@@ -1592,37 +1589,19 @@ agx_resource_from_memobj(struct pipe_screen *pscreen,
        tmpl->format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
       return NULL;
 
-   /* Borealis Vulkan (hk_image.c / hk_agx3b_compression.h) keeps every
-    * VK_IMAGE_TILING_OPTIMAL external-memory image uncompressed on AGX3
-    * (Gen9 and Gen10), sharing compressed layouts only through explicit DRM
-    * format modifiers. On AGX2, Borealis compresses eligible optimal external
-    * images, so try compressed first and fall back to uncompressed tiled if
-    * the backing BO is too small (e.g. VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT).
+   /* Borealis Vulkan (hk_can_compress_create_info()) keeps every
+    * VK_IMAGE_TILING_OPTIMAL shared image uncompressed across all generations,
+    * sharing compressed layouts only through explicit DRM format modifiers.
+    * Always import opaque-fd resources uncompressed so Gallium agrees with
+    * Borealis regardless of usage flags, mutability, or suballocation size.
     */
-   struct agx_device *dev = agx_device(pscreen);
-   if (agx_gallium_descriptor_generation_is_agx3(
-          agx_chip_descriptor_generation(dev->chip)) ||
-       tmpl->target == PIPE_BUFFER || (tmpl->bind & PIPE_BIND_LINEAR))
-      allow_compressed = false;
-
    static const uint64_t modifiers[] = {
-      DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
       DRM_FORMAT_MOD_APPLE_GPU_TILED,
       DRM_FORMAT_MOD_LINEAR,
    };
 
-   if (allow_compressed) {
-      prsc = agx_resource_create_with_modifiers_opt_bo(
-         pscreen, tmpl, modifiers, ARRAY_SIZE(modifiers), memobj->bo, offset);
-   }
-
-   if (!prsc) {
-      prsc = agx_resource_create_with_modifiers_opt_bo(
-         pscreen, tmpl, &modifiers[1], ARRAY_SIZE(modifiers) - 1, memobj->bo,
-         offset);
-   }
-
-   return prsc;
+   return agx_resource_create_with_modifiers_opt_bo(
+      pscreen, tmpl, modifiers, ARRAY_SIZE(modifiers), memobj->bo, offset);
 }
 
 /* Handle combined depth/stencil with memory objects, splitting into separate
@@ -1644,57 +1623,44 @@ agx_resource_from_memobj_wrapper(struct pipe_screen *pscreen,
 
    /* Normal case, no special handling. */
    if (!util_format_is_depth_and_stencil(format))
-      return agx_resource_from_memobj(pscreen, templ, pmemobj, offset, true);
+      return agx_resource_from_memobj(pscreen, templ, pmemobj, offset);
 
    /* Combined depth+stencil: split into separate depth and stencil planes. */
-   struct agx_device *dev = agx_device(pscreen);
-   bool allow_compressed = !agx_gallium_descriptor_generation_is_agx3(
-      agx_chip_descriptor_generation(dev->chip));
-   struct pipe_resource *prsc = NULL;
+   struct pipe_resource t = *templ;
+   t.format = util_format_get_depth_only(format);
+   struct pipe_resource *prsc =
+      agx_resource_from_memobj(pscreen, &t, pmemobj, offset);
+   if (!prsc)
+      return NULL;
 
-   while (!prsc) {
-      struct pipe_resource t = *templ;
-      t.format = util_format_get_depth_only(format);
-      prsc = agx_resource_from_memobj(pscreen, &t, pmemobj, offset,
-                                      allow_compressed);
-      if (!prsc)
-         return NULL;
+   /* Restore the external combined format on the parent resource. */
+   prsc->format = format;
 
-      /* Restore the external combined format on the parent resource. */
-      prsc->format = format;
-
-      /* Stencil plane follows depth plane aligned to HK_IMAGE_PLANE_ALIGN_B
-       * (AIL_CACHELINE = 128 bytes) for non-sparse external images.
-       */
-      struct agx_resource *rsc = agx_resource(prsc);
-      if (rsc->layout.size_B > UINT64_MAX - (AIL_CACHELINE - 1)) {
-         agx_resource_destroy(pscreen, prsc);
-         return NULL;
-      }
-
-      uint64_t aligned_depth_B = align64(rsc->layout.size_B, AIL_CACHELINE);
-      uint64_t s_offset = 0;
-      if (__builtin_add_overflow(offset, aligned_depth_B, &s_offset)) {
-         agx_resource_destroy(pscreen, prsc);
-         return NULL;
-      }
-
-      t.format = PIPE_FORMAT_S8_UINT;
-      struct pipe_resource *stencil = agx_resource_from_memobj(
-         pscreen, &t, pmemobj, s_offset, allow_compressed);
-      if (stencil) {
-         agx_resource_set_stencil(prsc, stencil);
-      } else {
-         agx_resource_destroy(pscreen, prsc);
-         prsc = NULL;
-
-         if (!allow_compressed)
-            return NULL;
-
-         allow_compressed = false;
-      }
+   /* Stencil plane follows depth plane aligned to HK_IMAGE_PLANE_ALIGN_B
+    * (AIL_CACHELINE = 128 bytes) for non-sparse external images.
+    */
+   struct agx_resource *rsc = agx_resource(prsc);
+   if (rsc->layout.size_B > UINT64_MAX - (AIL_CACHELINE - 1)) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
    }
 
+   uint64_t aligned_depth_B = align64(rsc->layout.size_B, AIL_CACHELINE);
+   uint64_t s_offset = 0;
+   if (__builtin_add_overflow(offset, aligned_depth_B, &s_offset)) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
+   t.format = PIPE_FORMAT_S8_UINT;
+   struct pipe_resource *stencil =
+      agx_resource_from_memobj(pscreen, &t, pmemobj, s_offset);
+   if (!stencil) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
+   agx_resource_set_stencil(prsc, stencil);
    return prsc;
 }
 
