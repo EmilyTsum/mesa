@@ -1170,6 +1170,25 @@ bool
 agx_nir_merge_global_words_ex(nir_shader *shader, bool checked_offsets)
 {
    bool any = false;
+   bool any_reads = false;
+   nir_foreach_function_impl(impl, shader) {
+      bool has_reads = false, has_stores = false;
+      impl_find_merge_candidates(impl, checked_offsets, &has_reads,
+                                 &has_stores);
+      if (has_reads) {
+         any_reads = true;
+         break;
+      }
+   }
+   if (any_reads) {
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         if (!agx_nir_fold_aligned_masks(shader))
+            break;
+         any = true;
+         nir_opt_cse(shader);
+      }
+   }
+
    struct util_dynarray reads = UTIL_DYNARRAY_INIT;
    struct util_dynarray stores = UTIL_DYNARRAY_INIT;
 

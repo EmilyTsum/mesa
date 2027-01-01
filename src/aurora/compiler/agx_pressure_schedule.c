@@ -11592,6 +11592,25 @@ agx3_hoist_shared_grad_sample_groups(agx_context *ctx, agx_block *block,
    return progress;
 }
 
+static bool
+agx3_block_has_wide_dev_and_local_loads(const agx_block *block)
+{
+   unsigned wide_dev = 0;
+   bool has_local = false;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I))
+         break;
+      if (I->op == AGX_OPCODE_DEVICE_LOAD && !I->coherent &&
+          agx_instr_dest_halves(I) >= 8u)
+         wide_dev++;
+      else if (I->op == AGX_OPCODE_LOCAL_LOAD && !I->coherent)
+         has_local = true;
+      if (wide_dev >= 4u && has_local)
+         return true;
+   }
+   return false;
+}
+
 bool
 agx_hoist_loads(agx_context *ctx)
 {
@@ -11732,9 +11751,28 @@ agx_hoist_loads(agx_context *ctx)
             }
             const signed budget =
                agx3 ? (signed)agx3_register_budget(ctx) : AGX_NUM_REGS;
-            const signed step_top =
+            signed step_top =
                (signed)agx_occupancy_for_register_count(
                   MIN2(prog_ra_peak, 256)).max_registers;
+            /* In high-register AGX3 compute loops that mix wide (>= 8-half)
+             * vector device_loads with non-coherent local_loads, Pass 0 and
+             * Pass 1 (narrow/local) consume remaining tier headroom before
+             * Pass 2 (wide device_loads) runs. When step_top leaves fewer than
+             * 8 halves above prog_ra_peak, it cannot hold even one hoisted
+             * wide device_load without overflowing the tier, so step up one
+             * occupancy tier to preserve DRAM MLP. */
+            if (agx3 && ctx->stage == MESA_SHADER_COMPUTE && !ra_peak_failed &&
+                step_top < budget && step_top >= 208 &&
+                step_top - prog_ra_peak < 8) {
+               agx_foreach_block(ctx, block) {
+                  if (!block->no_hoist_loads &&
+                      agx3_block_has_wide_dev_and_local_loads(block)) {
+                     step_top = (signed)agx_occupancy_for_register_count(
+                        MIN2(step_top + 1, 256)).max_registers;
+                     break;
+                  }
+               }
+            }
             const signed raw_cap = MIN2(step_top, budget);
             const signed margin =
                eff_hoist_ra_cap == AGX_HOIST_RA_CAP_TIER_SAFE
@@ -11747,7 +11785,25 @@ agx_hoist_loads(agx_context *ctx)
                ra_cap = 0;
          } else {
             ra_cap = (signed)eff_hoist_ra_cap;
-            if (agx3 && hoist_tex) {
+            /* For explicit next-tier caps on high-register AGX3 compute
+             * shaders, fail closed if a block mixing wide (>= 8-half)
+             * device_loads and local_loads lacks 8 halves of headroom, so
+             * hoisting cold loops or local_loads cannot mask starved DRAM MLP. */
+            if (agx3 && ctx->stage == MESA_SHADER_COMPUTE &&
+                !narrow_first_cap && !subpeak_only_cap && ra_cap >= 208) {
+               agx_foreach_block(ctx, block) {
+                  if (block->no_hoist_loads ||
+                      !agx3_block_has_wide_dev_and_local_loads(block))
+                     continue;
+                  const signed dem = ilp_block_ra_demand_ex(
+                     ctx, block, ra_size16, memctx, false);
+                  if (dem < 0 || ra_cap - dem < 8) {
+                     ra_peak_failed = true;
+                     break;
+                  }
+               }
+            }
+            if (!ra_peak_failed && agx3 && hoist_tex) {
                agx_foreach_block(ctx, block) {
                   const signed demand = ilp_block_ra_demand_ex(
                      ctx, block, ra_size16, memctx, false);
