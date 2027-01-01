@@ -7326,6 +7326,94 @@ agx3_emit_normflt(struct util_dynarray *emission, enum agx_isa_encoding enc,
           agx3_append(emission, bytes, len);
 }
 
+static bool
+agx3_emit_unpack_hfp8(struct util_dynarray *emission, enum agx_isa_encoding enc,
+                      bool emit_agx3d, const agx_instr *I, uint16_t wait_mask)
+{
+   if (!emit_agx3d || enc != AGX_ISA_ENCODING_AGX3C ||
+       I->nr_dests != 1 || I->nr_srcs != 1)
+      return false;
+
+   const agx_index dest = I->dest[0];
+   const agx_index src = I->src[0];
+   const bool dest_bf16 = dest.size == AGX_SIZE_16;
+   if (!agx3_src_is_register(dest) || dest.memory ||
+       (!dest_bf16 && dest.size != AGX_SIZE_32) ||
+       agx_channels(dest) < 1 || agx_channels(dest) > 2)
+      return false;
+   if (!agx3_src_is_register(src) || src.memory || src.abs || src.neg ||
+       (src.cache && src.discard) || src.size != AGX_SIZE_16 ||
+       agx_channels(src) != 1)
+      return false;
+
+   const struct agx3_unpack_hfp8_desc d = {
+      .dest = dest.value,
+      .dest_bf16 = dest_bf16,
+      .dest_hint = true,
+      .src = src.value,
+      .src_cache = src.cache,
+      .src_discard = src.discard,
+      .two_lanes = agx_channels(dest) == 2,
+      .format = (enum agx3_hfp8_format)I->imm,
+      .wait_mask = wait_mask,
+   };
+
+   uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t len = 0;
+   return agx3_unpack_hfp8_encode(enc, &d, bytes, &len) &&
+          agx3_append(emission, bytes, len);
+}
+
+static bool
+agx3_emit_pack_hfp8(struct util_dynarray *emission, enum agx_isa_encoding enc,
+                    bool emit_agx3d, const agx_instr *I, uint16_t wait_mask)
+{
+   if (!emit_agx3d || enc != AGX_ISA_ENCODING_AGX3C ||
+       I->nr_dests != 1 || I->nr_srcs != 2)
+      return false;
+
+   const agx_index dest = I->dest[0];
+   if (!agx3_src_is_register(dest) || dest.memory ||
+       dest.size != AGX_SIZE_16 || agx_channels(dest) != 1)
+      return false;
+
+   const enum agx3_hfp8_format format =
+      (enum agx3_hfp8_format)(I->imm & AGX3_HFP8_PACK_IMM_FMT_MASK);
+   const enum agx3_hfp8_pack_src_type src_type =
+      (enum agx3_hfp8_pack_src_type)((I->imm >> AGX3_HFP8_PACK_IMM_SRC_SHIFT) &
+                                     AGX3_HFP8_PACK_IMM_SRC_MASK);
+   const enum agx_size expected_size =
+      src_type == AGX3_HFP8_SRC_F32 ? AGX_SIZE_32 : AGX_SIZE_16;
+   const bool two_lanes = !agx_is_null(I->src[1]);
+
+   struct agx3_pack_hfp8_desc d = {
+      .dest = dest.value,
+      .dest_hint = true,
+      .src_type = src_type,
+      .two_lanes = two_lanes,
+      .format = format,
+      .satfn = (I->imm & AGX3_HFP8_PACK_IMM_SATFN_BIT) != 0,
+      .wait_mask = wait_mask,
+   };
+
+   const unsigned nr = two_lanes ? 2u : 1u;
+   for (unsigned s = 0; s < nr; ++s) {
+      const agx_index src = I->src[s];
+      if (!agx3_src_is_register(src) || src.memory || src.abs || src.neg ||
+          (src.cache && src.discard) || src.size != expected_size ||
+          agx_channels(src) != 1)
+         return false;
+      d.src[s] = src.value;
+      d.src_cache[s] = src.cache;
+      d.src_discard[s] = src.discard;
+   }
+
+   uint8_t bytes[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t len = 0;
+   return agx3_pack_hfp8_encode(enc, &d, bytes, &len) &&
+          agx3_append(emission, bytes, len);
+}
+
 /*
  * Pixel writeout barriers: wait_pix -> pixwait, signal_pix -> pixrel.
  *
@@ -23967,6 +24055,20 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          if (I->op == AGX_OPCODE_NORMFLT_AGX3) {
             if (!agx3_emit_normflt(emission, enc, ctx->key->dev.emit_agx3d, I,
                                    wait))
+               AGX3_REFUSE(I);
+            continue;
+         }
+
+         if (I->op == AGX_OPCODE_UNPACK_HFP8_AGX3) {
+            if (!agx3_emit_unpack_hfp8(emission, enc, ctx->key->dev.emit_agx3d,
+                                       I, wait))
+               AGX3_REFUSE(I);
+            continue;
+         }
+
+         if (I->op == AGX_OPCODE_PACK_HFP8_AGX3) {
+            if (!agx3_emit_pack_hfp8(emission, enc, ctx->key->dev.emit_agx3d,
+                                     I, wait))
                AGX3_REFUSE(I);
             continue;
          }

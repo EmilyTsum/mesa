@@ -2749,6 +2749,19 @@ intrinsic("unpack_format_agx", src_comp=[1], dest_comp=0, bit_sizes=[32],
 intrinsic("pack_format_agx", src_comp=[0], dest_comp=1, bit_sizes=[32],
           indices=[FORMAT], flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# Decode one 16-bit half holding packed FP8 byte(s) into 1 or 2 FP32
+# (bit_size=32) or BF16 (bit_size=16) lanes using AGX3D's native `unpackhfp8`.
+# BASE carries enum agx3_hfp8_format (1 = E4M3FN, 2 = E5M2).
+intrinsic("unpack_hfp8_agx", src_comp=[1], dest_comp=0, bit_sizes=[16, 32],
+          indices=[BASE], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Encode 1 or 2 float/half/bf16 lanes into one 16-bit half holding packed FP8
+# byte(s) using AGX3D's native `packhfp8`.
+# src[] = { lane0, lane1 }; FLAGS bit 0 selects 1-lane mode (lane1 ignored).
+# BASE carries format | (src_type << 4); SATURATE selects satfn clamping.
+intrinsic("pack_hfp8_agx", src_comp=[1, 1], dest_comp=1, bit_sizes=[16],
+          indices=[BASE, SATURATE, FLAGS], flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Combined depth/stencil emit, applying to a mask of samples. base indicates
 # which to write (1 = depth, 2 = stencil, 3 = both).
 #

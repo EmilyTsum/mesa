@@ -2156,8 +2156,18 @@ TEST(AGXFloat8, Packed32WordE4M3DotCompilesAcrossChips)
       ASSERT_GT(part.info.main_size, 0u);
       EXPECT_EQ(part.info.scratch_size, 0u);
 
-      if (chip == AGX_CHIP_G18G || chip == AGX_CHIP_G17S ||
-          chip == AGX_CHIP_G17G) {
+      if (chip == AGX_CHIP_G18G) {
+         /* G18G (AGX3D) lowers E4M3FN->FP32 directly to native 2-lane
+          * unpackhfp8 feeding 4 f32fma ops with zero f16mul/f32add. */
+         EXPECT_GE(count_agx3_mnemonic(part, chip, "unpackhfp8"), 2u)
+            << "chip=" << (unsigned)chip;
+         EXPECT_GE(count_agx3_mnemonic(part, chip, "f32fma"), 4u)
+            << "chip=" << (unsigned)chip;
+         EXPECT_EQ(count_agx3_mnemonic(part, chip, "f16mul"), 0u)
+            << "chip=" << (unsigned)chip;
+         EXPECT_EQ(count_agx3_mnemonic(part, chip, "f32add"), 0u)
+            << "chip=" << (unsigned)chip;
+      } else if (chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17G) {
          /* f2f32 folds directly into mixed-width f32fma with zero
           * materialized f32add widenings; SWAR emits f16mul scales. */
          EXPECT_GE(count_agx3_mnemonic(part, chip, "f32fma"), 4u)
@@ -2221,7 +2231,16 @@ TEST(AGXFloat8, Packed32WordE4M3DotCompilesAcrossChips)
          const unsigned f16muls = count_agx3_mnemonic(part, chip, "f16mul");
          const unsigned f32fmas = count_agx3_mnemonic(part, chip, "f32fma");
          const unsigned f32adds = count_agx3_mnemonic(part, chip, "f32add");
-         if (!ftz16) {
+         if (chip == AGX_CHIP_G18G) {
+            /* Native G18G unpackhfp8 decodes E4M3FN directly to FP32 with
+             * zero selects and zero f16mul regardless of ftz16. */
+            EXPECT_EQ(count_agx3_mnemonic(part, chip, "unpackhfp8"), 2u)
+               << "chip=" << (unsigned)chip << " ftz16=" << ftz16;
+            EXPECT_EQ(selects, 0u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f16muls, 0u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f32fmas, 4u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f32adds, 0u) << "chip=" << (unsigned)chip;
+         } else if (!ftz16) {
             EXPECT_EQ(selects, 0u) << "chip=" << (unsigned)chip;
             EXPECT_EQ(f16muls, 4u) << "chip=" << (unsigned)chip;
             EXPECT_EQ(f32fmas, 4u) << "chip=" << (unsigned)chip;
