@@ -21166,7 +21166,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoF";
+   const char magic[8] = "hkmonoG";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? 4 : 0) |
@@ -21599,15 +21599,25 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          }
          if (part) {
             struct agx_shader_part expected = shader->b;
-            if (inline_emrt)
+            if (inline_emrt) {
                expected.info.push_count = MAX2(expected.info.push_count,
                                                ekey->emrt_heap_base + 4);
+               if (part->info.uses_txf) {
+                  expected.info.uses_txf = true;
+                  expected.info.sampler_state_count =
+                     MAX2(expected.info.sampler_state_count, 1);
+                  expected.info.g17p_sampled_fragment |=
+                     part->info.g17p_sampled_fragment;
+               }
+            }
             const char *cached_why =
                uniform_blend
                   ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
                : inline_samples
-                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  ? (part->info.has_preamble
+                        ? "has_preamble"
+                        : hk_g17p_mono_layout_mismatch(&expected, part, true))
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, &expected,
                                               part, &check);
             if (cached_why) {
@@ -21742,7 +21752,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * colour from a uniform buffer has a constant program already and keeps
     * its own key; the same terms reach that program here, and the result
     * launches with its own layout (hk_g17p_mono_own_layout()). */
-   bool uniform_exports = !uniform_blend &&
+   bool uniform_exports = !uniform_blend && !inline_samples &&
                           agx_dev_native_graphics_preamble(&dev->dev) &&
                           shader->g17p_mono_key.no_preamble;
    if (uniform_exports) {
@@ -21949,7 +21959,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
    key.g17p_emrt = inline_emrt;
-   if (!uniform_blend && shader->b.info.rodata.size_16 && shader->b.binary) {
+   if (inline_emrt)
+      key.reserved_preamble = MAX2(key.reserved_preamble,
+                                   ekey->emrt_heap_base + 4);
+   if (!uniform_blend && !inline_samples && shader->b.info.rodata.size_16 &&
+       shader->b.binary) {
       key.g17p_rodata_hint =
          (const uint16_t *)((const uint8_t *)shader->b.binary +
                             shader->b.info.rodata.offset);
@@ -21967,7 +21981,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * the program exactly as without. */
    nir_shader *without = NULL;
    if (uniform_exports ||
-       (folded && key.no_preamble &&
+       (!inline_samples && folded && key.no_preamble &&
         agx_dev_native_graphics_preamble(&dev->dev))) {
       without = nir_shader_clone(mem, nir);
       if (!without)
@@ -21976,16 +21990,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       key.g17p_native_uniforms = true;
    }
 
-   /* An M5 inline-samples program keeps the main's layout (its emulated
-    * render target heap may extend the push window); any other program must
-    * also follow the pixel protocol (hk_g17p_mono_part_refusal()). Uniform
-    * exports require a native graphics preamble
-    * (agx_dev_native_graphics_preamble()), so an inline-samples program is
-    * compiled once. */
-   struct agx_shader_part expected = shader->b;
-   if (inline_emrt)
-      expected.info.push_count = MAX2(expected.info.push_count,
-                                      ekey->emrt_heap_base + 4);
+   /* An inline-samples program brings its own uniform layout (its unrolled
+    * body and inlined epilog can promote their own constants and uniform DMA
+    * spans, while resources and varyings still come from the API shader); any
+    * other program must also follow the pixel protocol
+    * (hk_g17p_mono_part_refusal()). */
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -22009,6 +22018,18 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
        * this key. Don't retry it or persist a negative cache entry. */
       if (agx_compile_should_abort())
          HK_MONO_FAIL("cancelled");
+      struct agx_shader_part expected = shader->b;
+      if (inline_emrt) {
+         expected.info.push_count = MAX2(expected.info.push_count,
+                                         ekey->emrt_heap_base + 4);
+         if (part->info.uses_txf) {
+            expected.info.uses_txf = true;
+            expected.info.sampler_state_count =
+               MAX2(expected.info.sampler_state_count, 1);
+            expected.info.g17p_sampled_fragment |=
+               part->info.g17p_sampled_fragment;
+         }
+      }
       backend_refused = !compiled;
       check = !compiled        ? "backend"
               : uniform_blend  ? "uniform blend launch"
@@ -22018,10 +22039,13 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
-            : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
-                                                         &expected, part,
-                                                         &check);
+            : inline_samples
+               ? (part->info.has_preamble
+                     ? "has_preamble"
+                     : hk_g17p_mono_layout_mismatch(&expected, part, true))
+               : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
+                                           &expected, part,
+                                           &check);
       if (!why || !without)
          break;
 
@@ -22573,12 +22597,15 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
 
    /* An M5 uniform-colour blend variant links with its own launch
-    * source. Any other program with its own constant program brings
-    * its own uniform layout; link it as the main of a shader
-    * describing that layout. */
+    * source. Any other program with its own constant program, or an
+    * inline sample-shading program (whose unrolled body and epilog can
+    * promote their own constants and uniform DMA spans), brings its own
+    * uniform layout; link it as the main of a shader describing that
+    * layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
-      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+      !m5_blend && (agx2 || shader->info.fs.m5_inline_sample_shading ||
+                    hk_g17p_mono_own_layout(shader, mono));
    struct hk_shader *layout =
       own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
    struct hk_linked_shader *mono_linked = NULL;
@@ -28182,12 +28209,13 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
 
       if (fs->info.fs.m5_inline_sample_shading && can_use_gap) {
          key->emrt_heap_base = 8;
-         if (uses_blend_constant &&
-             !hk_g17p_relocated_blend_constant_base(fs,
-                                                    &key->blend_constant_base))
+         if (uses_blend_constant)
             return hk_fs_use_root_blend_constants(fs, key);
          return true;
       }
+
+      if (fs->info.fs.m5_inline_sample_shading && uses_blend_constant)
+         return false;
 
       uint16_t base = 0;
       const bool have_reloc =
@@ -28211,6 +28239,9 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
          return hk_fs_use_root_blend_constants(fs, key);
       return true;
    }
+
+   if (fs->info.fs.m5_inline_sample_shading && uses_blend_constant)
+      return hk_fs_use_root_blend_constants(fs, key);
 
    if (agx_chip_agx3_path(dev->dev.chip) && uses_blend_constant &&
        (fs->info.agx3_combined_sampler_valid ||

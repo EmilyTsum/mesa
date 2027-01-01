@@ -2813,22 +2813,6 @@ broadcast_colour(nir_shader *nir, unsigned count)
    }
 }
 
-/* Give the main shader constants in uniforms. M5 refuses an inline program that
- * puts constants in uniforms the main shader does not have. One that writes
- * spilled targets would, unless the main shader has constants of its own: then
- * it uses only those. */
-static nir_shader *
-use_uniform_constants(nir_shader *nir)
-{
-   nir_intrinsic_instr *store = final_store(nir);
-   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
-   nir_def *colour = store->src[1].ssa;
-   for (unsigned i = 0; i < 4; ++i)
-      colour = nir_fadd_imm(&b, nir_fmul_imm(&b, colour, 0.7f), 0.3f);
-   nir_src_rewrite(&store->src[1], colour);
-   return nir;
-}
-
 /* The tilebuffer layout that a pass with RGBA32F targets gets. */
 static struct agx_tilebuffer_layout
 rgba32f_tilebuffer(enum agx_chip chip, unsigned count, unsigned samples)
@@ -2984,7 +2968,7 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
                     build_sampled_2d_vertex_shader(), 1, layouts);
    nir_shader *fs_nir = build_sampled_2d_fragment_shader();
    if (inline_samples)
-      use_uniform_constants(fs_nir)->info.fs.uses_sample_shading = true;
+      fs_nir->info.fs.uses_sample_shading = true;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
@@ -2999,6 +2983,8 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    struct hk_fast_link_key_fs fs_key;
    struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
       f, rt, vs_api, fs_api, rt_count, samples, false, &fs_key);
+   if (inline_samples)
+      CHECK(linked_fs->g17p_layout != NULL);
    CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
    CHECK(fs_key.epilog.native_spills == spills);
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
@@ -3126,8 +3112,7 @@ test_m5_inline_feedback_loop_read_order(enum agx_chip chip, bool blend,
    struct hk_api_shader *vs_api =
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
                     build_sampled_2d_vertex_shader(), 1, layouts);
-   nir_shader *fs_nir =
-      use_uniform_constants(build_sample_fetch_fragment_shader(conditional));
+   nir_shader *fs_nir = build_sample_fetch_fragment_shader(conditional);
    fs_nir->info.fs.uses_sample_shading = true;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
