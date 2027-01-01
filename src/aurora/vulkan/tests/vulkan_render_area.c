@@ -13,7 +13,7 @@
  * several times longer per pass than one that stops at the area (on the
  * M4 Pro: 125-180 us against 24-37 us).
  *
- * Usage: vulkan-render-area   Exit status 0 = correct output.
+ * Usage: vulkan-render-area [--srgb]   Exit status 0 = correct output.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
@@ -36,6 +36,7 @@
 #define W 2560
 #define H 1440
 
+static bool srgb;
 static VkDevice dev;
 static VkPhysicalDevice pdev;
 static VkQueue q;
@@ -72,6 +73,10 @@ static uint32_t pattern(uint32_t x, uint32_t y) {
 }
 
 static uint32_t area_colour(unsigned i, bool clear) {
+  /* In the sRGB case use exact endpoints and distinguish draws by alpha.
+   * The untouched background still spans arbitrary encoded colours. */
+  if (srgb)
+    return ((i * 16u + 1) << 24) | (clear ? 0xff0000u : 0xff00u);
   return 0xff000000u | (clear ? 0x00a00000u : 0x0000a000u) | (i * 16 + 1);
 }
 
@@ -125,7 +130,8 @@ static void submit(void) {
   CHECK(vkResetFences(dev, 1, &fence));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  srgb = argc == 2 && !strcmp(argv[1], "--srgb");
   VkInstance inst;
   CHECK(vkCreateInstance(
      &(VkInstanceCreateInfo){
@@ -155,7 +161,7 @@ int main(void) {
      NULL, &dev));
   vkGetDeviceQueue(dev, 0, 0, &q);
 
-  const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+  const VkFormat fmt = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
   VkImage img;
   CHECK(vkCreateImage(
      dev,
@@ -343,6 +349,45 @@ int main(void) {
       }
       if (px[y * W + x] != want && bad++ < 8)
         fprintf(stderr, "(%u, %u): %08x, expected %08x\n", x, y,
+                px[y * W + x], want);
+    }
+  }
+
+  /* Consecutive LOAD/STORE rectangles. The widest and tallest occur in
+   * different passes. Check overlaps as well as untouched gaps and edges. */
+  static const VkRect2D chain[] = {
+     {{5, 9}, {18, 13}}, {{W - 24, 6}, {23, 15}}, {{2, H - 26}, {13, 22}},
+     {{9, 11}, {27, 13}}, {{37, 9}, {4, 22}}, {{100, 400}, {33, 51}},
+  };
+  CHECK(vkBeginCommandBuffer(
+     cb, &(VkCommandBufferBeginInfo){
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
+  BARRIER(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+  for (unsigned i = 0; i < sizeof(chain) / sizeof(chain[0]); ++i)
+    pass(chain[i], area_colour(i + 8, false), false);
+  BARRIER(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+  vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1,
+                         &whole);
+  submit();
+  for (uint32_t y = 0; y < H; y++) {
+    for (uint32_t x = 0; x < W; x++) {
+      uint32_t want = pattern(x, y);
+      for (unsigned i = 0; i < NA; i++) {
+        const VkRect2D *a = &areas[i];
+        if (x >= (uint32_t)a->offset.x && x < a->offset.x + a->extent.width &&
+            y >= (uint32_t)a->offset.y && y < a->offset.y + a->extent.height)
+          want = area_colour(i, i & 1);
+      }
+      for (unsigned i = 0; i < sizeof(chain) / sizeof(chain[0]); ++i) {
+        const VkRect2D *a = &chain[i];
+        if (x >= (uint32_t)a->offset.x && x < a->offset.x + a->extent.width &&
+            y >= (uint32_t)a->offset.y && y < a->offset.y + a->extent.height)
+          want = area_colour(i + 8, false);
+      }
+      if (px[y * W + x] != want && bad++ < 8)
+        fprintf(stderr, "chain (%u, %u): %08x, expected %08x\n", x, y,
                 px[y * W + x], want);
     }
   }

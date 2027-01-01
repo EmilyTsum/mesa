@@ -663,6 +663,7 @@ struct hk_pass_merge_pass_desc {
     * attachment (or an aliasing image) to a layout that descriptors may name. */
    bool descriptor_reachable;
    uint32_t width, height;
+   bool multiple_areas;
    struct hk_pass_merge_att_desc color[HK_PASS_MERGE_MAX_COLOR];
    struct hk_pass_merge_att_desc depth;
    struct hk_pass_merge_att_desc stencil;
@@ -908,6 +909,34 @@ hk_pass_merge_accessed_info(const VkRenderingInfo *info,
    return &out->info;
 }
 
+/* A series of subrectangles can keep a single tilebuffer if every instance
+ * preserves it. In particular a later DONT_CARE store, even on the last
+ * rectangle again, cannot discard writes to a different rectangle. */
+static __attribute__((noinline)) bool
+hk_pass_merge_preserves_areas(enum agx_chip chip,
+                              const struct hk_pass_merge_pass_desc *prev,
+                              const struct hk_pass_merge_pass_desc *next)
+{
+   const struct hk_pass_merge_att_desc *a = &prev->color[0];
+   const struct hk_pass_merge_att_desc *b = &next->color[0];
+   return agx_chip_native_agx3(chip) && !prev->whole_attachments &&
+          prev->samples == 1 && prev->layer_count == 1 &&
+          prev->color_count == 1 && next->color_count == 1 &&
+          !prev->depth.iview && !prev->stencil.iview &&
+          !next->depth.iview && !next->stencil.iview &&
+          a->iview && a->iview == b->iview && a->layout == b->layout &&
+          hk_pass_merge_layout_excludes_descriptors(a->layout) &&
+          !a->aliasable && !b->aliasable && !a->flags && !b->flags &&
+          !a->feedback_loop && !b->feedback_loop &&
+          a->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          b->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+          a->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+          b->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+          !a->resolve_mode && !b->resolve_mode &&
+          (prev->area.offset.x || prev->area.offset.y) &&
+          (next->area.offset.x || next->area.offset.y);
+}
+
 /* Evaluate whether `next` may continue `prev` in the same tile pass, allowing
  * `next` to bind any non-empty subset (including remapped attachment indices)
  * or a single-sample superset of `prev`'s tile-resident attachments on chips
@@ -928,11 +957,11 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
 
    if (next->flags & (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))
       return "flags";
-   if (prev->area.offset.x != next->area.offset.x ||
-       prev->area.offset.y != next->area.offset.y ||
-       prev->area.extent.width != next->area.extent.width ||
-       prev->area.extent.height != next->area.extent.height ||
-       next->layer_count != prev->layer_count ||
+   if ((prev->multiple_areas ||
+        memcmp(&prev->area, &next->area, sizeof(prev->area))) &&
+       !hk_pass_merge_preserves_areas(chip, prev, next))
+      return "geometry";
+   if (next->layer_count != prev->layer_count ||
        next->view_mask != prev->view_mask || prev->view_mask != 0)
       return "geometry";
 

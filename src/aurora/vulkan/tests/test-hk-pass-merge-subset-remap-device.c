@@ -313,7 +313,8 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = color_count,
       .pColorAttachmentFormats = fmts,
-      .depthAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .depthAttachmentFormat = color_count == 1 ? VK_FORMAT_UNDEFINED
+                                                : VK_FORMAT_D32_SFLOAT_S8_UINT,
       .stencilAttachmentFormat =
          has_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED,
    };
@@ -360,7 +361,7 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
    };
    VkPipelineDepthStencilStateCreateInfo ds = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
-      .depthTestEnable = VK_TRUE,
+      .depthTestEnable = color_count != 1,
       .depthWriteEnable = VK_FALSE,
       .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
       .stencilTestEnable = has_stencil ? VK_TRUE : VK_FALSE,
@@ -388,6 +389,12 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
       .attachmentCount = color_count,
       .pAttachments = blends,
    };
+   const VkDynamicState scissor = VK_DYNAMIC_STATE_SCISSOR;
+   const VkPipelineDynamicStateCreateInfo dynamic = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+      .dynamicStateCount = 1,
+      .pDynamicStates = &scissor,
+   };
    VkGraphicsPipelineCreateInfo pci = {
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .pNext = &rend,
@@ -397,6 +404,7 @@ make_dyn_pipeline_ex(VkPipelineLayout layout, VkShaderModule vs_mod,
       .pVertexInputState = &vi,
       .pInputAssemblyState = &ia,
       .pViewportState = &vps,
+      .pDynamicState = color_count == 1 ? &dynamic : NULL,
       .pRasterizationState = &rs,
       .pMultisampleState = &ms,
       .pDepthStencilState = &ds,
@@ -772,6 +780,67 @@ main(void)
    };
    VkCommandPool pool = VK_NULL_HANDLE;
    CHECK(PROC(CreateCommandPool)(device, &cp_ci, NULL, &pool) == VK_SUCCESS);
+
+   VkPipeline atlas = make_dyn_pipeline(layout_empty, vs_mod, fs2_mod, 1, false);
+   /* One atlas, four LOAD/STORE scopes. Keep the first area's far edge
+    * and the next area's bottom edge when reopening the stream. */
+   for (unsigned hazard = 0; agx_chip_native_agx3(hk_dev->dev.chip) && hazard < 2;
+        ++hazard) {
+      VkCommandBuffer cb = alloc_and_begin(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkRect2D chain[] = {
+         {{41, 4}, {16, 12}}, {{6, 39}, {13, 15}},
+         {{9, 45}, {16, 13}}, {{5, 8}, {12, 12}},
+      };
+      /* The origin scope ends its stream. The second rectangle doesn't
+       * depend on it. A third, disjoint rectangle shares the first tile
+       * and must not join the second stream without the first tile wait. */
+      const VkRect2D separate[] = {
+         {{0, 0}, {8, 8}}, {{41, 4}, {16, 12}}, {{18, 19}, {8, 8}},
+      };
+      const VkRect2D *boxes = hazard ? separate : chain;
+      const unsigned num = hazard ? ARRAY_SIZE(separate) : ARRAY_SIZE(chain);
+      const VkImageLayout layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv_c[0], .imageLayout = layout,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      for (unsigned i = 0; i < num; ++i) {
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = boxes[i], .layerCount = 1,
+            .colorAttachmentCount = 1, .pColorAttachments = &color,
+         };
+         PROC(CmdBeginRendering)(cb, &ri);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, atlas);
+         PROC(CmdSetScissor)(cb, 0, 1, &boxes[i]);
+         for (unsigned draw = 0; draw < (hazard ? 6 : 1); ++draw)
+            PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         PROC(CmdEndRendering)(cb);
+         if (!hazard && i + 1 < num)
+            emit_att_barrier(cb);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      struct hk_cs *first;
+      CHECK(count_vdm_streams(cmd, &first) == (hazard ? 3 : 1));
+      if (hazard) {
+         const struct hk_cs *last = list_last_entry(&cmd->control_streams,
+                                                    struct hk_cs, node);
+         CHECK(last->sync.dep_ta[HK_SYNC_VDM].cut == first);
+      } else {
+         CHECK(first->multiple_render_areas && first->stats.cmds == num);
+         CHECK(first->area_x1 == 57 && first->area_y1 == 58);
+         CHECK(!first->cr.whole_attachments && !first->cr.process_empty_tiles);
+         CHECK(!first->intra_pack_valid);
+         CHECK(!cmd->render_pack.head && !cmd->render_pack.tail);
+         CHECK(util_dynarray_num_elements(&cmd->sync_pass_records,
+                                          struct hk_sync_pass_record) == num);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   PROC(DestroyPipeline)(device, atlas, NULL);
 
    /* Case 1 (Part A): 8RT+Z+S -> 2RT {rt0, rt2}+Z -> 8RT+Z+S in 1 CB, plus
     * CmdClearAttachments on remapped API color slot 1 (-> tile slot 2). */

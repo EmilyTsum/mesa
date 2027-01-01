@@ -1147,6 +1147,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       }
    }
 
+   if (cs->multiple_render_areas)
+      HK_FA_APPEND(" multiple_areas=1");
    if (cs->anatomy_area.extent.width)
       HK_FA_APPEND(" area=%ux%u+%d+%d", cs->anatomy_area.extent.width,
                    cs->anatomy_area.extent.height, cs->anatomy_area.offset.x,
