@@ -64,10 +64,11 @@ agx_blit_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
    const struct agx_bo *bo = rsrc->bo;
    const uint64_t va_addr = bo->va->addr;
    const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
-   const uint64_t base_off = rsrc->layout.level_offsets_B[0];
-   uint64_t start_off = 0, end_off = 0, gpu_end = 0;
+   uint64_t base_off = 0, start_off = 0, end_off = 0, gpu_end = 0;
 
    if (va_addr == 0 ||
+       __builtin_add_overflow(rsrc->bo_offset, rsrc->layout.level_offsets_B[0],
+                              &base_off) ||
        __builtin_add_overflow(base_off, offset, &start_off) ||
        __builtin_add_overflow(start_off, len, &end_off) ||
        end_off > bo_limit ||
@@ -90,17 +91,19 @@ agx_blit_raw_bo_va_span_valid(const struct agx_resource *rsrc, uint64_t offset,
    const struct agx_bo *bo = rsrc->bo;
    const uint64_t va_addr = bo->va->addr;
    const uint64_t bo_limit = MIN2((uint64_t)bo->size, bo->va->size_B);
-   uint64_t end_off = 0, gpu_end = 0;
+   const uint64_t base_off = rsrc->bo_offset;
+   uint64_t start_off = 0, end_off = 0, gpu_end = 0;
 
    if (va_addr == 0 ||
-       __builtin_add_overflow(offset, len, &end_off) ||
+       __builtin_add_overflow(base_off, offset, &start_off) ||
+       __builtin_add_overflow(start_off, len, &end_off) ||
        end_off > bo_limit ||
        __builtin_add_overflow(va_addr, end_off, &gpu_end) ||
        gpu_end > AGX_BLIT_GPU_VA_LIMIT)
       return false;
 
    if (base_va_out)
-      *base_va_out = va_addr;
+      *base_va_out = va_addr + base_off;
    return true;
 }
 

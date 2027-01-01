@@ -2109,6 +2109,9 @@ struct agx_resource {
    /* Hardware backing */
    struct agx_bo *bo;
 
+   /* Base offset in bytes from the start of bo (nonzero for memobj imports). */
+   uint64_t bo_offset;
+
    struct renderonly_scanout *scanout;
 
    BITSET_DECLARE(data_valid, PIPE_MAX_TEXTURE_LEVELS);
@@ -2397,11 +2400,22 @@ agx_resource_valid(struct agx_resource *rsrc, int level)
 {
    /* Shared BOs can always be potentially valid */
    if (rsrc->bo && rsrc->bo->flags & AGX_BO_SHARED) {
-      assert(level == 0);
+      assert(level >= 0 && level <= rsrc->base.b.last_level);
       return true;
    }
 
    return BITSET_TEST(rsrc->data_valid, level);
+}
+
+struct agx_memory_object {
+   struct pipe_memory_object b;
+   struct agx_bo *bo;
+};
+
+static inline struct agx_memory_object *
+agx_memory_object(struct pipe_memory_object *pmemobj)
+{
+   return (struct agx_memory_object *)pmemobj;
 }
 
 static inline void
@@ -2414,14 +2428,14 @@ agx_resource_set_valid(struct agx_resource *rsrc, unsigned level)
 static inline void *
 agx_map_texture_cpu(struct agx_resource *rsrc, unsigned level, unsigned z)
 {
-   return ((uint8_t *)agx_bo_map(rsrc->bo)) +
+   return ((uint8_t *)agx_bo_map(rsrc->bo)) + rsrc->bo_offset +
           ail_get_layer_level_B(&rsrc->layout, z, level);
 }
 
 static inline uint64_t
 agx_map_gpu(struct agx_resource *rsrc)
 {
-   return rsrc->bo->va->addr + rsrc->layout.level_offsets_B[0];
+   return rsrc->bo->va->addr + rsrc->bo_offset + rsrc->layout.level_offsets_B[0];
 }
 
 static inline uint64_t
