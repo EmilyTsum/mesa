@@ -130,6 +130,21 @@ static void submit(void) {
   CHECK(vkResetFences(dev, 1, &fence));
 }
 
+static void readback(VkImage img, VkBuffer buf, const VkBufferImageCopy *region) {
+  vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1,
+                         region);
+  vkCmdPipelineBarrier2(cb, &(VkDependencyInfo){
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &(VkMemoryBarrier2){
+          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+          .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+          .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+          .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+          .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT}});
+  submit();
+}
+
 int main(int argc, char **argv) {
   srgb = argc == 2 && !strcmp(argv[1], "--srgb");
   VkInstance inst;
@@ -333,9 +348,7 @@ int main(int argc, char **argv) {
     pass(areas[i], area_colour(i, i & 1), i & 1);
   BARRIER(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-  vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1,
-                         &whole);
-  submit();
+  readback(img, buf, &whole);
 
   unsigned bad = 0;
   for (uint32_t y = 0; y < H; y++) {
@@ -368,9 +381,7 @@ int main(int argc, char **argv) {
     pass(chain[i], area_colour(i + 8, false), false);
   BARRIER(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-  vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buf, 1,
-                         &whole);
-  submit();
+  readback(img, buf, &whole);
   for (uint32_t y = 0; y < H; y++) {
     for (uint32_t x = 0; x < W; x++) {
       uint32_t want = pattern(x, y);
