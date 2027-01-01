@@ -817,27 +817,85 @@ eval_lowered_u16_to_f16_shader(nir_shader *shader, uint16_t input)
    return result;
 }
 
+static bool
+mnemonic_equals(const char *name, const char *target)
+{
+   if (!name)
+      return false;
+   size_t len = strlen(name);
+   while (len > 0 && name[len - 1] == ' ')
+      --len;
+   return len == strlen(target) && memcmp(name, target, len) == 0;
+}
+
+static bool
+is_agx3_select_mnemonic(const char *name)
+{
+   if (!name)
+      return false;
+   return strncmp(name, "fsel", 4) == 0 || strncmp(name, "isel", 4) == 0 ||
+          strncmp(name, "sel", 3) == 0 || strncmp(name, "vsel", 4) == 0;
+}
+
+static signed
+agx3_instr_length_for_chip(enum agx_chip chip, const uint8_t *code,
+                           size_t available, const char **name)
+{
+   if (chip == AGX_CHIP_G18G)
+      return agx3d_instr_length(code, available, name);
+   return agx3c_instr_length(code, available, name);
+}
+
 static unsigned
-count_agx3c_mnemonic(const agx_shader_part &part, const char *target,
-                     unsigned *total_instrs = nullptr)
+count_agx3_mnemonic(const agx_shader_part &part, enum agx_chip chip,
+                    const char *target, unsigned *total_instrs = nullptr)
 {
    const uint8_t *code =
       static_cast<const uint8_t *>(part.binary) + part.info.main_offset;
    unsigned count = 0, total = 0;
    for (unsigned off = 0; off < part.info.main_size;) {
       const char *name = nullptr;
-      signed step = agx3c_instr_length(code + off, part.info.main_size - off,
-                                       &name);
+      signed step = agx3_instr_length_for_chip(chip, code + off,
+                                               part.info.main_size - off,
+                                               &name);
       EXPECT_GT(step, 0) << "decode failed at offset " << off;
       if (step <= 0)
          break;
       ++total;
-      if (name && strcmp(name, target) == 0)
+      if (mnemonic_equals(name, target))
          ++count;
       off += (unsigned)step;
    }
    if (total_instrs)
       *total_instrs = total;
+   return count;
+}
+
+static unsigned
+count_agx3c_mnemonic(const agx_shader_part &part, const char *target,
+                     unsigned *total_instrs = nullptr)
+{
+   return count_agx3_mnemonic(part, AGX_CHIP_G17G, target, total_instrs);
+}
+
+static unsigned
+count_agx3_selects(const agx_shader_part &part, enum agx_chip chip)
+{
+   const uint8_t *code =
+      static_cast<const uint8_t *>(part.binary) + part.info.main_offset;
+   unsigned count = 0;
+   for (unsigned off = 0; off < part.info.main_size;) {
+      const char *name = nullptr;
+      signed step = agx3_instr_length_for_chip(chip, code + off,
+                                               part.info.main_size - off,
+                                               &name);
+      EXPECT_GT(step, 0) << "decode failed at offset " << off;
+      if (step <= 0)
+         break;
+      if (is_agx3_select_mnemonic(name))
+         ++count;
+      off += (unsigned)step;
+   }
    return count;
 }
 
@@ -1480,6 +1538,700 @@ TEST(AGXFloat8, PackedMatcherEdgeCases)
             }
          }
          EXPECT_EQ(checked_const, 2u);
+         ralloc_free(b.shader);
+      }
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Packed 32-bit word E4M3FN->FP32 conversions decode paired lanes (0&2, 1&3)
+ * with 32-bit SWAR + FP16 scaling + f2f32 when FP16 denorms are preserved, and
+ * fall back cleanly to the 32-bit integer path under DenormFlushToZero(16). */
+TEST(AGXFloat8, Packed32WordE4M3ToFloat32AllLanes)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (bool ftz16 : {false, true}) {
+      for (unsigned form = 0; form < 4; ++form) {
+         /* Sweep all 256 byte values through every lane {0, 1, 2, 3} with
+          * distinct neighbor bytes to verify zero cross-lane bleed. */
+         for (unsigned v = 0; v < 256; ++v) {
+            const uint32_t w = (uint32_t)v | ((uint32_t)(v ^ 0x55u) << 8) |
+                               ((uint32_t)(255u - v) << 16) |
+                               ((uint32_t)(v ^ 0xaau) << 24);
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "packed32_e4m3_to_f32");
+            if (ftz16) {
+               b.shader->info.float_controls_execution_mode =
+                  FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+            }
+            nir_def *src_w = nir_imm_int(&b, w);
+            nir_def *bytes[4];
+            if (form == 0) {
+               nir_def *u = nir_unpack_32_4x8(&b, src_w);
+               for (unsigned i = 0; i < 4; ++i)
+                  bytes[i] = nir_channel(&b, u, i);
+            } else if (form == 1) {
+               for (unsigned i = 0; i < 4; ++i)
+                  bytes[i] = nir_u2u8(
+                     &b, i ? nir_ushr_imm(&b, src_w, 8 * i) : src_w);
+            } else if (form == 2) {
+               for (unsigned i = 0; i < 4; ++i)
+                  bytes[i] = nir_u2u8(
+                     &b, nir_ubitfield_extract_imm(&b, src_w, 8 * i, 8));
+            } else {
+               nir_def *h0 = nir_unpack_32_2x16_split_x(&b, src_w);
+               nir_def *h1 = nir_unpack_32_2x16_split_y(&b, src_w);
+               bytes[0] = nir_u2u8(&b, h0);
+               bytes[1] = nir_u2u8(&b, nir_ushr_imm(&b, h0, 8));
+               bytes[2] = nir_u2u8(&b, h1);
+               bytes[3] = nir_u2u8(&b, nir_ushr_imm(&b, h1, 8));
+            }
+            nir_def *out_comps[4];
+            for (unsigned i = 0; i < 4; ++i)
+               out_comps[i] = nir_e4m3fn2f(&b, bytes[i]);
+            nir_variable *out = nir_variable_create(
+               b.shader, nir_var_shader_out,
+               glsl_vector_type(GLSL_TYPE_UINT, 4), "out");
+            nir_store_var(&b, out, nir_vec(&b, out_comps, 4), 0xf);
+
+            ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+            nir_validate_shader(b.shader, "after packed32 e4m3->f32 lower");
+
+            if (v == 0) {
+               unsigned f2f32_cnt = 0, bcsel_cnt = 0, swar_mask_cnt = 0;
+               nir_foreach_block(block, b.impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type == nir_instr_type_load_const) {
+                        nir_load_const_instr *lc =
+                           nir_instr_as_load_const(instr);
+                        if (lc->def.bit_size == 32 &&
+                            lc->value[0].u32 == 0x7f807f80u)
+                           ++swar_mask_cnt;
+                     }
+                     if (instr->type != nir_instr_type_alu)
+                        continue;
+                     nir_op op = nir_instr_as_alu(instr)->op;
+                     if (op == nir_op_f2f32)
+                        ++f2f32_cnt;
+                     if (op == nir_op_bcsel)
+                        ++bcsel_cnt;
+                     if (!ftz16) {
+                        EXPECT_NE(op, nir_op_u2u8);
+                        EXPECT_NE(op, nir_op_unpack_32_4x8);
+                        EXPECT_NE(op, nir_op_ushr);
+                        EXPECT_NE(op, nir_op_ubitfield_extract);
+                     }
+                  }
+               }
+               if (!ftz16) {
+                  EXPECT_EQ(f2f32_cnt, 4u);
+                  EXPECT_EQ(bcsel_cnt, 0u);
+                  EXPECT_EQ(swar_mask_cnt, 2u); /* one even, one odd SWAR */
+               } else {
+                  EXPECT_EQ(f2f32_cnt, 0u);
+                  EXPECT_EQ(swar_mask_cnt, 0u);
+               }
+            }
+
+            nir_opt_constant_folding(b.shader);
+            nir_opt_dce(b.shader);
+            bool found = false;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_store_deref)
+                     continue;
+                  nir_const_value *cv = nir_src_as_const_value(intr->src[1]);
+                  ASSERT_NE(cv, nullptr);
+                  for (unsigned i = 0; i < 4; ++i) {
+                     uint8_t byte = (w >> (8 * i)) & 0xffu;
+                     uint32_t exp = fui(_mesa_e4m3fn_to_float(byte));
+                     if (is_f32_nan(exp))
+                        EXPECT_TRUE(is_f32_nan(cv[i].u32))
+                           << "ftz16=" << ftz16 << " form=" << form
+                           << " lane=" << i << " byte=" << (unsigned)byte;
+                     else
+                        EXPECT_EQ(cv[i].u32, exp)
+                           << "ftz16=" << ftz16 << " form=" << form
+                           << " lane=" << i << " byte=" << (unsigned)byte;
+                  }
+                  found = true;
+               }
+            }
+            EXPECT_TRUE(found);
+            ralloc_free(b.shader);
+         }
+      }
+
+      /* Also sweep all 256 byte values in each lane against fixed 0xff
+       * worst-case neighbor bytes in the other three lanes. */
+      for (unsigned lane = 0; lane < 4; ++lane) {
+         for (unsigned v = 0; v < 256; ++v) {
+            const uint32_t w = (0xffffffffu & ~(0xffu << (8 * lane))) |
+                               ((uint32_t)v << (8 * lane));
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options,
+               "packed32_e4m3_to_f32_ff_neighbors");
+            if (ftz16) {
+               b.shader->info.float_controls_execution_mode =
+                  FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+            }
+            nir_def *u = nir_unpack_32_4x8(&b, nir_imm_int(&b, w));
+            nir_def *res = nir_e4m3fn2f(&b, u);
+            nir_variable *out = nir_variable_create(
+               b.shader, nir_var_shader_out,
+               glsl_vector_type(GLSL_TYPE_UINT, 4), "out");
+            nir_store_var(&b, out, res, 0xf);
+
+            ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+            nir_validate_shader(b.shader, "after packed32 0xff neighbor lower");
+            nir_opt_constant_folding(b.shader);
+            nir_opt_dce(b.shader);
+
+            bool found = false;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic != nir_intrinsic_store_deref)
+                     continue;
+                  nir_const_value *cv = nir_src_as_const_value(intr->src[1]);
+                  ASSERT_NE(cv, nullptr);
+                  for (unsigned i = 0; i < 4; ++i) {
+                     uint8_t byte = (w >> (8 * i)) & 0xffu;
+                     uint32_t exp = fui(_mesa_e4m3fn_to_float(byte));
+                     if (is_f32_nan(exp))
+                        EXPECT_TRUE(is_f32_nan(cv[i].u32))
+                           << "ftz16=" << ftz16 << " lane=" << lane
+                           << " comp=" << i << " byte=" << (unsigned)byte;
+                     else
+                        EXPECT_EQ(cv[i].u32, exp)
+                           << "ftz16=" << ftz16 << " lane=" << lane
+                           << " comp=" << i << " byte=" << (unsigned)byte;
+                  }
+                  found = true;
+               }
+            }
+            EXPECT_TRUE(found);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Lowered FP16 decode scales (fmul(..., 256.0h)) carry nir_fp_no_fast_math
+ * (exact + preserve signed zero/Inf/NaN) and f2f32 widening preserves both
+ * nir_fp_preserve_sz_inf_nan and the original conversion's fp_math_ctrl. */
+TEST(AGXFloat8, Float8LowerPreservesFpMathCtrl)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const unsigned preserve_mode =
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP16 |
+      FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+
+   for (unsigned orig_ctrl :
+        {nir_fp_fast_math, nir_fp_preserve_sz_inf_nan, nir_fp_no_fast_math}) {
+      const unsigned expect_f2f32 = orig_ctrl | nir_fp_preserve_sz_inf_nan;
+
+      /* 1. Packed 32-bit word SWAR E4M3FN->FP32 (4 lanes). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp8_ctrl_swar_f32");
+         b.shader->info.float_controls_execution_mode = preserve_mode;
+         nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *u = nir_unpack_32_4x8(&b, w);
+         b.fp_math_ctrl = orig_ctrl;
+         nir_def *res = nir_e4m3fn2f(&b, u);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out,
+            glsl_vector_type(GLSL_TYPE_FLOAT, 4), "out");
+         nir_store_var(&b, out, res, 0xf);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after swar fp_math_ctrl lower");
+
+         unsigned fmul_cnt = 0, f2f32_cnt = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmul) {
+                  ++fmul_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_fmul,
+                                                      nir_fp_no_fast_math));
+               } else if (alu->op == nir_op_f2f32) {
+                  ++f2f32_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_f2f32,
+                                                      expect_f2f32));
+               }
+            }
+         }
+         EXPECT_EQ(fmul_cnt, 4u);
+         EXPECT_EQ(f2f32_cnt, 4u);
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Standalone scalar E4M3FN->FP32 (lower_e4m3fn2f16_scalar). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp8_ctrl_scalar_f32");
+         b.shader->info.float_controls_execution_mode = preserve_mode;
+         nir_def *x = nir_load_preamble(&b, 1, 8, .base = 0);
+         b.fp_math_ctrl = orig_ctrl;
+         nir_def *res = nir_e4m3fn2f(&b, x);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out, glsl_float_type(), "out");
+         nir_store_var(&b, out, res, 1);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after scalar fp_math_ctrl lower");
+
+         unsigned fmul_cnt = 0, f2f32_cnt = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmul) {
+                  ++fmul_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_fmul,
+                                                      nir_fp_no_fast_math));
+               } else if (alu->op == nir_op_f2f32) {
+                  ++f2f32_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_f2f32,
+                                                      expect_f2f32));
+               }
+            }
+         }
+         EXPECT_EQ(fmul_cnt, 1u);
+         EXPECT_EQ(f2f32_cnt, 1u);
+         ralloc_free(b.shader);
+      }
+
+      /* 3. Unpaired packed 16-bit half E4M3FN->FP32 (packed_half path). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp8_ctrl_half_f32");
+         b.shader->info.float_controls_execution_mode = preserve_mode;
+         nir_def *h = nir_load_preamble(&b, 1, 16, .base = 0);
+         nir_def *byte = nir_u2u8(&b, nir_ushr_imm(&b, h, 8));
+         b.fp_math_ctrl = orig_ctrl;
+         nir_def *res = nir_e4m3fn2f(&b, byte);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out, glsl_float_type(), "out");
+         nir_store_var(&b, out, res, 1);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after packed_half fp_math_ctrl lower");
+
+         unsigned fmul_cnt = 0, f2f32_cnt = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmul) {
+                  ++fmul_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_fmul,
+                                                      nir_fp_no_fast_math));
+               } else if (alu->op == nir_op_f2f32) {
+                  ++f2f32_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_f2f32,
+                                                      expect_f2f32));
+               }
+            }
+         }
+         EXPECT_EQ(fmul_cnt, 1u);
+         EXPECT_EQ(f2f32_cnt, 1u);
+         ralloc_free(b.shader);
+      }
+
+      /* 4. Packed 32-bit word E5M2->FP32 (shift/mask + f2f32). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp8_ctrl_e5m2_f32");
+         b.shader->info.float_controls_execution_mode = preserve_mode;
+         nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *u = nir_unpack_32_4x8(&b, w);
+         b.fp_math_ctrl = orig_ctrl;
+         nir_def *res = nir_e5m22f(&b, u);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out,
+            glsl_vector_type(GLSL_TYPE_FLOAT, 4), "out");
+         nir_store_var(&b, out, res, 0xf);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after e5m2 fp_math_ctrl lower");
+
+         unsigned f2f32_cnt = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_f2f32) {
+                  ++f2f32_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_f2f32,
+                                                      expect_f2f32));
+               }
+            }
+         }
+         EXPECT_EQ(f2f32_cnt, 4u);
+         ralloc_free(b.shader);
+      }
+
+      /* 5. Fused SWAR E4M3FN->FP16 (lower_fp8_to_f16_shader). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "fp8_ctrl_swar_f16");
+         b.shader->info.float_controls_execution_mode = preserve_mode;
+         nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+         nir_def *u = nir_unpack_32_4x8(&b, w);
+         b.fp_math_ctrl = orig_ctrl;
+         nir_def *res = nir_f2f16(&b, nir_e4m3fn2f(&b, u));
+         b.fp_math_ctrl = nir_fp_fast_math;
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out,
+            glsl_vector_type(GLSL_TYPE_FLOAT16, 4), "out");
+         nir_store_var(&b, out, res, 0xf);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after swar f16 fp_math_ctrl lower");
+
+         unsigned fmul_cnt = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op == nir_op_fmul) {
+                  ++fmul_cnt;
+                  EXPECT_EQ(alu->fp_math_ctrl,
+                            nir_op_valid_fp_math_ctrl(nir_op_fmul,
+                                                      nir_fp_no_fast_math));
+               }
+            }
+         }
+         EXPECT_EQ(fmul_cnt, 4u);
+         ralloc_free(b.shader);
+      }
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Packed 32-bit word E5M2->FP32 conversions lower via FP16 shift/mask + f2f32
+ * when FP16 denorms are preserved, and preserve exact bit results for all 256
+ * encodings in both denorm modes. */
+TEST(AGXFloat8, Packed32WordE5M2ToFloat32All256)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (bool ftz16 : {false, true}) {
+      for (unsigned v = 0; v < 256; v += 4) {
+         const uint32_t w = v | ((v + 1) << 8) | ((v + 2) << 16) |
+                            ((v + 3) << 24);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "packed32_e5m2_to_f32");
+         if (ftz16) {
+            b.shader->info.float_controls_execution_mode =
+               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+         }
+         nir_def *u = nir_unpack_32_4x8(&b, nir_imm_int(&b, w));
+         nir_def *res = nir_e5m22f(&b, u);
+         nir_variable *out = nir_variable_create(
+            b.shader, nir_var_shader_out,
+            glsl_vector_type(GLSL_TYPE_UINT, 4), "out");
+         nir_store_var(&b, out, res, 0xf);
+
+         ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+         nir_validate_shader(b.shader, "after packed32 e5m2->f32 lower");
+
+         if (v == 0) {
+            unsigned f2f32_cnt = 0, bcsel_cnt = 0;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_op op = nir_instr_as_alu(instr)->op;
+                  if (op == nir_op_f2f32)
+                     ++f2f32_cnt;
+                  if (op == nir_op_bcsel)
+                     ++bcsel_cnt;
+               }
+            }
+            if (!ftz16) {
+               EXPECT_EQ(f2f32_cnt, 4u);
+               EXPECT_EQ(bcsel_cnt, 0u);
+            } else {
+               EXPECT_EQ(f2f32_cnt, 0u);
+               EXPECT_GT(bcsel_cnt, 0u);
+            }
+         }
+
+         nir_opt_constant_folding(b.shader);
+         nir_opt_dce(b.shader);
+         bool found = false;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               nir_const_value *cv = nir_src_as_const_value(intr->src[1]);
+               ASSERT_NE(cv, nullptr);
+               for (unsigned i = 0; i < 4; ++i) {
+                  uint8_t byte = (uint8_t)(v + i);
+                  uint32_t exp = fui(_mesa_e5m2_to_float(byte));
+                  if (is_f32_nan(exp))
+                     EXPECT_TRUE(is_f32_nan(cv[i].u32))
+                        << "ftz16=" << ftz16 << " byte=" << (unsigned)byte;
+                  else
+                     EXPECT_EQ(cv[i].u32, exp)
+                        << "ftz16=" << ftz16 << " byte=" << (unsigned)byte;
+               }
+               found = true;
+            }
+         }
+         EXPECT_TRUE(found);
+         ralloc_free(b.shader);
+      }
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Negative controls: unpaired lanes (e.g. only lanes 0 and 1, or lane 0 and
+ * lane 2 split across if/else blocks) must not trigger 32-bit SWAR pairing. */
+TEST(AGXFloat8, Packed32WordE4M3UnpairedControl)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto count_swar_masks = [](nir_shader *s) {
+      unsigned cnt = 0;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_load_const)
+                  continue;
+               nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+               if (lc->def.bit_size == 32 && lc->value[0].u32 == 0x7f807f80u)
+                  ++cnt;
+            }
+         }
+      }
+      return cnt;
+   };
+
+   /* 1. Lanes 0 and 1 only (no {0,2} or {1,3} pair). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "unpaired_lanes_01");
+      nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *b0 = nir_u2u8(&b, w);
+      nir_def *b1 = nir_u2u8(&b, nir_ushr_imm(&b, w, 8));
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vector_type(GLSL_TYPE_FLOAT, 2),
+         "out");
+      nir_store_var(&b, out,
+                    nir_vec2(&b, nir_e4m3fn2f(&b, b0), nir_e4m3fn2f(&b, b1)),
+                    0x3);
+      ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+      nir_validate_shader(b.shader, "after unpaired lanes 01");
+      EXPECT_EQ(count_swar_masks(b.shader), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Lanes 0 and 2 in different blocks (if/else). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "split_block_lanes_02");
+      nir_def *w = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 2), 0);
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_float_type(), "out");
+      nir_push_if(&b, cond);
+      nir_def *v0 = nir_e4m3fn2f(&b, nir_u2u8(&b, w));
+      nir_push_else(&b, NULL);
+      nir_def *v2 = nir_e4m3fn2f(&b, nir_u2u8(&b, nir_ushr_imm(&b, w, 16)));
+      nir_pop_if(&b, NULL);
+      nir_store_var(&b, out, nir_if_phi(&b, v0, v2), 0x1);
+      ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+      nir_validate_shader(b.shader, "after split-block lanes 02");
+      EXPECT_EQ(count_swar_masks(b.shader), 0u);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Packed 4-byte E4M3FN->FP32 dot-product loop compiles cleanly without spills
+ * across G18G (AGX3D), G17S (AGX3C), G17G (AGX3C), and G17P (AGX3B), folding
+ * f2f32 into mixed-width FMA without compare-selects on AGX3C/AGX3D. */
+TEST(AGXFloat8, Packed32WordE4M3DotCompilesAcrossChips)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G18G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17P,
+   };
+
+   for (enum agx_chip chip : chips) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "packed_e4m3_dot_loop");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *ptr_a = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *ptr_b = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *ptr_out = nir_load_preamble(&b, 1, 64, .base = 8);
+      nir_def *n_iters = nir_load_preamble(&b, 1, 32, .base = 12);
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_variable *i_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, acc_var, nir_imm_float(&b, 0.0f), 1);
+      nir_store_var(&b, i_var, nir_imm_int(&b, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, i_var);
+      nir_break_if(&b, nir_uge(&b, i, n_iters));
+
+      nir_def *off_a = nir_u2u64(&b, nir_ishl_imm(&b, i, 2));
+      nir_def *off_b = nir_u2u64(&b, nir_ishl_imm(&b, i, 4));
+      nir_def *w = nir_load_global(&b, 1, 32, nir_iadd(&b, ptr_a, off_a));
+      nir_def *bv = nir_load_global(&b, 4, 32, nir_iadd(&b, ptr_b, off_b));
+      nir_def *av = nir_e4m3fn2f(&b, nir_unpack_32_4x8(&b, w));
+
+      nir_def *acc = nir_load_var(&b, acc_var);
+      for (unsigned c = 0; c < 4; ++c) {
+         acc = nir_ffma(&b, nir_channel(&b, av, c), nir_channel(&b, bv, c),
+                        acc);
+      }
+      nir_store_var(&b, acc_var, acc, 1);
+      nir_store_var(&b, i_var, nir_iadd_imm(&b, i, 1), 1);
+      nir_pop_loop(&b, loop);
+
+      nir_store_global(&b, nir_load_var(&b, acc_var), ptr_out);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.no_preamble = true;
+      if (chip == AGX_CHIP_G18G)
+         agx_preprocess_nir_g18g(b.shader);
+      else if (chip == AGX_CHIP_G17S || chip == AGX_CHIP_G17G)
+         agx_preprocess_nir_m5_chip(b.shader, chip);
+      else
+         agx_preprocess_nir_native(b.shader, chip);
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << "chip=" << (unsigned)chip;
+      ASSERT_GT(part.info.main_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+
+      if (chip == AGX_CHIP_G18G || chip == AGX_CHIP_G17S ||
+          chip == AGX_CHIP_G17G) {
+         /* f2f32 folds directly into mixed-width f32fma with zero
+          * materialized f32add widenings; SWAR emits f16mul scales. */
+         EXPECT_GE(count_agx3_mnemonic(part, chip, "f32fma"), 4u)
+            << "chip=" << (unsigned)chip;
+         EXPECT_GE(count_agx3_mnemonic(part, chip, "f16mul"), 4u)
+            << "chip=" << (unsigned)chip;
+         EXPECT_EQ(count_agx3_mnemonic(part, chip, "f32add"), 0u)
+            << "chip=" << (unsigned)chip;
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Straight-line 4-byte E4M3FN->FP32 dot product on AGX3C/AGX3D:
+    * - ftz16=false (SWAR): 0 fsel/isel/sel/vsel selects, 4 mixed-width f32fma,
+    *   4 f16mul scales, and 0 materialized f32add widenings.
+    * - ftz16=true (32-bit fallback, positive control): > 0 real selects
+    *   detected by count_agx3_selects() and 0 f16mul scales. */
+   for (enum agx_chip chip : {AGX_CHIP_G18G, AGX_CHIP_G17S, AGX_CHIP_G17G}) {
+      for (bool ftz16 : {false, true}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "packed_e4m3_dot_straight");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         if (ftz16) {
+            b.shader->info.float_controls_execution_mode =
+               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+         }
+
+         nir_def *ptr_a = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *ptr_b = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *ptr_out = nir_load_preamble(&b, 1, 64, .base = 8);
+         nir_def *acc = nir_load_preamble(&b, 1, 32, .base = 12);
+
+         nir_def *w = nir_load_global(&b, 1, 32, ptr_a);
+         nir_def *bv = nir_load_global(&b, 4, 32, ptr_b);
+         nir_def *av = nir_e4m3fn2f(&b, nir_unpack_32_4x8(&b, w));
+         for (unsigned c = 0; c < 4; ++c) {
+            acc = nir_ffma(&b, nir_channel(&b, av, c), nir_channel(&b, bv, c),
+                           acc);
+         }
+         nir_store_global(&b, acc, ptr_out);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         if (chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(b.shader);
+         else
+            agx_preprocess_nir_m5_chip(b.shader, chip);
+
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << "chip=" << (unsigned)chip << " ftz16=" << ftz16;
+         ASSERT_GT(part.info.main_size, 0u);
+         EXPECT_EQ(part.info.scratch_size, 0u);
+
+         const unsigned selects = count_agx3_selects(part, chip);
+         const unsigned f16muls = count_agx3_mnemonic(part, chip, "f16mul");
+         const unsigned f32fmas = count_agx3_mnemonic(part, chip, "f32fma");
+         const unsigned f32adds = count_agx3_mnemonic(part, chip, "f32add");
+         if (!ftz16) {
+            EXPECT_EQ(selects, 0u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f16muls, 4u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f32fmas, 4u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f32adds, 0u) << "chip=" << (unsigned)chip;
+         } else {
+            EXPECT_GT(selects, 0u) << "chip=" << (unsigned)chip;
+            EXPECT_EQ(f16muls, 0u) << "chip=" << (unsigned)chip;
+         }
+
+         free(part.binary);
          ralloc_free(b.shader);
       }
    }

@@ -5,6 +5,7 @@
 
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
 
 /*
  * Lower VK_EXT_shader_float8 conversion opcodes to bit-exact NIR operations
@@ -170,23 +171,25 @@ lower_e4m3fn2f16_scalar(nir_builder *b, nir_def *x)
 {
    nir_def *u = nir_u2u16(b, x);
 
-   /* With its sign moved up next to its exponent (u + (u & 0x80) carries
-    * bit 7 into bit 8) and shifted left by 7, an E4M3FN value read as FP16
-    * is 2^-8 times its value: the fields line up, and E4M3FN's bias 7 is
-    * FP16's 15 less 8, for normals and subnormals alike. One exact multiply
-    * by 2^8 gives the value; the products are FP16 normals or zero. Only
-    * 0x7f/0xff, NaN, is left, as +-480. The operand of an E4M3FN subnormal
-    * is an FP16 subnormal, so this needs FP16 denorms preserved.
+   /* Shift the byte left by 7 into [0, s, mag[6:0], 0000000] (bias 7 -> 15
+    * less 8, for normals, subnormals, and +-0 alike). Adding 0x0080 and
+    * masking with 0xc000 produces 0x0000 for positive finite, 0x4000 for
+    * +NaN (0x3f80 -> 0x7f80 qNaN) and negative finite (0x4000|m -> 0x8000|m),
+    * and 0x8000 for -NaN (0x7f80 -> 0xff80 qNaN). One exact multiply by 256.0
+    * restores every finite value and preserves quiet NaN. Subnormals pass
+    * through FP16 subnormals before scaling, so this needs FP16 denorms
+    * preserved.
     */
    if (!nir_is_denorm_flush_to_zero(b->shader->info.float_controls_execution_mode,
                                     16)) {
-      nir_def *t = nir_iadd(b, u, nir_iand_imm(b, u, 0x80));
+      nir_def *x16 = nir_ishl_imm(b, u, 7);
+      nir_def *c16 = nir_iand_imm(b, nir_iadd_imm(b, x16, 0x0080u), 0xc000u);
+      nir_def *sh = nir_iadd(b, x16, c16);
       unsigned save = b->fp_math_ctrl;
-      b->fp_math_ctrl = nir_fp_exact;
-      nir_def *v = nir_fmul_imm(b, nir_ishl_imm(b, t, 7), 256.0);
-      nir_def *is_nan = nir_feq_imm(b, nir_fabs(b, v), 480.0);
+      b->fp_math_ctrl = nir_fp_no_fast_math;
+      nir_def *v = nir_fmul_imm(b, sh, 256.0);
       b->fp_math_ctrl = save;
-      return nir_bcsel(b, is_nan, nir_imm_intN_t(b, 0x7e00, 16), v);
+      return v;
    }
 
    nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, u, 0x80), 8);
@@ -214,6 +217,40 @@ lower_e4m3fn2f16_scalar(nir_builder *b, nir_def *x)
 }
 
 static nir_def *
+lower_e4m3fn2f16_packed_word_sh(nir_builder *b, nir_def *w, bool odd)
+{
+   /* Decode two E4M3FN bytes in parallel from a 32-bit word (bytes 0 & 2 for
+    * even, bytes 1 & 3 for odd) into the two 16-bit halves of a 32-bit word
+    * in pre-scaled FP16 layout [s, is_nan, mag[6:0], 0000000].
+    *
+    * Shifting places both bytes into bits [14:7] and [30:23] with bit 15/31
+    * cleared by the mask 0x7f807f80. Adding 0x00800080 cannot carry across
+    * halves, and masking with 0xc000c000 yields per half:
+    *   - 0x0000 for positive finite  (x <= 0x3f00 -> unchanged)
+    *   - 0x4000 for +NaN             (0x3f80 -> 0x7f80, FP16 +qNaN)
+    *   - 0x4000 for negative finite  (0x4000..0x7f00 -> 0x8000..0xbf00)
+    *   - 0x8000 for -NaN             (0x7f80 -> 0xff80, FP16 -qNaN)
+    * Adding x + c never carries out of bit 15 (max 0x7f80 + 0x8000 = 0xff80).
+    * Uses ishr for the odd shift since bit 31 is cleared by 0x7f807f80. */
+   nir_def *shifted = odd ? nir_ishr_imm(b, w, 1) : nir_ishl_imm(b, w, 7);
+   nir_def *x = nir_iand_imm(b, shifted, 0x7f807f80u);
+   nir_def *c = nir_iand_imm(b, nir_iadd_imm(b, x, 0x00800080u), 0xc000c000u);
+   return nir_iadd(b, x, c);
+}
+
+static nir_def *
+lower_e4m3fn2f16_from_sh(nir_builder *b, nir_def *sh, bool hi_half)
+{
+   nir_def *h = hi_half ? nir_unpack_32_2x16_split_y(b, sh)
+                        : nir_unpack_32_2x16_split_x(b, sh);
+   unsigned save = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *v = nir_fmul_imm(b, h, 256.0);
+   b->fp_math_ctrl = save;
+   return v;
+}
+
+static nir_def *
 lower_e4m3fn2f16_packed_half(nir_builder *b, nir_def *h, bool hi_byte)
 {
    /* A packed 16-bit half holds two E4M3FN bytes [lo | hi << 8]. Aligning the
@@ -228,7 +265,7 @@ lower_e4m3fn2f16_packed_half(nir_builder *b, nir_def *h, bool hi_byte)
    nir_def *aligned = hi_byte ? h : nir_ishl_imm(b, h, 8);
    nir_def *sh = nir_iand_imm(b, nir_ishr_imm(b, aligned, 1), 0xbf80u);
    unsigned save = b->fp_math_ctrl;
-   b->fp_math_ctrl = nir_fp_exact;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
    nir_def *v = nir_fmul_imm(b, sh, 256.0);
    nir_def *is_nan = nir_feq_imm(b, nir_fabs(b, v), 480.0);
    b->fp_math_ctrl = save;
@@ -524,6 +561,272 @@ is_fp8_to_f16_op(const nir_instr *instr, const void *data)
    return true;
 }
 
+/* Whether an 8-bit FP8 scalar (def, comp) is extracted from a packed 32-bit
+ * word (word_out, word_comp_out) at byte lane byte_idx_out in {0, 1, 2, 3}. */
+static bool
+resolve_packed_fp8_word_src(nir_def *def, unsigned comp, nir_def **word_out,
+                            unsigned *word_comp_out, unsigned *byte_idx_out)
+{
+   nir_alu_instr *alu = chase_scalar_src(&def, &comp);
+   if (!alu)
+      return false;
+
+   if (alu->op == nir_op_unpack_32_4x8 && comp < 4 &&
+       alu->src[0].src.ssa->bit_size == 32) {
+      *word_out = alu->src[0].src.ssa;
+      *word_comp_out = alu->src[0].swizzle[0];
+      *byte_idx_out = comp;
+      return true;
+   }
+
+   if (alu->op != nir_op_u2u8 && alu->op != nir_op_i2i8)
+      return false;
+
+   nir_def *sdef = alu->src[0].src.ssa;
+   unsigned scomp = alu->src[0].swizzle[comp];
+   if (sdef->bit_size != 16 && sdef->bit_size != 32)
+      return false;
+
+   nir_alu_instr *salu = chase_scalar_src(&sdef, &scomp);
+   if (salu && salu->op == nir_op_iand) {
+      for (unsigned i = 0; i < 2; ++i) {
+         if (nir_src_is_const(salu->src[i].src)) {
+            uint64_t mask = nir_src_comp_as_uint(salu->src[i].src,
+                                                 salu->src[i].swizzle[scomp]);
+            if ((mask & 0xffu) == 0xffu) {
+               sdef = salu->src[1 - i].src.ssa;
+               scomp = salu->src[1 - i].swizzle[scomp];
+               salu = chase_scalar_src(&sdef, &scomp);
+               break;
+            }
+         }
+      }
+   }
+
+   if (sdef->bit_size == 16) {
+      nir_def *hdef = NULL;
+      unsigned hcomp = 0;
+      bool hi_byte = false;
+      if (salu && (salu->op == nir_op_ushr || salu->op == nir_op_ishr) &&
+          nir_src_is_const(salu->src[1].src) &&
+          (nir_src_comp_as_uint(salu->src[1].src,
+                                salu->src[1].swizzle[scomp]) & 15u) == 8u) {
+         hdef = salu->src[0].src.ssa;
+         hcomp = salu->src[0].swizzle[scomp];
+         hi_byte = true;
+      } else if (salu &&
+                 (salu->op == nir_op_extract_u8 ||
+                  salu->op == nir_op_extract_i8) &&
+                 nir_src_is_const(salu->src[1].src)) {
+         uint64_t idx = nir_src_comp_as_uint(salu->src[1].src,
+                                             salu->src[1].swizzle[scomp]);
+         if (idx > 1)
+            return false;
+         hdef = salu->src[0].src.ssa;
+         hcomp = salu->src[0].swizzle[scomp];
+         hi_byte = idx == 1;
+      } else if (salu &&
+                 (salu->op == nir_op_ubitfield_extract ||
+                  salu->op == nir_op_ibitfield_extract) &&
+                 nir_src_is_const(salu->src[1].src) &&
+                 nir_src_is_const(salu->src[2].src)) {
+         uint64_t off = nir_src_comp_as_uint(salu->src[1].src,
+                                             salu->src[1].swizzle[scomp]);
+         uint64_t bits = nir_src_comp_as_uint(salu->src[2].src,
+                                              salu->src[2].swizzle[scomp]);
+         if ((off != 0 && off != 8) || bits < 8)
+            return false;
+         hdef = salu->src[0].src.ssa;
+         hcomp = salu->src[0].swizzle[scomp];
+         hi_byte = off == 8;
+      } else if (salu &&
+                 (salu->op == nir_op_u2u16 || salu->op == nir_op_i2i16) &&
+                 salu->src[0].src.ssa->bit_size == 8) {
+         return false;
+      } else {
+         hdef = sdef;
+         hcomp = scomp;
+         hi_byte = false;
+      }
+
+      nir_alu_instr *halu = chase_scalar_src(&hdef, &hcomp);
+      if (!halu)
+         return false;
+      if (halu->op == nir_op_unpack_32_2x16_split_x &&
+          halu->src[0].src.ssa->bit_size == 32) {
+         *word_out = halu->src[0].src.ssa;
+         *word_comp_out = halu->src[0].swizzle[hcomp];
+         *byte_idx_out = hi_byte ? 1u : 0u;
+         return true;
+      }
+      if (halu->op == nir_op_unpack_32_2x16_split_y &&
+          halu->src[0].src.ssa->bit_size == 32) {
+         *word_out = halu->src[0].src.ssa;
+         *word_comp_out = halu->src[0].swizzle[hcomp];
+         *byte_idx_out = hi_byte ? 3u : 2u;
+         return true;
+      }
+      if (halu->op == nir_op_unpack_32_2x16 && hcomp < 2 &&
+          halu->src[0].src.ssa->bit_size == 32) {
+         *word_out = halu->src[0].src.ssa;
+         *word_comp_out = halu->src[0].swizzle[0];
+         *byte_idx_out = hcomp * 2u + (hi_byte ? 1u : 0u);
+         return true;
+      }
+      if ((halu->op == nir_op_u2u16 || halu->op == nir_op_i2i16) &&
+          halu->src[0].src.ssa->bit_size == 32) {
+         nir_def *wdef = halu->src[0].src.ssa;
+         unsigned wcomp = halu->src[0].swizzle[hcomp];
+         nir_alu_instr *walu = chase_scalar_src(&wdef, &wcomp);
+         if (walu && (walu->op == nir_op_ushr || walu->op == nir_op_ishr) &&
+             nir_src_is_const(walu->src[1].src) &&
+             (nir_src_comp_as_uint(walu->src[1].src,
+                                   walu->src[1].swizzle[wcomp]) & 31u) == 16u) {
+            *word_out = walu->src[0].src.ssa;
+            *word_comp_out = walu->src[0].swizzle[wcomp];
+            *byte_idx_out = hi_byte ? 3u : 2u;
+            return true;
+         }
+         if (walu && (walu->op == nir_op_u2u32 || walu->op == nir_op_i2i32) &&
+             walu->src[0].src.ssa->bit_size < 32)
+            return false;
+         *word_out = wdef;
+         *word_comp_out = wcomp;
+         *byte_idx_out = hi_byte ? 1u : 0u;
+         return true;
+      }
+      return false;
+   }
+
+   if (salu && (salu->op == nir_op_ushr || salu->op == nir_op_ishr) &&
+       nir_src_is_const(salu->src[1].src)) {
+      uint64_t sh = nir_src_comp_as_uint(salu->src[1].src,
+                                         salu->src[1].swizzle[scomp]) & 31u;
+      if (sh == 8 || sh == 16 || sh == 24) {
+         *word_out = salu->src[0].src.ssa;
+         *word_comp_out = salu->src[0].swizzle[scomp];
+         *byte_idx_out = (unsigned)(sh / 8);
+         return true;
+      }
+   }
+   if (salu &&
+       (salu->op == nir_op_extract_u8 || salu->op == nir_op_extract_i8) &&
+       nir_src_is_const(salu->src[1].src)) {
+      uint64_t idx =
+         nir_src_comp_as_uint(salu->src[1].src, salu->src[1].swizzle[scomp]);
+      if (idx <= 3) {
+         *word_out = salu->src[0].src.ssa;
+         *word_comp_out = salu->src[0].swizzle[scomp];
+         *byte_idx_out = (unsigned)idx;
+         return true;
+      }
+   }
+   if (salu &&
+       (salu->op == nir_op_ubitfield_extract ||
+        salu->op == nir_op_ibitfield_extract) &&
+       nir_src_is_const(salu->src[1].src) &&
+       nir_src_is_const(salu->src[2].src)) {
+      uint64_t off =
+         nir_src_comp_as_uint(salu->src[1].src, salu->src[1].swizzle[scomp]);
+      uint64_t bits =
+         nir_src_comp_as_uint(salu->src[2].src, salu->src[2].swizzle[scomp]);
+      if ((off == 0 || off == 8 || off == 16 || off == 24) && bits >= 8) {
+         *word_out = salu->src[0].src.ssa;
+         *word_comp_out = salu->src[0].swizzle[scomp];
+         *byte_idx_out = (unsigned)(off / 8);
+         return true;
+      }
+   }
+   if (salu && (salu->op == nir_op_u2u32 || salu->op == nir_op_i2i32) &&
+       salu->src[0].src.ssa->bit_size == 8)
+      return false;
+   *word_out = sdef;
+   *word_comp_out = scomp;
+   *byte_idx_out = 0;
+   return true;
+}
+
+struct packed_word_key {
+   nir_def *word;
+   uint32_t comp;
+};
+
+struct packed_word_entry {
+   struct packed_word_key key;
+   uint8_t lane_mask;
+   nir_def *sh[2];
+};
+
+static uint32_t
+hash_packed_word_key(const void *p)
+{
+   const struct packed_word_key *k = p;
+   uintptr_t ptr = (uintptr_t)k->word;
+   uint64_t h = ((uint64_t)ptr >> 4) ^ ((uint64_t)k->comp * 0x9e3779b97f4a7c15ull);
+   h ^= h >> 33;
+   h *= 0xff51afd7ed558ccdull;
+   h ^= h >> 33;
+   return (uint32_t)h;
+}
+
+static bool
+equal_packed_word_key(const void *a, const void *b)
+{
+   const struct packed_word_key *ka = a, *kb = b;
+   return ka->word == kb->word && ka->comp == kb->comp;
+}
+
+static struct packed_word_entry *
+packed_word_record_lane(struct hash_table *ht, nir_def *word,
+                        unsigned comp, unsigned byte_idx)
+{
+   struct packed_word_key key = {.word = word, .comp = comp};
+   struct hash_entry *he = _mesa_hash_table_search(ht, &key);
+   struct packed_word_entry *e;
+   if (he) {
+      e = he->data;
+   } else {
+      e = rzalloc(ht, struct packed_word_entry);
+      if (!e)
+         return NULL;
+      e->key = key;
+      _mesa_hash_table_insert(ht, &e->key, e);
+   }
+   e->lane_mask |= (uint8_t)(1u << byte_idx);
+   return e;
+}
+
+static nir_def *
+try_lower_e4m3fn2f16_paired_word(nir_builder *b, struct hash_table *ht,
+                                 nir_def *fp8_def, unsigned fp8_comp)
+{
+   if (!ht)
+      return NULL;
+
+   nir_def *word = NULL;
+   unsigned word_comp = 0, byte_idx = 0;
+   if (!resolve_packed_fp8_word_src(fp8_def, fp8_comp, &word, &word_comp,
+                                    &byte_idx))
+      return NULL;
+
+   struct packed_word_key key = {.word = word, .comp = word_comp};
+   struct hash_entry *he = _mesa_hash_table_search(ht, &key);
+   if (!he)
+      return NULL;
+
+   struct packed_word_entry *e = he->data;
+   const bool odd = (byte_idx & 1u) != 0;
+   const uint8_t pair_mask = odd ? 0xau : 0x5u;
+   if ((e->lane_mask & pair_mask) != pair_mask)
+      return NULL;
+
+   if (!e->sh[odd]) {
+      nir_def *w = nir_channel(b, word, word_comp);
+      e->sh[odd] = lower_e4m3fn2f16_packed_word_sh(b, w, odd);
+   }
+   return lower_e4m3fn2f16_from_sh(b, e->sh[odd], byte_idx >= 2u);
+}
+
 /* Whether an 8-bit FP8 scalar (def, comp) is extracted from a packed 16-bit
  * half or 32-bit word (u2u8/i2i8 of a half or shifted half/word, extract_u8/i8,
  * ubitfield_extract/ibitfield_extract, or unpack_32_4x8). On success, *half_out
@@ -670,41 +973,110 @@ resolve_packed_fp8_half_src(nir_builder *b, nir_def *def, unsigned comp,
 }
 
 static nir_def *
-lower_fp8_to_f16_op(nir_builder *b, nir_instr *instr, void *data)
+lower_fp8_to_f16_scalar_any(nir_builder *b, nir_op fp8_op, nir_def *fp8_def,
+                            unsigned fp8_comp, bool ftz16,
+                            struct hash_table *word_ht)
 {
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   unsigned n = alu->def.num_components;
-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-   const bool ftz16 = nir_is_denorm_flush_to_zero(
-      b->shader->info.float_controls_execution_mode, 16);
-
-   for (unsigned c = 0; c < n; ++c) {
-      nir_op fp8_op;
-      nir_def *fp8_def;
-      unsigned fp8_comp;
-      bool ok = resolve_fp8_scalar_src(alu->src[0].src.ssa,
-                                       alu->src[0].swizzle[c], &fp8_op,
-                                       &fp8_def, &fp8_comp);
-      assert(ok);
-      (void)ok;
-      nir_def *half = NULL;
-      bool hi_byte = false;
-      if ((fp8_op == nir_op_e5m22f || !ftz16) &&
-          resolve_packed_fp8_half_src(b, fp8_def, fp8_comp, &half, &hi_byte)) {
-         if (fp8_op == nir_op_e4m3fn2f)
-            comps[c] = lower_e4m3fn2f16_packed_half(b, half, hi_byte);
-         else
-            comps[c] = lower_e5m22f16_packed_half(b, half, hi_byte);
-         continue;
-      }
-      nir_def *sc = nir_channel(b, fp8_def, fp8_comp);
-      if (fp8_op == nir_op_e4m3fn2f)
-         comps[c] = lower_e4m3fn2f16_scalar(b, sc);
-      else
-         comps[c] = lower_e5m22f16_scalar(b, sc);
+   if (fp8_op == nir_op_e4m3fn2f && !ftz16) {
+      nir_def *paired =
+         try_lower_e4m3fn2f16_paired_word(b, word_ht, fp8_def, fp8_comp);
+      if (paired)
+         return paired;
    }
 
-   return nir_vec(b, comps, n);
+   nir_def *half = NULL;
+   bool hi_byte = false;
+   if ((fp8_op == nir_op_e5m22f || !ftz16) &&
+       resolve_packed_fp8_half_src(b, fp8_def, fp8_comp, &half, &hi_byte)) {
+      if (fp8_op == nir_op_e4m3fn2f)
+         return lower_e4m3fn2f16_packed_half(b, half, hi_byte);
+      return lower_e5m22f16_packed_half(b, half, hi_byte);
+   }
+
+   nir_def *sc = nir_channel(b, fp8_def, fp8_comp);
+   if (fp8_op == nir_op_e4m3fn2f)
+      return lower_e4m3fn2f16_scalar(b, sc);
+   return lower_e5m22f16_scalar(b, sc);
+}
+
+static bool
+lower_fp8_to_f16_shader(nir_shader *shader)
+{
+   const bool ftz16 = nir_is_denorm_flush_to_zero(
+      shader->info.float_controls_execution_mode, 16);
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+
+      nir_foreach_block(block, impl) {
+         struct hash_table *word_ht = NULL;
+
+         if (!ftz16) {
+            nir_foreach_instr(instr, block) {
+               if (!is_fp8_to_f16_op(instr, NULL))
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               for (unsigned c = 0; c < alu->def.num_components; ++c) {
+                  nir_op fp8_op;
+                  nir_def *fp8_def;
+                  unsigned fp8_comp;
+                  if (!resolve_fp8_scalar_src(alu->src[0].src.ssa,
+                                              alu->src[0].swizzle[c], &fp8_op,
+                                              &fp8_def, &fp8_comp) ||
+                      fp8_op != nir_op_e4m3fn2f)
+                     continue;
+                  nir_def *word = NULL;
+                  unsigned word_comp = 0, byte_idx = 0;
+                  if (resolve_packed_fp8_word_src(fp8_def, fp8_comp, &word,
+                                                  &word_comp, &byte_idx)) {
+                     if (!word_ht) {
+                        word_ht = _mesa_hash_table_create(
+                           NULL, hash_packed_word_key,
+                           equal_packed_word_key);
+                     }
+                     if (word_ht)
+                        packed_word_record_lane(word_ht, word, word_comp,
+                                                byte_idx);
+                  }
+               }
+            }
+         }
+
+         nir_foreach_instr_safe(instr, block) {
+            if (!is_fp8_to_f16_op(instr, NULL))
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            unsigned n = alu->def.num_components;
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            b.cursor = nir_before_instr(instr);
+
+            for (unsigned c = 0; c < n; ++c) {
+               nir_op fp8_op = nir_num_opcodes;
+               nir_def *fp8_def = NULL;
+               unsigned fp8_comp = 0;
+               bool ok = resolve_fp8_scalar_src(alu->src[0].src.ssa,
+                                                alu->src[0].swizzle[c], &fp8_op,
+                                                &fp8_def, &fp8_comp);
+               assert(ok);
+               (void)ok;
+               comps[c] = lower_fp8_to_f16_scalar_any(
+                  &b, fp8_op, fp8_def, fp8_comp, ftz16, word_ht);
+            }
+
+            nir_def_replace(&alu->def, nir_vec(&b, comps, n));
+            impl_progress = true;
+         }
+
+         _mesa_hash_table_destroy(word_ht, NULL);
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+
+   return progress;
 }
 
 static bool
@@ -752,8 +1124,8 @@ lower_f16_to_fp8_op(nir_builder *b, nir_instr *instr, void *data)
    nir_def *comps[NIR_MAX_VEC_COMPONENTS];
 
    for (unsigned c = 0; c < n; ++c) {
-      nir_def *f16_def;
-      unsigned f16_comp;
+      nir_def *f16_def = NULL;
+      unsigned f16_comp = 0;
       bool ok = resolve_f16_scalar_src(alu->src[0].src.ssa,
                                        alu->src[0].swizzle[c], &f16_def,
                                        &f16_comp);
@@ -804,44 +1176,116 @@ is_float8_op(const nir_instr *instr, const void *data)
    }
 }
 
-static nir_def *
-lower_float8_op(nir_builder *b, nir_instr *instr, void *data)
+static bool
+lower_float8_shader(nir_shader *shader)
 {
-   nir_alu_instr *alu = nir_instr_as_alu(instr);
-   nir_def *src = nir_ssa_for_alu_src(b, alu, 0);
-   unsigned n = alu->def.num_components;
-   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   const bool ftz16 = nir_is_denorm_flush_to_zero(
+      shader->info.float_controls_execution_mode, 16);
+   bool progress = false;
 
-   for (unsigned c = 0; c < n; ++c) {
-      nir_def *sc = nir_channel(b, src, c);
-      switch (alu->op) {
-      case nir_op_e4m3fn2f:
-         comps[c] = lower_e4m3fn2f_scalar(b, sc);
-         break;
-      case nir_op_e5m22f:
-         comps[c] = lower_e5m22f_scalar(b, sc);
-         break;
-      case nir_op_f2e4m3fn:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, false, false);
-         break;
-      case nir_op_f2e4m3fn_sat:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, true, false);
-         break;
-      case nir_op_f2e4m3fn_satfn:
-         comps[c] = lower_f2e4m3fn_scalar(b, sc, false, true);
-         break;
-      case nir_op_f2e5m2:
-         comps[c] = lower_f2e5m2_scalar(b, sc, false);
-         break;
-      case nir_op_f2e5m2_sat:
-         comps[c] = lower_f2e5m2_scalar(b, sc, true);
-         break;
-      default:
-         UNREACHABLE("unexpected opcode");
+   nir_foreach_function_impl(impl, shader) {
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+
+      nir_foreach_block(block, impl) {
+         struct hash_table *word_ht = NULL;
+
+         if (!ftz16) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->op != nir_op_e4m3fn2f)
+                  continue;
+               for (unsigned c = 0; c < alu->def.num_components; ++c) {
+                  nir_def *word = NULL;
+                  unsigned word_comp = 0, byte_idx = 0;
+                  if (resolve_packed_fp8_word_src(alu->src[0].src.ssa,
+                                                  alu->src[0].swizzle[c], &word,
+                                                  &word_comp, &byte_idx)) {
+                     if (!word_ht) {
+                        word_ht = _mesa_hash_table_create(
+                           NULL, hash_packed_word_key,
+                           equal_packed_word_key);
+                     }
+                     if (word_ht)
+                        packed_word_record_lane(word_ht, word, word_comp,
+                                                byte_idx);
+                  }
+               }
+            }
+         }
+
+         nir_foreach_instr_safe(instr, block) {
+            if (!is_float8_op(instr, NULL))
+               continue;
+
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            unsigned n = alu->def.num_components;
+            nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+            b.cursor = nir_before_instr(instr);
+
+            if (!ftz16 &&
+                (alu->op == nir_op_e4m3fn2f || alu->op == nir_op_e5m22f)) {
+               /* Every E4M3FN and E5M2 value is exactly representable in FP16.
+                * Decode in FP16 (sharing 32-bit SWAR unpacks across paired
+                * lanes) and widen with f2f32, which folds directly into
+                * mixed-width f32 FMA on AGX3 while halving live weight
+                * register width. */
+               unsigned save = b.fp_math_ctrl;
+               unsigned f2f32_ctrl =
+                  alu->fp_math_ctrl | nir_fp_preserve_sz_inf_nan;
+               for (unsigned c = 0; c < n; ++c) {
+                  nir_def *h = lower_fp8_to_f16_scalar_any(
+                     &b, alu->op, alu->src[0].src.ssa, alu->src[0].swizzle[c],
+                     false, word_ht);
+                  b.fp_math_ctrl = f2f32_ctrl;
+                  comps[c] = nir_f2f32(&b, h);
+                  b.fp_math_ctrl = save;
+               }
+            } else {
+               nir_def *src = nir_ssa_for_alu_src(&b, alu, 0);
+               for (unsigned c = 0; c < n; ++c) {
+                  nir_def *sc = nir_channel(&b, src, c);
+                  switch (alu->op) {
+                  case nir_op_e4m3fn2f:
+                     comps[c] = lower_e4m3fn2f_scalar(&b, sc);
+                     break;
+                  case nir_op_e5m22f:
+                     comps[c] = lower_e5m22f_scalar(&b, sc);
+                     break;
+                  case nir_op_f2e4m3fn:
+                     comps[c] = lower_f2e4m3fn_scalar(&b, sc, false, false);
+                     break;
+                  case nir_op_f2e4m3fn_sat:
+                     comps[c] = lower_f2e4m3fn_scalar(&b, sc, true, false);
+                     break;
+                  case nir_op_f2e4m3fn_satfn:
+                     comps[c] = lower_f2e4m3fn_scalar(&b, sc, false, true);
+                     break;
+                  case nir_op_f2e5m2:
+                     comps[c] = lower_f2e5m2_scalar(&b, sc, false);
+                     break;
+                  case nir_op_f2e5m2_sat:
+                     comps[c] = lower_f2e5m2_scalar(&b, sc, true);
+                     break;
+                  default:
+                     UNREACHABLE("unexpected opcode");
+                  }
+               }
+            }
+
+            nir_def_replace(&alu->def, nir_vec(&b, comps, n));
+            impl_progress = true;
+         }
+
+         _mesa_hash_table_destroy(word_ht, NULL);
       }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
-   return nir_vec(b, comps, n);
+   return progress;
 }
 
 bool
@@ -859,8 +1303,7 @@ agx_nir_lower_float8(nir_shader *shader)
       progress = nir_shader_lower_instructions(shader, is_e4m3fn_round_trip,
                                                lower_e4m3fn_round_trip, NULL);
    }
-   progress |= nir_shader_lower_instructions(shader, is_fp8_to_f16_op,
-                                             lower_fp8_to_f16_op, NULL);
+   progress |= lower_fp8_to_f16_shader(shader);
    const bool allow_f16_e4m3 =
       !nir_is_rounding_mode_rtz(shader->info.float_controls_execution_mode, 16);
    progress |= nir_shader_lower_instructions(shader, is_f16_to_fp8_op,
@@ -869,7 +1312,8 @@ agx_nir_lower_float8(nir_shader *shader)
    if (progress)
       nir_opt_dce(shader);
 
-   progress |= nir_shader_lower_instructions(shader, is_float8_op,
-                                             lower_float8_op, NULL);
-   return progress;
+   bool late = lower_float8_shader(shader);
+   if (late)
+      nir_opt_dce(shader);
+   return progress || late;
 }
