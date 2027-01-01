@@ -2386,6 +2386,7 @@ struct agx_outer_retry_counts {
    unsigned outer_retries;
    unsigned speculative_trials;
    unsigned rt_rescue_trials;
+   unsigned tight_hoist_rescues;
 };
 void agx_set_outer_retry_counts(struct agx_outer_retry_counts *counts);
 

@@ -25958,6 +25958,7 @@ struct agx_pack_gate {
    bool allow_same_occ_same_spills_le_gprs;
    bool allow_192_cut_retry;
    bool rejected;
+   bool hoist_ra_failed;
    unsigned rejected_gprs;
 
    /* Result: agx_context::skipped_texture_cliff of the trial. */
@@ -26651,6 +26652,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
 {
    if (pack_gate) {
       pack_gate->rejected = false;
+      pack_gate->hoist_ra_failed = false;
       pack_gate->rejected_gprs = 0;
       pack_gate->skipped_texture_cliff = false;
    }
@@ -27588,6 +27590,8 @@ after_schedule:
             m5_load_width_target, 0, hoist_max_dist_out, attempt, snap,
             pack_gate);
       }
+      if (pack_gate && !ctx->ra_mem_exhausted && ctx->m5_hoist_max_dist)
+         pack_gate->hoist_ra_failed = true;
       agx_set_refusal(ctx, "register allocation found no legal placement",
                       __LINE__);
       ralloc_free(ctx);
@@ -41316,13 +41320,19 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
          }
          const struct agx_occupancy cur_occ =
             agx_occupancy_for_register_count(out->nr_gprs);
+         bool retry_tight = false;
          for (unsigned ci = 0; ci < ncaps; ++ci) {
             const unsigned trial_hcap = trial_caps[ci];
             struct util_dynarray trial = {0};
             char refusal[AGX_REFUSAL_SIZE];
+            const bool rescue =
+               ci == 0 || (retry_tight && agx_trial_budget_inner_exhausted(false));
             bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
-            if (!ok && ci == 0u && !agx_compile_should_abort())
+            if (!ok && rescue && !agx_compile_should_abort()) {
                ok = agx_begin_trial_rescue(&trial, binary, prefix, refusal);
+               if (ok && retry_tight && agx_outer_retry_counts_tls)
+                  agx_outer_retry_counts_tls->tight_hoist_rescues++;
+            }
             struct agx_shader_info info = initial_out;
             struct agx_shader_key trial_key = initial_key;
             unsigned offset = 0;
@@ -41345,6 +41355,18 @@ agx_compile_function_core_impl(nir_shader *nir, nir_function_impl *impl,
                selected_sched_mode, AGX_HOIST_WINDOW, trial_hcap, 0, 0,
                selected_dense_cap, &trial_hoist_dist, NULL, &snap,
                &hoist_gate);
+            /* Keep a successful first schedule. If hoisting pushed a
+             * pressure-first, split-rematerialized shader out of its tier,
+             * let the tighter narrow-first cap recover it once. Dense
+             * compute schedules only hoist outside loops.
+             */
+            retry_tight =
+               ci == 0 && !ok && m5_main && !is_spilling && tier_limit > 44 &&
+               (hoist_gate.hoist_ra_failed || hoist_gate.rejected) &&
+               info.loop_mem_issue_dist > out->loop_mem_issue_dist &&
+               !selected_dense_cap &&
+               selected_sched_mode == AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST &&
+               selected_split_remat && selected_remat_cap == tier_limit;
             if (ok && trial_hoist_dist > 0 &&
                 agx3_compute_hoist_recovery_better(out, &info, tier_limit)) {
                util_dynarray_fini(binary);
