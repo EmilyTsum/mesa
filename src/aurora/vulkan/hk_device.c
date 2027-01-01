@@ -1349,6 +1349,17 @@ hk_device_trim_scratch_idle(struct hk_device *dev, int64_t now_ns,
    return freed;
 }
 
+/* All Borealis deferred-host-operation commands finish synchronously. A
+ * completed operation has no useful work left for an additional thread.
+ * Keep the common entrypoint unchanged for other drivers' compatibility
+ * paths that report VK_OPERATION_DEFERRED_KHR for completed work. */
+VKAPI_ATTR uint32_t VKAPI_CALL
+hk_GetDeferredOperationMaxConcurrencyKHR(UNUSED VkDevice device,
+                                         UNUSED VkDeferredOperationKHR operation)
+{
+   return 0;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_DeviceWaitIdle(VkDevice _device)
 {
