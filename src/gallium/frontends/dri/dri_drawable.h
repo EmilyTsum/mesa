@@ -60,6 +60,15 @@ struct dri_drawable
    int swap_interval;
 
    struct pipe_fence_handle *throttle_fence;
+   struct pipe_fence_handle *older_throttle_fence;
+   struct {
+      int64_t last_end;
+      int64_t last_wait;
+      int64_t window_start;
+      int64_t longest;
+      int64_t baseline;
+      uint8_t swaps, bursts;
+   } pacing;
    bool flushing; /* prevents recursion in dri_flush */
 
    /**

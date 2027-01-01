@@ -363,8 +363,17 @@ dri3_swap_buffers(__GLXDRIdrawable *pdraw, int64_t target_msc, int64_t divisor,
    struct dri3_drawable *priv = (struct dri3_drawable *) pdraw;
    unsigned flags = __DRI2_FLUSH_DRAWABLE;
 
-   if (flush)
+   if (flush) {
       flags |= __DRI2_FLUSH_CONTEXT;
+
+      /* Only ordinary swaps of the current window. Scheduled MSC swaps,
+       * adaptive sync intervals and off-screen drawables keep the old limit.
+       */
+      if (priv->loader_drawable.swap_interval == 0 &&
+          priv->loader_drawable.type == LOADER_DRI3_DRAWABLE_WINDOW &&
+          !target_msc && !divisor && !remainder)
+         flags |= __DRI2_FLUSH_UNCAPPED_WINDOW;
+   }
 
    return loader_dri3_swap_buffers_msc(&priv->loader_drawable,
                                        target_msc, divisor, remainder,

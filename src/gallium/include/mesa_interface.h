@@ -83,6 +83,8 @@ typedef struct {
 #define __DRI2_FLUSH_INVALIDATE_ANCILLARY (1 << 2)
 /* the flush may complete asynchronously (ST_FLUSH_ASYNC) */
 #define __DRI2_FLUSH_ASYNC (1 << 3)
+/* Ordinary interval-zero window swap, eligible for adaptive throttling. */
+#define __DRI2_FLUSH_UNCAPPED_WINDOW (1 << 4)
 
 enum __DRI2throttleReason {
    __DRI2_THROTTLE_SWAPBUFFER,

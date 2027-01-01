@@ -5282,6 +5282,8 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->generate_mipmap = agx_chip_g17_m5(agx_device(pscreen)->chip) ||
                            agx_chip_native_agx3(agx_device(pscreen)->chip);
 
+   /* Short renders can finish in bursts before the CPU sees a fence. */
+   caps->adaptive_swap_throttle = true;
    caps->clip_halfz = true;
    caps->prefer_real_buffer_in_constbuf0 = true;
    caps->npot_textures = true;
