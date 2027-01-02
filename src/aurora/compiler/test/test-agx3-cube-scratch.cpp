@@ -749,3 +749,110 @@ TEST(Agx3CubeScratch, Agx3cScanIgnoresNonSampleImmediateAliasingLodMode)
    agx_validate(b->shader, "agx3c non-sample lod_mode alias");
    ralloc_free(mem);
 }
+
+/* Verify single-pass agx3_register_budget() matches AGX3B/AGX3C/AGX3D
+ * MS-array and cube-scratch rules, and verify constrained-bank eviction with
+ * straddling 8-half vectors preserves bank bounds cleanly. */
+TEST(Agx3CubeScratch, SinglePassBudgetAndStraddlingVectorEviction)
+{
+   for (agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17G, AGX_CHIP_G18G}) {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      agx_shader_info out = {};
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
+
+      agx_index c_vals[3];
+      for (unsigned c = 0; c < 3; ++c)
+         c_vals[c] = agx_mov_imm(b, 32, c);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col = agx_collect_to(b, coords, 3);
+      for (unsigned c = 0; c < 3; ++c)
+         col->src[c] = c_vals[c];
+      agx_index loaded = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, loaded, coords, agx_immediate(0),
+                          agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                          agx_immediate(0), agx_null(), AGX_DIM_2D_MS_ARRAY,
+                          AGX_LOD_MODE_AUTO_LOD, 0xf, false, false);
+      agx_stop(b);
+
+      const unsigned expected =
+         chip == AGX_CHIP_G18G ? (unsigned)ROUND_DOWN_TO(AGX3D_NUM_REGS, 8) : 184u;
+      EXPECT_EQ(agx3_register_budget(b->shader), expected) << "chip " << chip;
+      ralloc_free(mem);
+   }
+
+   /* Pack the low 128 halves of AGX3B with live vec4 (8-half) vectors plus
+    * scalars, then force a low-bank-constrained 2-half scalar/vec2 destination
+    * so find_constrained_region() must skip straddling 8-half vector interiors
+    * and find_best_region_to_evict() must honor bank-constrained masks. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G16G);
+      key.has_scratch = true;
+      key.max_scratch_B = 4096;
+      agx_shader_info out = {};
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+      b->shader->nir->info.workgroup_size[0] = 32;
+      b->shader->nir->info.workgroup_size[1] = 1;
+      b->shader->nir->info.workgroup_size[2] = 1;
+
+      agx_index base = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+      const unsigned nr_vecs = 18;
+      agx_index vecs[18];
+      for (unsigned i = 0; i < nr_vecs; ++i) {
+         vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *col = agx_collect_to(b, vecs[i], 4);
+         for (unsigned c = 0; c < 4; ++c)
+            col->src[c] = agx_iadd(b, base, agx_immediate(i * 4 + c + 1), 0);
+      }
+
+      /* Constrained low-bank destination while 144 halves of vec4s are live. */
+      agx_index c2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *ccol = agx_collect_to(b, c2, 2);
+      ccol->src[0] = base;
+      ccol->src[1] = agx_iadd(b, base, agx_immediate(99), 0);
+      agx_index tex = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, tex, c2, agx_immediate(0), agx_immediate(0),
+                            agx_uniform(0, AGX_SIZE_64),
+                            agx_uniform(4, AGX_SIZE_64), agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *ts = agx_split(b, 4, tex);
+      for (unsigned c = 0; c < 4; ++c)
+         ts->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+
+      agx_index acc = ts->dest[0];
+      for (unsigned i = 0; i < nr_vecs; ++i) {
+         agx_instr *sp = agx_split(b, 4, vecs[i]);
+         for (unsigned c = 0; c < 4; ++c)
+            sp->dest[c] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_iadd(b, acc, sp->dest[0], 0);
+         acc = agx_iadd(b, acc, sp->dest[3], 0);
+      }
+      agx_export(b, acc, 16);
+      agx_stop(b);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            ASSERT_EQ(I->dest[0].type, AGX_INDEX_REGISTER);
+            EXPECT_LE(I->dest[0].value + 8u, 128u);
+         }
+      }
+      agx_validate(b->shader, "agx3b straddling vector eviction");
+      ralloc_free(mem);
+   }
+}

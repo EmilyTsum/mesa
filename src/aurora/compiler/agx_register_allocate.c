@@ -1125,15 +1125,11 @@ ssa_bank_range(const struct ra_ctx *rctx, unsigned ssa, unsigned *floor,
       *limit = MIN2(*limit, 192);
 }
 
-static bool
-region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
-                                  unsigned size)
+static void
+collect_evict_region_masks(const struct ra_ctx *rctx, unsigned bound,
+                           BITSET_WORD *bank_regs, BITSET_WORD *async_regs)
 {
-   if (!rctx->any_bank_constrained)
-      return false;
-
-   const unsigned end = MIN2(base + size, rctx->bound[RA_GPR]);
-   for (unsigned reg = reserved_size(rctx->shader); reg < end;) {
+   for (unsigned reg = reserved_size(rctx->shader); reg < bound;) {
       if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
          ++reg;
          continue;
@@ -1142,43 +1138,13 @@ region_has_bank_constrained_value(const struct ra_ctx *rctx, unsigned base,
       unsigned ssa = rctx->reg_to_ssa[reg];
       unsigned width = rctx->ncomps[ssa];
       assert(width && rctx->ssa_to_reg[ssa] == reg);
-      if (reg + width > base && ssa_has_bank_constraint(rctx, ssa))
-         return true;
+      if (bank_regs && ssa_has_bank_constraint(rctx, ssa))
+         BITSET_SET_COUNT(bank_regs, reg, width);
+      if (async_regs && BITSET_TEST(rctx->pending_async, ssa))
+         BITSET_SET_COUNT(async_regs, reg, width);
 
       reg += width;
    }
-
-   return false;
-}
-
-static bool
-region_has_pending_async(const struct ra_ctx *rctx, unsigned base,
-                         unsigned size)
-{
-   if (!rctx->pending_async || !rctx->shader->key ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
-      return false;
-   if (rctx->touched_async &&
-       util_dynarray_num_elements(rctx->touched_async, unsigned) == 0)
-      return false;
-
-   const unsigned end = MIN2(base + size, rctx->bound[RA_GPR]);
-   for (unsigned reg = reserved_size(rctx->shader); reg < end;) {
-      if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
-         ++reg;
-         continue;
-      }
-
-      unsigned ssa = rctx->reg_to_ssa[reg];
-      unsigned width = rctx->ncomps[ssa];
-      assert(width && rctx->ssa_to_reg[ssa] == reg);
-      if (reg + width > base && BITSET_TEST(rctx->pending_async, ssa))
-         return true;
-
-      reg += width;
-   }
-
-   return false;
 }
 
 /*
@@ -1196,7 +1162,9 @@ region_has_pending_async(const struct ra_ctx *rctx, unsigned base,
  */
 static unsigned
 find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
-                               BITSET_WORD *already_evicted, unsigned cap,
+                               BITSET_WORD *already_evicted,
+                               const BITSET_WORD *bank_regs,
+                               const BITSET_WORD *async_regs, unsigned cap,
                                unsigned floor, bool honor_banks, bool strict)
 {
    assert(util_is_power_of_two_or_zero(size) && "precondition");
@@ -1243,8 +1211,8 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
          /* Keep constrained values in their assigned bank across live-range
           * splitting. Otherwise a later destination can relocate a valid TEX
           * coordinate above the seven-bit COPY source range. */
-         if (honor_banks &&
-             region_has_bank_constrained_value(rctx, base, size))
+         if (honor_banks && bank_regs &&
+             ((bank_regs[word_idx] >> shift) & mask))
             continue;
 
          const BITSET_WORD occ =
@@ -1262,7 +1230,7 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
                   }
                }
             }
-            if (region_has_pending_async(rctx, base, size))
+            if (async_regs && ((async_regs[word_idx] >> shift) & mask))
                moves += 1024u;
          }
          if ((moves < best_moves) ^ invert) {
@@ -1278,7 +1246,7 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
       /* Keep constrained values in their assigned bank across live-range
        * splitting. Otherwise a later destination can relocate a valid TEX
        * coordinate above the seven-bit COPY source range. */
-      if (honor_banks && region_has_bank_constrained_value(rctx, base, size))
+      if (honor_banks && bank_regs && BITSET_TEST_COUNT(bank_regs, base, size))
          continue;
 
       /* Estimate the number of moves required if we pick this region */
@@ -1309,7 +1277,7 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
                   }
                }
             }
-            if (region_has_pending_async(rctx, base, size))
+            if (async_regs && BITSET_TEST_COUNT(async_regs, base, size))
                moves += 1024u;
          }
          if ((moves < best_moves) ^ invert) {
@@ -1324,8 +1292,9 @@ find_best_region_to_evict_impl(struct ra_ctx *rctx, unsigned size,
     * COPY destination.  If nothing fits down there, fall back to the whole
     * file rather than failing allocation outright. */
    if (best_base == ~0u && bound < rctx->bound[RA_GPR] && !strict)
-      return find_best_region_to_evict_impl(rctx, size, already_evicted, ~0u,
-                                            floor, honor_banks, strict);
+      return find_best_region_to_evict_impl(rctx, size, already_evicted,
+                                            bank_regs, async_regs, ~0u, floor,
+                                            honor_banks, strict);
 
    return best_base;
 }
@@ -1339,17 +1308,42 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size,
                           BITSET_WORD *already_evicted, unsigned cap,
                           unsigned floor, bool strict)
 {
+   BITSET_DECLARE(bank_regs, AGX_NUM_REGS);
+   BITSET_DECLARE(async_regs, AGX_NUM_REGS);
+   const bool want_bank = rctx->any_bank_constrained;
+   const bool want_async =
+      rctx->pending_async && rctx->shader->key &&
+      agx_isa_is_agx3(rctx->shader->key->dev.encoding) &&
+      (!rctx->touched_async ||
+       util_dynarray_num_elements(rctx->touched_async, unsigned) > 0);
+   BITSET_WORD *bank_mask = NULL;
+   BITSET_WORD *async_mask = NULL;
+
+   if (want_bank) {
+      BITSET_ZERO(bank_regs);
+      bank_mask = bank_regs;
+   }
+   if (want_async) {
+      BITSET_ZERO(async_regs);
+      async_mask = async_regs;
+   }
+   if (bank_mask || async_mask)
+      collect_evict_region_masks(rctx, rctx->bound[RA_GPR], bank_mask,
+                                 async_mask);
+
    /* Prefer not to disturb bank-constrained values. */
    unsigned base = find_best_region_to_evict_impl(
-      rctx, size, already_evicted, cap, floor, true, strict);
+      rctx, size, already_evicted, bank_mask, async_mask, cap, floor, true,
+      strict);
 
    /* They are not immovable, though: the free halves around them can all be
     * unreachable even though demand fits the file (CS2 fills G17P's low bank
     * with alternating pinned 32-bit scalars and the high bank solid). Evict
     * them too; the caller re-places each one inside its own bank. */
    if (base == ~0u) {
-      base = find_best_region_to_evict_impl(rctx, size, already_evicted, cap,
-                                            floor, false, strict);
+      base = find_best_region_to_evict_impl(rctx, size, already_evicted,
+                                            bank_mask, async_mask, cap, floor,
+                                            false, strict);
    }
 
    /* Still nothing legal: finish allocation consistently anywhere and refuse
@@ -1358,7 +1352,8 @@ find_best_region_to_evict(struct ra_ctx *rctx, unsigned size,
     * out of bounds in release builds. */
    if (base == ~0u) {
       rctx->shader->ra_failed = true;
-      base = find_best_region_to_evict_impl(rctx, size, already_evicted, ~0u, 0,
+      base = find_best_region_to_evict_impl(rctx, size, already_evicted,
+                                            bank_mask, async_mask, ~0u, 0,
                                             false, false);
    }
 
@@ -1465,9 +1460,15 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
             continue;
          if (base < minimum)
             continue;
+         /* Live values occupy contiguous disjoint ranges, so a live value
+          * starts below `base` and extends into `[base, base + span)` iff
+          * `base` sits inside its interior (`reg_to_ssa[base] == UINT32_MAX`). */
+         if (BITSET_TEST(rctx->used_regs[RA_GPR], base) &&
+             rctx->reg_to_ssa[base] == UINT32_MAX)
+            continue;
          unsigned moves = 0;
          bool valid = true;
-         for (unsigned reg = reserved_size(rctx->shader); reg < limit;) {
+         for (unsigned reg = base; reg < base + span;) {
             if (!BITSET_TEST(rctx->used_regs[RA_GPR], reg)) {
                ++reg;
                continue;
@@ -1475,27 +1476,22 @@ find_constrained_region(struct ra_ctx *rctx, unsigned count, unsigned minimum,
             unsigned ssa = rctx->reg_to_ssa[reg];
             unsigned width = rctx->ncomps[ssa];
             assert(width && rctx->ssa_to_reg[ssa] == reg);
-            if (reg < base + span && reg + width > base) {
-               /* G17P's grounded half COPY has a seven-bit destination. A
-                * constrained result shuffle cannot preserve a half victim in
-                * the high bank, so choose another initial victim region. */
-               if (ssa_has_bank_constraint(rctx, ssa) ||
-                   (avoid_half && rctx->sizes[ssa] == AGX_SIZE_16)) {
-                  valid = false;
-                  break;
-               }
-               if (reg < base || reg + width > base + span) {
-                  valid = false;
-                  break;
-               }
-               moves += width / agx_size_align_16(rctx->sizes[ssa]);
-               /* Avoid evicting a still-in-flight async load/texture result:
-                * emitting a relocation copy reads the destination register and
-                * stalls the hardware scoreboard before the next async op can
-                * issue, serializing independent texture/memory fetches. */
-               if (rctx->pending_async && BITSET_TEST(rctx->pending_async, ssa))
-                  moves += 1024u;
+            /* G17P's grounded half COPY has a seven-bit destination. A
+             * constrained result shuffle cannot preserve a half victim in
+             * the high bank, so choose another initial victim region. */
+            if (ssa_has_bank_constraint(rctx, ssa) ||
+                (avoid_half && rctx->sizes[ssa] == AGX_SIZE_16) ||
+                reg + width > base + span) {
+               valid = false;
+               break;
             }
+            moves += width / agx_size_align_16(rctx->sizes[ssa]);
+            /* Avoid evicting a still-in-flight async load/texture result:
+             * emitting a relocation copy reads the destination register and
+             * stalls the hardware scoreboard before the next async op can
+             * issue, serializing independent texture/memory fetches. */
+            if (rctx->pending_async && BITSET_TEST(rctx->pending_async, ssa))
+               moves += 1024u;
             reg += width;
          }
          if (valid && rctx->agx3c_late_read && rctx->has_late_read_cool) {
@@ -2255,7 +2251,9 @@ g17p_align8_block_is_empty(const struct ra_ctx *rctx, unsigned reg)
    unsigned base = reg & ~7u;
    if (base + 8u > rctx->bound[RA_GPR])
       return false;
-   return !BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], base, 8u);
+   return ((rctx->used_regs[RA_GPR][base / BITSET_WORDBITS] >>
+            (base % BITSET_WORDBITS)) &
+           0xffu) == 0;
 }
 
 static unsigned
@@ -2318,19 +2316,73 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
    if (best_cost == 0 && !best_hits_phi && !best_spill && !check_vec4_split)
       return first_reg;
 
+   /* Live partner registers do not change across this search. For even-aligned
+    * candidates where every partner offset's full 32-bit word `[off & ~1,
+    * (off | 1)]` fits inside `[0, count)`, every free candidate is disjoint
+    * from every live partner's 32-bit word (`my_r != p_r` always holds), so
+    * the mod-3 conflict cost depends only on `(cand >> 1) % 3`. Precompute the
+    * 3-entry table once before scanning candidates instead of chasing partner
+    * arrays on every slot. */
+   uint32_t bank_cost[3] = {0, 0, 0};
+   bool use_bank_lut = false;
+   if (has_coread && count >= 2 && (align & 1u) == 0) {
+      const struct g17p_coread_entry *e = &rctx->g17p_coread[ssa];
+      const unsigned bound = rctx->bound[RA_GPR];
+      use_bank_lut = true;
+      for (unsigned i = 0; i < e->nr; ++i) {
+         if ((e->offsets[i] | 1u) >= count) {
+            use_bank_lut = false;
+            break;
+         }
+         unsigned p = e->partners[i];
+         if (!BITSET_TEST(rctx->visited, p))
+            continue;
+         unsigned p_reg = rctx->ssa_to_reg[p];
+         if (p_reg >= bound || !BITSET_TEST(rctx->used_regs[RA_GPR], p_reg) ||
+             rctx->reg_to_ssa[p_reg] != p)
+            continue;
+         unsigned p_bank = (p_reg >> 1) % 3u;
+         unsigned off_bank = (e->offsets[i] >> 1) % 3u;
+         unsigned conflict_bank = (p_bank + 3u - off_bank) % 3u;
+         bank_cost[conflict_bank] += e->weights[i];
+      }
+   }
+
    unsigned best_reg = first_reg;
    bool best_splits_vec4 = check_vec4_split;
    const unsigned start = ALIGN_POT(lo, align);
    const unsigned hwm_limit = MIN2(limit, *rctx->count[RA_GPR]);
+   const bool single_word =
+      count <= BITSET_WORDBITS && align >= count &&
+      util_is_power_of_two_nonzero(align);
+   const BITSET_WORD cand_mask =
+      count == BITSET_WORDBITS ? ~((BITSET_WORD)0)
+                               : (((BITSET_WORD)1 << count) - 1u);
 
    for (unsigned cand = start; cand + count <= hwm_limit; cand += align) {
-      if (cand == first_reg ||
-          BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], cand, count) ||
-          (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count)))
+      if (cand == first_reg)
          continue;
-      uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
+      if (single_word) {
+         const unsigned w = cand / BITSET_WORDBITS;
+         const unsigned sh = cand % BITSET_WORDBITS;
+         if (((rctx->used_regs[RA_GPR][w] >> sh) & cand_mask) ||
+             (avoid_mask && ((avoid_mask[w] >> sh) & cand_mask)))
+            continue;
+      } else if (BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], cand, count) ||
+                 (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count))) {
+         continue;
+      }
+      uint32_t c = !has_coread ? 0
+                   : use_bank_lut ? bank_cost[(cand >> 1) % 3u]
+                                  : g17p_coread_bank_cost(rctx, ssa, cand);
       uint32_t sp = g17p_late_read_recency(rctx, cand, count);
-      bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
+      bool hits_phi =
+         phi_targets &&
+         (single_word
+             ? (((phi_targets[cand / BITSET_WORDBITS] >>
+                  (cand % BITSET_WORDBITS)) &
+                 cand_mask) != 0)
+             : BITSET_TEST_COUNT(phi_targets, cand, count));
       bool splits_vec4 =
          count <= 4 && rctx->has_vec8 && g17p_align8_block_is_empty(rctx, cand);
       /* Never steal an enclosing loop-header phi target for a bank-conflict
@@ -2385,13 +2437,29 @@ g17p_pick_bank_free_reg(const struct ra_ctx *rctx, unsigned ssa,
       MAX2(start, hwm_limit >= count ? ALIGN_POT(hwm_limit - count + 1u, align)
                                      : start);
    for (unsigned cand = above_start; cand + count <= tier_limit; cand += align) {
-      if (cand == first_reg ||
-          BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], cand, count) ||
-          (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count)))
+      if (cand == first_reg)
          continue;
-      uint32_t c = has_coread ? g17p_coread_bank_cost(rctx, ssa, cand) : 0;
+      if (single_word) {
+         const unsigned w = cand / BITSET_WORDBITS;
+         const unsigned sh = cand % BITSET_WORDBITS;
+         if (((rctx->used_regs[RA_GPR][w] >> sh) & cand_mask) ||
+             (avoid_mask && ((avoid_mask[w] >> sh) & cand_mask)))
+            continue;
+      } else if (BITSET_TEST_COUNT(rctx->used_regs[RA_GPR], cand, count) ||
+                 (avoid_mask && BITSET_TEST_COUNT(avoid_mask, cand, count))) {
+         continue;
+      }
+      uint32_t c = !has_coread ? 0
+                   : use_bank_lut ? bank_cost[(cand >> 1) % 3u]
+                                  : g17p_coread_bank_cost(rctx, ssa, cand);
       uint32_t sp = g17p_late_read_recency(rctx, cand, count);
-      bool hits_phi = phi_targets && BITSET_TEST_COUNT(phi_targets, cand, count);
+      bool hits_phi =
+         phi_targets &&
+         (single_word
+             ? (((phi_targets[cand / BITSET_WORDBITS] >>
+                  (cand % BITSET_WORDBITS)) &
+                 cand_mask) != 0)
+             : BITSET_TEST_COUNT(phi_targets, cand, count));
       bool splits_vec4 =
          count <= 4 && rctx->has_vec8 && g17p_align8_block_is_empty(rctx, cand);
       bool better = false;
@@ -5532,53 +5600,10 @@ agx3b_instr_needs_packed_array_scratch(const agx_instr *I)
    return false;
 }
 
-static unsigned
-agx3_cube_register_budget(agx_context *ctx)
-{
-   unsigned budget = AGX3B_NUM_REGS;
-   unsigned alignment = 8;
-   bool shared_cem = false, packed_layer = false;
-   agx_foreach_instr_global(ctx, I) {
-      agx_foreach_ssa_dest(I, d)
-         alignment = MAX2(alignment,
-                         util_next_power_of_two(agx_index_size_16(I->dest[d])));
-      if (agx3b_instr_needs_packed_array_scratch(I)) {
-         budget = MIN2(budget, AGX3B_NUM_REGS - 8);
-         packed_layer = true;
-         continue;
-      }
-      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
-          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
-         continue;
-
-      /* A plain cube sample stages a register level or bias with CEM's face
-       * in a form that encodes the face's high bit, so only the level needs
-       * a seven-bit register, and RA keeps it there (texture_gpr). A cube
-       * array stages its face in a seven-bit field, from its own CEM scratch
-       * (agx3_reserve_cube_scratch) where it has one. The bias with
-       * minimum also places a packed word above the allocation. */
-      const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
-      const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
-      /* With its own scratch, nothing sits above the allocation: a cube-array
-       * register-LOD sample reuses its dead cem_scratch[1] word for the packed
-       * layer after both CEM finalizers finish. */
-      budget = MIN2(budget,
-                    ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
-                       ? AGX3B_CUBE_ARRAY_MAX_REGS
-                       : own_scratch ? AGX3B_NUM_REGS : AGX3B_CUBE_MAX_REGS);
-      shared_cem |= !own_scratch;
-   }
-   /* The shared CEM scratch and any prepacked array/layer word both sit
-    * above the allocation, below half 191. */
-   if (shared_cem && packed_layer)
-      budget = MIN2(budget, AGX3B_NUM_REGS - 16);
-   return ROUND_DOWN_TO(budget, alignment);
-}
-
 /* Optional 576-thread occupancy cap for AGX3B own-scratch cube/cube-array
  * shaders. Keeps moderate-spill passes at <= 184 total halves (including any
  * 2-half ms_array_scratch transient word), while letting heavy-spilling shaders
- * fall back to agx3_cube_register_budget()'s full hardware file via
+ * fall back to agx3_register_budget()'s full hardware file via
  * agx_sampled_cap_spills_excessive(). */
 static unsigned
 agx3_cube_optional_cap(agx_context *ctx)
@@ -5691,10 +5716,64 @@ unsigned
 agx3_register_budget(agx_context *ctx)
 {
    const bool narrow_file = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   unsigned budget = narrow_file
-      ? agx3_cube_register_budget(ctx)
-      : ROUND_DOWN_TO(ctx->key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS,
-                      ra_file_alignment(ctx));
+   const bool check_ms_array =
+      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->key->dev.emit_agx3d &&
+      ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble;
+
+   unsigned alignment = 8;
+   unsigned budget =
+      narrow_file ? AGX3B_NUM_REGS
+                  : (ctx->key->dev.emit_agx3d ? AGX3D_NUM_REGS : AGX3C_NUM_REGS);
+   bool shared_cem = false, packed_layer = false, has_ms_array = false;
+
+   agx_foreach_instr_global(ctx, I) {
+      agx_foreach_ssa_dest(I, d)
+         alignment = MAX2(alignment,
+                          util_next_power_of_two(agx_index_size_16(I->dest[d])));
+
+      if (check_ms_array && !has_ms_array &&
+          (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          I->dim == AGX_DIM_2D_MS_ARRAY) {
+         has_ms_array = true;
+      }
+
+      if (!narrow_file)
+         continue;
+
+      if (agx3b_instr_needs_packed_array_scratch(I)) {
+         budget = MIN2(budget, AGX3B_NUM_REGS - 8);
+         packed_layer = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs < 6 ||
+          (I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY))
+         continue;
+
+      /* A plain cube sample stages a register level or bias with CEM's face
+       * in a form that encodes the face's high bit, so only the level needs
+       * a seven-bit register, and RA keeps it there (texture_gpr). A cube
+       * array stages its face in a seven-bit field, from its own CEM scratch
+       * (agx3_reserve_cube_scratch) where it has one. The bias with
+       * minimum also places a packed word above the allocation. */
+      const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
+      const bool own_scratch = !I->agx3_cube_scalar_coords && I->nr_srcs == 7;
+      /* With its own scratch, nothing sits above the allocation: a cube-array
+       * register-LOD sample reuses its dead cem_scratch[1] word for the packed
+       * layer after both CEM finalizers finish. */
+      budget = MIN2(budget,
+                    ((I->dim == AGX_DIM_CUBE_ARRAY && !own_scratch) || bias_min)
+                       ? AGX3B_CUBE_ARRAY_MAX_REGS
+                       : own_scratch ? AGX3B_NUM_REGS : AGX3B_CUBE_MAX_REGS);
+      shared_cem |= !own_scratch;
+   }
+
+   /* The shared CEM scratch and any prepacked array/layer word both sit
+    * above the allocation, below half 191. */
+   if (narrow_file && shared_cem && packed_layer)
+      budget = MIN2(budget, AGX3B_NUM_REGS - 16);
+
+   budget = ROUND_DOWN_TO(budget, alignment);
 
    /* A multisample-array read packs its normalized layer beside another
     * operand, and the packer reserves one transient word for it immediately
@@ -5712,18 +5791,8 @@ agx3_register_budget(agx_context *ctx)
     * that used halves 184..191 now spills them instead; one that did not, and
     * every fragment without such a read, keeps the whole file.
     */
-   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       !ctx->key->dev.emit_agx3d &&
-       ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble) {
-      agx_foreach_instr_global(ctx, I) {
-         if ((I->op == AGX_OPCODE_TEXTURE_LOAD ||
-              I->op == AGX_OPCODE_IMAGE_LOAD) &&
-             I->dim == AGX_DIM_2D_MS_ARRAY) {
-            budget = MIN2(budget, 184);
-            break;
-         }
-      }
-   }
+   if (has_ms_array)
+      budget = MIN2(budget, 184);
 
    return budget;
 }

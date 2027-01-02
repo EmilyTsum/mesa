@@ -2441,3 +2441,104 @@ TEST(RegisterCache, PostRaDeadCopiesForwardDestOverlappingAndZext16)
       }
    }
 }
+
+/* Verify sparse active-entry tracking and monotonic sequence numbering in
+ * agx_opt_postra_dead_copies():
+ *  1. Monotonic seq across blocks: a touch of r6 in block 0 must not block
+ *     backward def-to-copy coalescing into r6 in block 1, while an intervening
+ *     touch of r6 inside block 1 must still block it.
+ *  2. Half-register overlap invalidation: reading or writing the odd upper
+ *     half (r4h, half 9) of a tracked 32-bit copy or def at r4 (halves 8..9)
+ *     must invalidate the entry at index 8.
+ *  3. Non-safe ops (barriers) must clear active_copies / active_defs. */
+TEST(RegisterCache, PostraDeadCopiesSparseTrackingBoundaries)
+{
+   /* 1a. Touch in predecessor block does not poison successor block's coalescing. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G16G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = true;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      b->cursor = agx_after_block(b0);
+      agx_iadd_to(b, reg(12), reg(0), reg(2), 0);
+      agx_unit_test(b, reg(12));
+
+      b->cursor = agx_after_block(b1);
+      agx_instr *prod = agx_iadd_to(b, reg(8), reg(0), reg(2), 0);
+      agx_bitop_to(b, reg(12), reg(8), agx_zero(), UTIL_LUT2(a));
+      agx_unit_test(b, reg(12));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 1u);
+      EXPECT_EQ(prod->dest[0].value, 12u);
+   }
+
+   /* 1b. Intervening read of destination in same block blocks coalescing. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G16G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *b0 = agx_start_block(b->shader);
+
+      b->cursor = agx_after_block(b0);
+      agx_instr *prod = agx_iadd_to(b, reg(8), reg(0), reg(2), 0);
+      agx_unit_test(b, reg(12));
+      agx_bitop_to(b, reg(12), reg(8), agx_zero(), UTIL_LUT2(a));
+      agx_unit_test(b, reg(12));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 0u);
+      EXPECT_EQ(prod->dest[0].value, 8u);
+   }
+
+   /* 2. Odd-half read (half 9 = r4h) invalidates tracked 32-bit copy at r4 (8..9). */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G16G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *b0 = agx_start_block(b->shader);
+
+      b->cursor = agx_after_block(b0);
+      agx_bitop_to(b, reg(8), reg(2), agx_zero(), UTIL_LUT2(a));
+      agx_unit_test(b, agx_register(9, AGX_SIZE_16));
+      agx_instr *use = agx_iadd_to(b, reg(10), reg(8), reg(4), 0);
+      agx_unit_test(b, reg(10));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 0u);
+      EXPECT_EQ(use->src[0].value, 8u);
+   }
+
+   /* 3. Barrier clears tracked copies so forwarding cannot cross it. */
+   {
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, AGX_CHIP_G16G);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->any_cf = false;
+      agx_block *b0 = agx_start_block(b->shader);
+
+      b->cursor = agx_after_block(b0);
+      agx_bitop_to(b, reg(8), reg(2), agx_zero(), UTIL_LUT2(a));
+      agx_threadgroup_barrier(b);
+      agx_instr *use = agx_iadd_to(b, reg(10), reg(8), reg(4), 0);
+      agx_unit_test(b, reg(10));
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_postra_dead_copies(b->shader), 0u);
+      EXPECT_EQ(use->src[0].value, 8u);
+   }
+}

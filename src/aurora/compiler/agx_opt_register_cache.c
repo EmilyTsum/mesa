@@ -2382,27 +2382,45 @@ struct agx_dead_def_entry {
 };
 
 static void
-agx_kill_copy_touching(struct agx_dead_copy_entry copies[AGX_NUM_REGS],
-                       unsigned reg, unsigned nr)
+agx_kill_copy_touching(const struct agx_dead_copy_entry copies[AGX_NUM_REGS],
+                       BITSET_WORD *active_copies, unsigned reg, unsigned nr)
 {
-   for (unsigned r = 0; r < AGX_NUM_REGS; ++r) {
-      if (!copies[r].def)
-         continue;
+   unsigned r;
+   BITSET_FOREACH_SET(r, active_copies, AGX_NUM_REGS) {
       if (agx_regs_overlap(copies[r].dst, copies[r].count, reg, nr) ||
           agx_regs_overlap(copies[r].src, copies[r].src_count, reg, nr))
-         copies[r].def = NULL;
+         BITSET_CLEAR(active_copies, r);
    }
 }
 
 static void
-agx_kill_def_touching(struct agx_dead_def_entry defs[AGX_NUM_REGS],
-                      unsigned reg, unsigned nr)
+agx_kill_copy_dst_touching(const struct agx_dead_copy_entry copies[AGX_NUM_REGS],
+                           BITSET_WORD *active_copies, unsigned reg,
+                           unsigned nr)
 {
-   for (unsigned r = 0; r < AGX_NUM_REGS; ++r) {
-      if (!defs[r].def)
-         continue;
-      if (agx_regs_overlap(defs[r].dst, defs[r].count, reg, nr))
-         defs[r].def = NULL;
+   /* Tracked copies are indexed by dst with count <= 2, so only entries in
+    * [reg - 1, reg + nr) can have dst overlapping [reg, reg + nr). */
+   const unsigned lo = reg > 0 ? reg - 1 : 0;
+   const unsigned hi = MIN2(reg + nr, (unsigned)AGX_NUM_REGS);
+   for (unsigned r = lo; r < hi; ++r) {
+      if (BITSET_TEST(active_copies, r) &&
+          agx_regs_overlap(copies[r].dst, copies[r].count, reg, nr))
+         BITSET_CLEAR(active_copies, r);
+   }
+}
+
+static void
+agx_kill_def_touching(const struct agx_dead_def_entry defs[AGX_NUM_REGS],
+                      BITSET_WORD *active_defs, unsigned reg, unsigned nr)
+{
+   /* Tracked defs are indexed by dst with count <= 2, so only entries in
+    * [reg - 1, reg + nr) can overlap [reg, reg + nr). */
+   const unsigned lo = reg > 0 ? reg - 1 : 0;
+   const unsigned hi = MIN2(reg + nr, (unsigned)AGX_NUM_REGS);
+   for (unsigned r = lo; r < hi; ++r) {
+      if (BITSET_TEST(active_defs, r) &&
+          agx_regs_overlap(defs[r].dst, defs[r].count, reg, nr))
+         BITSET_CLEAR(active_defs, r);
    }
 }
 
@@ -2431,13 +2449,18 @@ agx_opt_postra_dead_copies(agx_context *ctx)
    unsigned removed = 0;
    struct agx_dead_copy_entry copies[AGX_NUM_REGS];
    struct agx_dead_def_entry defs[AGX_NUM_REGS];
-   uint32_t last_touch[AGX_NUM_REGS];
+   uint32_t last_touch[AGX_NUM_REGS] = {0};
+   BITSET_DECLARE(active_copies, AGX_NUM_REGS);
+   BITSET_DECLARE(active_defs, AGX_NUM_REGS);
+   uint32_t seq = 0;
 
    agx_foreach_block(ctx, block) {
-      memset(copies, 0, sizeof(copies));
-      memset(defs, 0, sizeof(defs));
-      memset(last_touch, 0, sizeof(last_touch));
-      uint32_t seq = 0;
+      BITSET_ZERO(active_copies);
+      BITSET_ZERO(active_defs);
+      if (unlikely(seq > UINT32_MAX / 2u)) {
+         memset(last_touch, 0, sizeof(last_touch));
+         seq = 0;
+      }
 
       agx_foreach_instr_in_block_safe(block, I) {
          seq++;
@@ -2464,10 +2487,11 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                 (src.size != AGX_SIZE_16 && src.size != AGX_SIZE_32))
                continue;
             const unsigned nr = src.size == AGX_SIZE_32 ? 2u : 1u;
-            if (src.value + nr > AGX_NUM_REGS)
+            if (src.value + nr > AGX_NUM_REGS ||
+                !BITSET_TEST(active_copies, src.value))
                continue;
             struct agx_dead_copy_entry e = copies[src.value];
-            if (!e.def || e.dst != src.value || e.count != nr)
+            if (e.dst != src.value || e.count != nr)
                continue;
 
             bool can_forward = false;
@@ -2495,7 +2519,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                continue;
 
             agx_remove_instruction(e.def);
-            copies[e.dst].def = NULL;
+            BITSET_CLEAR(active_copies, e.dst);
             I->src[s].value = e.src;
             if (narrow_to_16)
                I->src[s].size = AGX_SIZE_16;
@@ -2530,9 +2554,10 @@ agx_opt_postra_dead_copies(agx_context *ctx)
           * r_dst. For load/input producers, also require P itself did not read
           * r_dst (`last_touch < d.seq`), and for async loads require an
           * in-block wait-carrying ALU consumer to retire the wait cleanly. */
-         if (is_copy && I->src[0].discard) {
+         if (is_copy && I->src[0].discard &&
+             BITSET_TEST(active_defs, copy_src)) {
             struct agx_dead_def_entry d = defs[copy_src];
-            if (d.def && d.dst == copy_src && d.count == copy_count &&
+            if (d.dst == copy_src && d.count == copy_count &&
                 agx_def_can_coalesce_to_copy(ctx, d.def, copy_src, copy_dst,
                                              copy_count)) {
                const bool is_load_def = agx_is_coalesceable_load_op(d.def);
@@ -2551,10 +2576,14 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                   d.def->dest[0].value = copy_dst;
                   d.def->dest[0].cache = false;
                   agx_remove_instruction(I);
-                  agx_kill_copy_touching(copies, copy_dst, copy_count);
-                  agx_kill_copy_touching(copies, copy_src, copy_count);
-                  agx_kill_def_touching(defs, copy_dst, copy_count);
-                  agx_kill_def_touching(defs, copy_src, copy_count);
+                  agx_kill_copy_touching(copies, active_copies, copy_dst,
+                                         copy_count);
+                  agx_kill_copy_touching(copies, active_copies, copy_src,
+                                         copy_count);
+                  agx_kill_def_touching(defs, active_defs, copy_dst,
+                                        copy_count);
+                  agx_kill_def_touching(defs, active_defs, copy_src,
+                                        copy_count);
                   for (unsigned c = 0; c < copy_count; ++c) {
                      last_touch[copy_dst + c] = seq;
                      last_touch[copy_src + c] = seq;
@@ -2565,6 +2594,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                      .count = (uint8_t)copy_count,
                      .seq = d.seq,
                   };
+                  BITSET_SET(active_defs, copy_dst);
                   removed++;
                   continue;
                }
@@ -2578,12 +2608,8 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             const unsigned rn = agx_index_size_16(I->src[s]);
             for (unsigned c = 0; c < rn && r + c < AGX_NUM_REGS; ++c)
                last_touch[r + c] = seq;
-            for (unsigned c = 0; c < AGX_NUM_REGS; ++c) {
-               if (copies[c].def &&
-                   agx_regs_overlap(copies[c].dst, copies[c].count, r, rn))
-                  copies[c].def = NULL;
-            }
-            agx_kill_def_touching(defs, r, rn);
+            agx_kill_copy_dst_touching(copies, active_copies, r, rn);
+            agx_kill_def_touching(defs, active_defs, r, rn);
          }
 
          /* Conservatively reset across scratch-using texture/image/barrier/
@@ -2622,8 +2648,8 @@ agx_opt_postra_dead_copies(agx_context *ctx)
               I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
               I->op == AGX_OPCODE_TEXTURE_LOAD ||
               I->op == AGX_OPCODE_IMAGE_LOAD)) {
-            memset(copies, 0, sizeof(copies));
-            memset(defs, 0, sizeof(defs));
+            BITSET_ZERO(active_copies);
+            BITSET_ZERO(active_defs);
             continue;
          }
 
@@ -2635,14 +2661,14 @@ agx_opt_postra_dead_copies(agx_context *ctx)
             const unsigned n = agx_index_size_16(dest);
             if (dest.type != AGX_INDEX_REGISTER || dest.memory ||
                 dest.value + n > AGX_NUM_REGS) {
-               memset(copies, 0, sizeof(copies));
-               memset(defs, 0, sizeof(defs));
+               BITSET_ZERO(active_copies);
+               BITSET_ZERO(active_defs);
                goto next_instr;
             }
             for (unsigned c = 0; c < n; ++c)
                last_touch[dest.value + c] = seq;
-            agx_kill_copy_touching(copies, dest.value, n);
-            agx_kill_def_touching(defs, dest.value, n);
+            agx_kill_copy_touching(copies, active_copies, dest.value, n);
+            agx_kill_def_touching(defs, active_defs, dest.value, n);
          }
 
          unsigned zext_dst = 0, zext_src = 0;
@@ -2654,6 +2680,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                .count = (uint8_t)copy_count,
                .src_count = (uint8_t)copy_count,
             };
+            BITSET_SET(active_copies, copy_dst);
          } else {
             if (agx_is_agx3d(&ctx->key->dev) &&
                 agx_is_zext16_reg_copy(I, &zext_dst, &zext_src)) {
@@ -2664,6 +2691,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                   .count = 2,
                   .src_count = 1,
                };
+               BITSET_SET(active_copies, zext_dst);
             }
             if (I->nr_dests == 1 &&
                 (I->op == AGX_OPCODE_MOV_IMM ||
@@ -2685,6 +2713,7 @@ agx_opt_postra_dead_copies(agx_context *ctx)
                      .count = (uint8_t)n,
                      .seq = seq,
                   };
+                  BITSET_SET(active_defs, r);
                }
             }
          }
