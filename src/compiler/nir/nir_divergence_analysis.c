@@ -890,6 +890,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_unpack_local_pixel_agx:
    case nir_intrinsic_unpack_format_agx:
    case nir_intrinsic_pack_format_agx:
+   case nir_intrinsic_unpack_hfp8_agx:
+   case nir_intrinsic_pack_hfp8_agx:
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddx_coarse:

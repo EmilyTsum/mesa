@@ -658,3 +658,121 @@ agx3_rgb10a2_unpack_encode_g18g(
    return agx3_bind_compose(enc, AGX3_MN_unpack, agx3_bind_ep(enc, 0),
                            base, 6, fields, n, out, length);
 }
+
+bool
+agx3_unpack_hfp8_encode(enum agx_isa_encoding enc,
+                        const struct agx3_unpack_hfp8_desc *d,
+                        uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL || d == NULL)
+      return false;
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+
+   if (!agx_encoding_is_g17_class(enc) ||
+       (d->format != AGX3_HFP8_E4M3FN && d->format != AGX3_HFP8_E5M2) ||
+       (!d->dest_bf16 && (d->dest & 1)) ||
+       d->src >= 256 || (d->src_cache && d->src_discard) ||
+       (d->wait_mask & ~0xffu))
+      return false;
+
+   const unsigned dest_halves =
+      (d->dest_bf16 ? 1u : 2u) * (d->two_lanes ? 2u : 1u);
+   if ((unsigned)d->dest + dest_halves > 256u)
+      return false;
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 2),
+      KV(10, d->dest_bf16 ? 4 : 2),
+      KV(25, 2),
+      KV(26, 1),
+      KV(30, 3),
+      KV(31, 192),
+   };
+   struct agx3_field_kv ov[16];
+   unsigned n = 0;
+   ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   ov[n++] = (struct agx3_field_kv)KV(11, d->dest_hint ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(18, d->src);
+   ov[n++] = (struct agx3_field_kv)KV(27, d->src_cache ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(29, d->src_discard ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(40, d->format);
+   ov[n++] = (struct agx3_field_kv)KV(41, d->two_lanes ? 1 : 0);
+
+   for (unsigned i = 0; i < 8; ++i)
+      if (d->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(32 + i, 1);
+
+   if (agx3_bind_compose(enc, AGX3_MN_unpackhfp8, agx3_bind_ep(enc, 0),
+                         base, 6, ov, n, out, len))
+      return true;
+
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+   return false;
+}
+
+bool
+agx3_pack_hfp8_encode(enum agx_isa_encoding enc,
+                      const struct agx3_pack_hfp8_desc *d,
+                      uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len)
+{
+   if (out == NULL || len == NULL || d == NULL)
+      return false;
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+
+   if (!agx_encoding_is_g17_class(enc) ||
+       (d->format != AGX3_HFP8_E4M3FN && d->format != AGX3_HFP8_E5M2) ||
+       (d->src_type != AGX3_HFP8_SRC_F16 && d->src_type != AGX3_HFP8_SRC_F32 &&
+        d->src_type != AGX3_HFP8_SRC_BF16) ||
+       d->dest >= 256 || (d->wait_mask & ~0xffu))
+      return false;
+
+   const bool src_32 = d->src_type == AGX3_HFP8_SRC_F32;
+   const unsigned nr_srcs = d->two_lanes ? 2u : 1u;
+   for (unsigned s = 0; s < nr_srcs; ++s) {
+      if (d->src[s] >= 256 || (src_32 && (d->src[s] & 1)) ||
+          (d->src_cache[s] && d->src_discard[s]))
+         return false;
+   }
+
+   const struct agx3_field_kv base[] = {
+      KV(9, 2),
+      KV(10, 1),
+      KV(23, 2),
+      KV(24, d->src_type),
+      KV(48, 3),
+      KV(49, 117),
+   };
+   struct agx3_field_kv ov[24];
+   unsigned n = 0;
+   ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
+   ov[n++] = (struct agx3_field_kv)KV(11, d->dest_hint ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(16, d->src[0]);
+   ov[n++] = (struct agx3_field_kv)KV(25, d->src_cache[0] ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(27, d->src_discard[0] ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(58, d->satfn ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(59, d->format);
+
+   if (d->two_lanes) {
+      ov[n++] = (struct agx3_field_kv)KV(40, 2);
+      ov[n++] = (struct agx3_field_kv)KV(41, d->src_type);
+      ov[n++] = (struct agx3_field_kv)KV(33, d->src[1]);
+      ov[n++] = (struct agx3_field_kv)KV(42, d->src_cache[1] ? 1 : 0);
+      ov[n++] = (struct agx3_field_kv)KV(44, d->src_discard[1] ? 1 : 0);
+      ov[n++] = (struct agx3_field_kv)KV(60, 1);
+   }
+
+   for (unsigned i = 0; i < 8; ++i)
+      if (d->wait_mask & (1u << i))
+         ov[n++] = (struct agx3_field_kv)KV(50 + i, 1);
+
+   if (agx3_bind_compose(enc, AGX3_MN_packhfp8, agx3_bind_ep(enc, 0),
+                         base, 6, ov, n, out, len))
+      return true;
+
+   memset(out, 0, AGX3_FLTNORM_MAX_LENGTH);
+   *len = 0;
+   return false;
+}

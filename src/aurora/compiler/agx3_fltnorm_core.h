@@ -375,6 +375,66 @@ bool agx3_normflt_encode(enum agx_isa_encoding enc,
                          const struct agx3_normflt_desc *d,
                          uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
 
+/* FP8 format selector for AGX3D `unpackhfp8` (f40) and `packhfp8` (f59). */
+enum agx3_hfp8_format {
+   AGX3_HFP8_E4M3FN = 1,
+   AGX3_HFP8_E5M2 = 2,
+};
+
+/* Source operand type selector for AGX3D `packhfp8` (f24 / f41). */
+enum agx3_hfp8_pack_src_type {
+   AGX3_HFP8_SRC_F16 = 1,
+   AGX3_HFP8_SRC_F32 = 2,
+   AGX3_HFP8_SRC_BF16 = 4,
+};
+
+/* Packed immediate encoding carried by AGX_OPCODE_PACK_HFP8_AGX3::imm. */
+#define AGX3_HFP8_PACK_IMM_FMT_MASK   0x3u
+#define AGX3_HFP8_PACK_IMM_SRC_SHIFT  4u
+#define AGX3_HFP8_PACK_IMM_SRC_MASK   0x7u
+#define AGX3_HFP8_PACK_IMM_SATFN_BIT  (1u << 8)
+
+static inline uint32_t
+agx3_hfp8_pack_imm(enum agx3_hfp8_format fmt,
+                   enum agx3_hfp8_pack_src_type src_type, bool satfn)
+{
+   return (uint32_t)fmt | ((uint32_t)src_type << AGX3_HFP8_PACK_IMM_SRC_SHIFT) |
+          (satfn ? AGX3_HFP8_PACK_IMM_SATFN_BIT : 0u);
+}
+
+struct agx3_unpack_hfp8_desc {
+   uint16_t dest;                 /* destination register (half-reg index) */
+   bool dest_bf16;                /* true -> BF16 (f10=4), false -> FP32 (f10=2) */
+   bool dest_hint;                /* f11 destination cache hint */
+   uint16_t src;                  /* 16-bit half-register holding packed FP8 byte(s) */
+   bool src_cache;                /* f27 source cache hint */
+   bool src_discard;              /* f29 source discard (last use) */
+   bool two_lanes;                /* f41: unpack both lo & hi bytes */
+   enum agx3_hfp8_format format;  /* f40: E4M3FN (1) or E5M2 (2) */
+   uint16_t wait_mask;            /* bit i waits scoreboard slot i + 1 */
+};
+
+bool agx3_unpack_hfp8_encode(enum agx_isa_encoding enc,
+                             const struct agx3_unpack_hfp8_desc *d,
+                             uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
+
+struct agx3_pack_hfp8_desc {
+   uint16_t dest;                        /* 16-bit half-register receiving packed byte(s) */
+   bool dest_hint;                       /* f11 destination cache hint */
+   enum agx3_hfp8_pack_src_type src_type;/* f24 (and f41 when two_lanes) */
+   uint16_t src[2];                      /* register source indices (half-reg index) */
+   bool src_cache[2];                    /* f25 / f42 source cache hints */
+   bool src_discard[2];                  /* f27 / f44 source discard hints */
+   bool two_lanes;                       /* pack src[0] -> lo byte, src[1] -> hi byte */
+   enum agx3_hfp8_format format;         /* f59: E4M3FN (1) or E5M2 (2) */
+   bool satfn;                           /* f58: clamp finite overflow, Inf -> NaN/Inf */
+   uint16_t wait_mask;                   /* bit i waits scoreboard slot i + 1 */
+};
+
+bool agx3_pack_hfp8_encode(enum agx_isa_encoding enc,
+                           const struct agx3_pack_hfp8_desc *d,
+                           uint8_t out[AGX3_FLTNORM_MAX_LENGTH], uint8_t *len);
+
 #ifdef __cplusplus
 }
 #endif

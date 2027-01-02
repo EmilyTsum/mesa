@@ -2603,6 +2603,56 @@ agx_emit_unpack_local_pixel(agx_builder *b, agx_index dest,
  * and 0-ULP hardware conversion.
  */
 static void
+agx_emit_unpack_hfp8(agx_builder *b, agx_index dest,
+                     nir_intrinsic_instr *instr)
+{
+   assert(agx_is_agx3d(&b->shader->key->dev));
+   assert(dest.size == AGX_SIZE_16 || dest.size == AGX_SIZE_32);
+   assert(instr->def.num_components == 1 || instr->def.num_components == 2);
+   assert(instr->src[0].ssa->num_components == 1 &&
+          instr->src[0].ssa->bit_size == 16);
+
+   const uint64_t fmt = (uint64_t)nir_intrinsic_base(instr);
+   agx_index half = agx_src_index(&instr->src[0]);
+
+   if (instr->def.num_components == 1) {
+      agx_unpack_hfp8_agx3_to(b, dest, half, fmt);
+      return;
+   }
+
+   const nir_component_mask_t read_mask = nir_def_components_read(&instr->def);
+   if ((read_mask & 0x2u) == 0) {
+      /* Only lane 0 is read; emit a 1-lane unpack to avoid a dead lane. */
+      agx_index lo = agx_temp(b->shader, dest.size);
+      agx_unpack_hfp8_agx3_to(b, lo, half, fmt);
+      agx_index channels[2] = {lo, agx_undef(dest.size)};
+      agx_emit_collect_to(b, dest, 2, channels);
+      agx_emit_cached_split(b, dest, 2);
+      return;
+   }
+
+   agx_unpack_hfp8_agx3_to(b, dest, half, fmt);
+   agx_emit_cached_split(b, dest, 2);
+}
+
+static void
+agx_emit_pack_hfp8(agx_builder *b, agx_index dest,
+                   nir_intrinsic_instr *instr)
+{
+   assert(agx_is_agx3d(&b->shader->key->dev));
+   assert(dest.size == AGX_SIZE_16 && instr->def.num_components == 1);
+
+   const bool one_lane = (nir_intrinsic_flags(instr) & 1u) != 0;
+   uint64_t imm = (uint64_t)nir_intrinsic_base(instr);
+   if (nir_intrinsic_saturate(instr))
+      imm |= AGX3_HFP8_PACK_IMM_SATFN_BIT;
+
+   agx_index s0 = agx_src_index(&instr->src[0]);
+   agx_index s1 = one_lane ? agx_null() : agx_src_index(&instr->src[1]);
+   agx_pack_hfp8_agx3_to(b, dest, s0, s1, imm);
+}
+
+static void
 agx_emit_unpack_format(agx_builder *b, agx_index dest,
                        nir_intrinsic_instr *instr)
 {
@@ -4697,6 +4747,14 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_pack_format_agx:
       agx_emit_pack_format(b, dst, instr);
+      return NULL;
+
+   case nir_intrinsic_unpack_hfp8_agx:
+      agx_emit_unpack_hfp8(b, dst, instr);
+      return NULL;
+
+   case nir_intrinsic_pack_hfp8_agx:
+      agx_emit_pack_hfp8(b, dst, instr);
       return NULL;
 
    case nir_intrinsic_load_sample_groups_agx: {
@@ -8280,6 +8338,29 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
        * all .abs/.neg/.saturate modifiers on AGX3C (M5 and G18G). */
       if (I->op == AGX_OPCODE_HMUL) {
          progress |= agx3_legalize_hmul(ctx, I);
+         continue;
+      }
+
+      /* Native AGX3D FP8 pack/unpack take normal GPR sources only. */
+      if (I->op == AGX_OPCODE_UNPACK_HFP8_AGX3 ||
+          I->op == AGX_OPCODE_PACK_HFP8_AGX3) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         const unsigned imm_bits =
+            I->op == AGX_OPCODE_UNPACK_HFP8_AGX3
+               ? 16
+               : (((I->imm >> AGX3_HFP8_PACK_IMM_SRC_SHIFT) &
+                   AGX3_HFP8_PACK_IMM_SRC_MASK) == AGX3_HFP8_SRC_F32
+                     ? 32
+                     : 16);
+         agx_foreach_src(I, s) {
+            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
+               I->src[s] = agx_mov_imm(&b, imm_bits, I->src[s].value);
+               progress = true;
+            } else if (I->src[s].type == AGX_INDEX_UNIFORM) {
+               I->src[s] = agx_mov(&b, I->src[s]);
+               progress = true;
+            }
+         }
          continue;
       }
 
@@ -18752,6 +18833,14 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                .callback = agx_mem_vectorize_cb,
             });
    NIR_PASS(pre_alg_progress, nir, nir_lower_pack);
+   if (m5 && g18_scans) {
+      bool fused_hfp8 = false;
+      NIR_PASS(fused_hfp8, nir, agx_nir_fuse_pack_hfp8_agx3d);
+      if (fused_hfp8) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         pre_alg_progress = true;
+      }
+   }
    if (vectorize_compute_shared) {
       NIR_PASS(pre_alg_progress, nir, agx_nir_lower_shared_bitsize, false);
       if (lower_agx3_compute_shared)
@@ -19537,6 +19626,14 @@ pre_preamble_resumed:
     * a native 64-bit iadd, from the 32-bit halves of a lowered 64-bit add.
     */
    NIR_PASS(pre_fuse_dirty, nir, nir_lower_pack);
+   if (m5 && g18_scans) {
+      bool fused_hfp8 = false;
+      NIR_PASS(fused_hfp8, nir, agx_nir_fuse_pack_hfp8_agx3d);
+      if (fused_hfp8) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         pre_fuse_dirty = true;
+      }
+   }
 
    /* Constant-program flags, now that their trivial branches are selects. */
    if (byte_indices && !m5)
@@ -34713,6 +34810,14 @@ agx_prepare_preoptimized_epilog_nir(nir_shader *nir,
               key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       NIR_PASS(_, nir, agx_nir_lower_f2bf_rtne);
    }
+   if (agx_is_agx3d(&key->dev)) {
+      bool lowered_hfp8 = false;
+      NIR_PASS(lowered_hfp8, nir, agx_nir_lower_float8_agx3d);
+      if (lowered_hfp8) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(_, nir, agx_nir_lower_float8);
    NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
             agx_native_half_imad(&key->dev));
@@ -42926,6 +43031,14 @@ agx_run_nir_prelude(nir_shader *nir, const struct agx_shader_key *key,
           !nir->info.shared_element_index_agx)
          NIR_PASS(_, nir, agx_nir_lower_shared_element_index);
 
+      if (agx_is_agx3d(&key->dev)) {
+         bool lowered_hfp8 = false;
+         NIR_PASS(lowered_hfp8, nir, agx_nir_lower_float8_agx3d);
+         if (lowered_hfp8) {
+            NIR_PASS(_, nir, nir_opt_cse);
+            NIR_PASS(_, nir, nir_opt_dce);
+         }
+      }
       NIR_PASS(_, nir, agx_nir_lower_float8);
       NIR_PASS(_, nir, agx_nir_lower_dot_4x8,
                agx_native_half_imad(&key->dev));

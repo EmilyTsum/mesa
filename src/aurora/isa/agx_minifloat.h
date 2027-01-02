@@ -36,6 +36,9 @@ agx_minifloat_decode(uint8_t imm)
 static inline uint8_t
 agx_minifloat_encode(float f)
 {
+   if (!isfinite(f))
+      return 0;
+
    unsigned sign = signbit(f) ? 0x80 : 0;
    f = fabsf(f);
 
