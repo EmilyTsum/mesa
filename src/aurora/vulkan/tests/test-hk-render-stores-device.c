@@ -20,6 +20,9 @@
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
+#include "hk_image.h"
+#include "hk_queue.h"
+#include "hk_render_pack.h"
 #include "hk_render_stores_shaders.h"
 
 #undef NDEBUG
@@ -522,12 +525,26 @@ check(const struct test *t, bool alias, bool reaches)
    CHECK(first && first->stats.cmds);
 
    const bool flush = t->flush && alias && reaches;
+   const bool drain = t->flush && alias &&
+                      agx_chip_render_stores_need_host_drain(dev->dev.chip);
    struct hk_cs *cs =
       check_depend(cb, &t->dep, BARRIER, first, flush, "barrier");
    if (cs)
       check_depend(cb, &t->dep, BARRIER, first, false, "the barrier again");
+   report(first->drain_render_stores_after == drain,
+          drain ? "render marked for host drain"
+                : "render not marked for host drain");
    check_next(cb, t->next, cs);
-   finish(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   const bool expect_flag =
+      agx_chip_render_stores_need_host_drain(dev->dev.chip) && alias &&
+      (t->first != PLAIN || t->next == RENDER_FRAG || t->next == RENDER_VERT);
+   report(!!(cmd->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) ==
+             expect_flag,
+          expect_flag ? "submit flag records render store drain"
+                      : "submit flag stays clear without aliased render store");
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
 /* An aliasing barrier names no later access. The next barrier does, and may
@@ -561,9 +578,16 @@ check_chain(bool alias, bool reaches)
       VkCommandBuffer cb = begin();
       render(cb, FRAG_STORES, 0);
       const struct hk_cs *first = last_render(cb);
+      const bool drain =
+         alias && agx_chip_render_stores_need_host_drain(dev->dev.chip);
       check_depend(cb, &aliasing, BARRIER, first, false, "aliasing barrier");
+      report(!first->drain_render_stores_after,
+             "aliasing barrier alone does not mark host drain");
       struct hk_cs *cs = check_depend(cb, &second[i].dep, BARRIER, first,
                                       alias && reaches, "second barrier");
+      report(first->drain_render_stores_after == drain,
+             drain ? "second barrier marks host drain"
+                   : "second barrier leaves host drain clear");
       check_next(cb, second[i].next, cs);
       finish(cb);
    }
@@ -582,6 +606,11 @@ check_events(bool alias, bool reaches)
    struct hk_cs *cs =
       check_depend(cb, &dep, WAIT_EVENT, first, alias && reaches,
                    "wait for the event");
+   const bool drain =
+      alias && agx_chip_render_stores_need_host_drain(dev->dev.chip);
+   report(first->drain_render_stores_after == drain,
+          drain ? "event wait marks host drain"
+                : "event wait leaves host drain clear");
    check_next(cb, DISPATCH, cs);
    finish(cb);
 }
@@ -637,6 +666,14 @@ check_split(bool alias, bool reaches, bool barrier_first)
                 : t.streams == 0,
           flush ? "the first command buffer ends with a launch and a flush"
                 : "the first command buffer has no compute work");
+   const bool drain =
+      alias && agx_chip_render_stores_need_host_drain(dev->dev.chip);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd0, cbs[0]);
+   report(last_render(cbs[0])->drain_render_stores_after == drain &&
+             !!(cmd0->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) ==
+                drain,
+          drain ? "the first command buffer marks host drain"
+                : "the first command buffer leaves host drain clear");
 
    cbs[1] = begin();
    if (!barrier_first)
@@ -667,12 +704,20 @@ check_suspended(bool alias, bool reaches)
    render(cbs[0], FRAG_STORES, VK_RENDERING_SUSPENDING_BIT);
    CHECK(PROC(EndCommandBuffer)(cbs[0]) == VK_SUCCESS);
    report(totals(cbs[0]).streams == 0, "no compute work after the first part");
+   report(!last_render(cbs[0])->drain_render_stores_after,
+          "no host drain after the suspended part");
 
    cbs[1] = begin();
    render(cbs[1], PLAIN, VK_RENDERING_RESUMING_BIT);
+   const struct hk_cs *resumed = last_render(cbs[1]);
    struct hk_cs *cs =
-      check_depend(cbs[1], &dep, BARRIER, last_render(cbs[1]), alias && reaches,
+      check_depend(cbs[1], &dep, BARRIER, resumed, alias && reaches,
                    "barrier after the second part");
+   const bool drain =
+      alias && agx_chip_render_stores_need_host_drain(dev->dev.chip);
+   report(resumed->drain_render_stores_after == drain,
+          drain ? "resumed render marks host drain"
+                : "resumed render leaves host drain clear");
    check_next(cbs[1], DISPATCH, cs);
    finish(cbs[1]);
    PROC(FreeCommandBuffers)(device, pool, 1, &cbs[0]);
@@ -686,6 +731,9 @@ check_suspended(bool alias, bool reaches)
    const bool flush = alias && reaches;
    report(totals(cb).launches == (flush ? 1 : 0),
           flush ? "a launch at the end" : "no launch at the end");
+   report(last_render(cb)->drain_render_stores_after == drain,
+          drain ? "host drain marked at the end"
+                : "no host drain at the end");
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
@@ -738,6 +786,433 @@ check_reset(bool alias)
    finish(cb);
 }
 
+/* Exercise the Gen17+ host-drain submission path end to end through
+ * vkQueueSubmit() under the no-op DRM shim:
+ * - intra-CB drain cut splits chunks and waits on the render chunk's point;
+ * - an open compute stream before the render is closed so the post-barrier
+ *   dispatch lands after the render's drain cut;
+ * - a trailing render without signals arms queue->drm.render_stores_drain_point
+ *   and the following submit drains and clears it;
+ * - a trailing render with a signal drains eagerly before signalling. */
+static void
+check_host_drain_submit(bool alias)
+{
+   if (!agx_chip_render_stores_need_host_drain(dev->dev.chip) ||
+       agx_chip_is_agx3d(dev->dev.chip))
+      return;
+
+   static const struct dep dep = {MEMORY, FRAG, STORE, COMPUTE, STORE};
+   VkQueue vk_q;
+   PROC(GetDeviceQueue)(device, 0, 0, &vk_q);
+   VK_FROM_HANDLE(vk_queue, vq, vk_q);
+   struct hk_queue *q = container_of(vq, struct hk_queue, vk);
+
+   VkFence fence;
+   const VkFenceCreateInfo fence_info = {
+      .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+   };
+   CHECK(PROC(CreateFence)(device, &fence_info, NULL, &fence) == VK_SUCCESS);
+
+   /* 1. Prior dispatch -> render(FRAG_STORES) -> barrier -> dispatch. */
+   context = "host drain submit, open stream before render";
+   VkCommandBuffer cb = begin();
+   dispatch(cb);
+   render(cb, FRAG_STORES, 0);
+   const struct hk_cs *vdm = last_render(cb);
+   depend(cb, &dep, BARRIER);
+   dispatch(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   if (alias) {
+      report(vdm->drain_render_stores_after, "render marked for drain");
+      const struct hk_cs *tail =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      report(tail->type == HK_CS_CDM && tail->sync.seq > vdm->sync.seq,
+             "post-barrier dispatch placed in a stream after the render");
+   }
+   const uint64_t pt0 = q->drm.timeline_value;
+   const VkSubmitInfo sub1 = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub1, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   if (alias) {
+      /* Intra-CB drain cut splits into 2 chunks (2 timeline points). */
+      report(q->drm.timeline_value >= pt0 + 2,
+             "intra-CB drain split submission into separate chunks");
+      report(q->drm.render_stores_drain_point == 0,
+             "no trailing drain point left after post-barrier dispatch");
+   }
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+   /* 2. Trailing render with no signal arms render_stores_drain_point; next
+    * submit drains and clears it. */
+   context = "host drain submit, cross-submit lazy drain";
+   VkCommandBuffer cb_a = begin();
+   render(cb_a, FRAG_STORES, 0);
+   CHECK(PROC(EndCommandBuffer)(cb_a) == VK_SUCCESS);
+   const VkSubmitInfo sub_a = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb_a,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub_a, VK_NULL_HANDLE) == VK_SUCCESS);
+   report((q->drm.render_stores_drain_point != 0) == alias,
+          alias ? "trailing render armed lazy drain point"
+                : "no drain point without alias");
+
+   VkCommandBuffer cb_b = begin();
+   dispatch(cb_b);
+   CHECK(PROC(EndCommandBuffer)(cb_b) == VK_SUCCESS);
+   const VkSubmitInfo sub_b = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb_b,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub_b, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.render_stores_drain_point == 0,
+          "subsequent submit cleared lazy drain point");
+
+   /* 3. Trailing render with a signal drains eagerly before signalling. */
+   context = "host drain submit, trailing render with signal";
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub_a, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.render_stores_drain_point == 0,
+          "signalling submit drained eagerly");
+
+   /* 4. Unordered dispatch after a render without a barrier must not split
+    * inside the CB; EndCommandBuffer() marks only the tail stream. */
+   context = "host drain submit, unordered dispatch without barrier";
+   VkCommandBuffer cb_unord = begin();
+   render(cb_unord, FRAG_STORES, 0);
+   const struct hk_cs *unord_vdm = last_render(cb_unord);
+   dispatch(cb_unord);
+   CHECK(PROC(EndCommandBuffer)(cb_unord) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd_unord, cb_unord);
+   const struct hk_cs *unord_tail =
+      list_last_entry(&cmd_unord->control_streams, struct hk_cs, node);
+   report(!unord_vdm->drain_render_stores_after,
+          "unordered post-render dispatch does not split the render");
+   report(unord_tail->type == HK_CS_CDM &&
+             unord_tail->drain_render_stores_after == alias,
+          alias ? "CB tail stream carries trailing drain"
+                : "CB tail stream stays clear without alias");
+   const uint64_t pt_unord = q->drm.timeline_value;
+   const VkSubmitInfo sub_unord = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &cb_unord,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &sub_unord, fence) == VK_SUCCESS);
+   CHECK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX) ==
+         VK_SUCCESS);
+   CHECK(PROC(ResetFences)(device, 1, &fence) == VK_SUCCESS);
+   report(q->drm.timeline_value == pt_unord + 1,
+          "unordered CB stays in a single submission chunk");
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_unord);
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_a);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_b);
+   PROC(DestroyFence)(device, fence, NULL);
+}
+
+/* On Gen17+ host-drain chips, a render with shader stores plus an occlusion
+ * query whose post_gfx availability stream is deferred and stamped/dropped at
+ * EndCommandBuffer() must still preserve drain_render_stores_after and
+ * HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN on the surviving stream. */
+static void
+check_host_drain_oq_end(bool alias)
+{
+   if (!agx_chip_render_stores_need_host_drain(dev->dev.chip))
+      return;
+
+   VkQueryPool qp;
+   const VkQueryPoolCreateInfo qp_info = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_OCCLUSION,
+      .queryCount = 2,
+   };
+   CHECK(PROC(CreateQueryPool)(device, &qp_info, NULL, &qp) == VK_SUCCESS);
+
+   /* 1. Render with shader stores + OQ ending the CB (open post_gfx deferred
+    *    and dropped by hk_resolve_deferred_oq_available() -> HK_OQ_STAMPED). */
+   context = "host drain end-of-CB with deferred OQ availability";
+   VkCommandBuffer cb = begin();
+   PROC(CmdResetQueryPool)(cb, qp, 0, 2);
+   begin_render(cb, 0);
+   PROC(CmdBeginQuery)(cb, qp, 0, 0);
+   draw(cb, FRAG_STORES);
+   PROC(CmdEndQuery)(cb, qp, 0);
+   PROC(CmdEndRendering)(cb);
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   unsigned marked = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->drain_render_stores_after)
+         marked++;
+   }
+   report(marked == (alias ? 1u : 0u),
+          alias ? "surviving stream keeps drain_render_stores_after after OQ drop"
+                : "no stream marked without alias");
+   report(!!(cmd->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) == alias,
+          alias ? "submit_flags keeps HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN"
+                : "submit_flags stays clear without alias");
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+   /* 2. Render with shader stores + already-deferred OQ stream at CB tail
+    *    (closed via a prior post_gfx flush before EndCommandBuffer). */
+   context = "host drain end-of-CB with already-deferred OQ tail";
+   VkCommandBuffer cb2 = begin();
+   PROC(CmdResetQueryPool)(cb2, qp, 0, 2);
+   begin_render(cb2, 0);
+   PROC(CmdBeginQuery)(cb2, qp, 0, 0);
+   draw(cb2, FRAG_STORES);
+   PROC(CmdEndQuery)(cb2, qp, 0);
+   PROC(CmdEndRendering)(cb2);
+   /* Force post_gfx to close and mark oq_avail_deferred before EndCommandBuffer. */
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+   if (cmd2->state.oq_pending_render)
+      hk_flush_oq_pending(cmd2);
+   if (cmd2->current_cs.post_gfx)
+      hk_cmd_buffer_end_compute_internal(cmd2, &cmd2->current_cs.post_gfx);
+   CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+   marked = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd2->control_streams, node) {
+      if (cs->drain_render_stores_after)
+         marked++;
+   }
+   report(marked == (alias ? 1u : 0u),
+          alias ? "surviving stream keeps drain_render_stores_after after deferred OQ tail drop"
+                : "no stream marked without alias (deferred tail)");
+   report(!!(cmd2->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN) == alias,
+          alias ? "submit_flags keeps HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN (deferred tail)"
+                : "submit_flags stays clear without alias (deferred tail)");
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+
+   PROC(DestroyQueryPool)(device, qp, NULL);
+}
+
+/* Submitting a previously render-packed reusable CB alongside a CB carrying
+ * HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN must still restore the reusable CB's
+ * patched VDM_STREAM_LINK tail (and rebased tables) instead of skipping
+ * hk_render_pack_runs() completely. */
+static void
+check_host_drain_rpack_tail_restore(bool alias)
+{
+   if (!agx_chip_render_stores_need_host_drain(dev->dev.chip) ||
+       agx_chip_is_agx3d(dev->dev.chip) || !alias)
+      return;
+
+   context = "host drain restores previously render-packed reusable CB";
+   VkQueue vk_q;
+   PROC(GetDeviceQueue)(device, 0, 0, &vk_q);
+   VK_FROM_HANDLE(vk_queue, vq, vk_q);
+   struct hk_queue *q = container_of(vq, struct hk_queue, vk);
+
+   VkCommandBuffer cb_a = begin();
+   render(cb_a, PLAIN, 0);
+   CHECK(PROC(EndCommandBuffer)(cb_a) == VK_SUCCESS);
+
+   VkCommandBuffer cb_b = begin();
+   render(cb_b, PLAIN, 0);
+   CHECK(PROC(EndCommandBuffer)(cb_b) == VK_SUCCESS);
+
+   VkCommandBuffer cb_drain = begin();
+   render(cb_drain, FRAG_STORES, 0);
+   CHECK(PROC(EndCommandBuffer)(cb_drain) == VK_SUCCESS);
+
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd_a, cb_a);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd_b, cb_b);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd_drain, cb_drain);
+   CHECK(cmd_drain->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN);
+
+   /* 1. Direct hk_render_pack_runs() check: pack [cb_a, cb_b], then submit
+    *    [cb_a, cb_drain] and verify cb_a's linked tail is restored. */
+   struct vk_command_buffer *pair1[2] = {&cmd_a->vk, &cmd_b->vk};
+   struct vk_queue_submit sub1 = {
+      .command_buffers = pair1,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff1 = {0};
+   const bool packed1 = hk_render_pack_runs(dev, q, &sub1, &eff1);
+   report(packed1 && cmd_a->render_pack.linked != 0,
+          "reusable cb_a render-packed with cb_b");
+
+   struct vk_command_buffer *pair2[2] = {&cmd_a->vk, &cmd_drain->vk};
+   struct vk_queue_submit sub2 = {
+      .command_buffers = pair2,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff2 = {0};
+   const bool packed2 = hk_render_pack_runs(dev, q, &sub2, &eff2);
+   report(!packed2 && cmd_a->render_pack.linked == 0 &&
+             !cmd_a->render_pack.has_rebased_tables,
+          "hk_render_pack_runs skips packing with drain CB and restores cb_a tail");
+
+   /* 2. End-to-end vkQueueSubmit() check: re-pack [cb_a, cb_b] via submit,
+    *    then submit [cb_a, cb_drain] and verify may_rpack invokes restore. */
+   const VkCommandBuffer vk_pair1[2] = {cb_a, cb_b};
+   const VkSubmitInfo vk_sub1 = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 2,
+      .pCommandBuffers = vk_pair1,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &vk_sub1, VK_NULL_HANDLE) == VK_SUCCESS);
+   report(cmd_a->render_pack.linked != 0,
+          "vkQueueSubmit render-packed reusable cb_a");
+
+   const VkCommandBuffer vk_pair2[2] = {cb_a, cb_drain};
+   const VkSubmitInfo vk_sub2 = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 2,
+      .pCommandBuffers = vk_pair2,
+   };
+   CHECK(PROC(QueueSubmit)(vk_q, 1, &vk_sub2, VK_NULL_HANDLE) == VK_SUCCESS);
+   report(cmd_a->render_pack.linked == 0 &&
+             !cmd_a->render_pack.has_rebased_tables,
+          "vkQueueSubmit with drain CB restores cb_a tail");
+   CHECK(PROC(QueueWaitIdle)(vk_q) == VK_SUCCESS);
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_a);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_b);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_drain);
+}
+
+/* Evicted deferred-clear VDM coalescing must never recycle a VDM marked with
+ * drain_render_stores_after (which would silently drop the drain marker). */
+static void
+check_host_drain_evicted_deferred_clear(bool alias)
+{
+   if (!agx_chip_render_stores_need_host_drain(dev->dev.chip))
+      return;
+
+   context = alias ? "evicted deferred-clear VDM keeps drain_render_stores_after"
+                   : "evicted deferred-clear VDM control coalesces when unmarked";
+
+   VkImage clear_img2;
+   const VkImageCreateInfo img_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = FORMAT,
+      .extent = {SIZE, SIZE, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   CHECK(PROC(CreateImage)(device, &img_info, NULL, &clear_img2) == VK_SUCCESS);
+   VkMemoryRequirements mem_req;
+   PROC(GetImageMemoryRequirements)(device, clear_img2, &mem_req);
+   VkDeviceMemory clear_mem2;
+   const VkMemoryAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mem_req.size,
+      .memoryTypeIndex = 0,
+   };
+   CHECK(PROC(AllocateMemory)(device, &alloc_info, NULL, &clear_mem2) ==
+         VK_SUCCESS);
+   CHECK(PROC(BindImageMemory)(device, clear_img2, clear_mem2, 0) == VK_SUCCESS);
+
+   VkImageView clear_view2;
+   const VkImageViewCreateInfo view_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = clear_img2,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = FORMAT,
+      .subresourceRange =
+         {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+   };
+   CHECK(PROC(CreateImageView)(device, &view_info, NULL, &clear_view2) ==
+         VK_SUCCESS);
+
+   VkCommandBuffer cb = begin();
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   VK_FROM_HANDLE(hk_image, target_img, images[TARGET]);
+   VK_FROM_HANDLE(hk_image, clear_hk_img2, clear_img2);
+
+   const VkImageView views[2] = {target_view, clear_view2};
+   struct hk_image *const imgs[2] = {target_img, clear_hk_img2};
+   struct hk_cs *vdms[2] = {NULL, NULL};
+   for (unsigned i = 0; i < 2; ++i) {
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = views[i],
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rinfo = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rinfo);
+      PROC(CmdEndRendering)(cb);
+      vdms[i] = list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(vdms[i] && vdms[i]->type == HK_CS_VDM && vdms[i]->stats.cmds == 0);
+   }
+
+   /* Move both empty clear-only VDMs into evicted_carry_clears[] (clearing
+    * deferred_clear_count as eviction does) so EndCommandBuffer() exercises
+    * hk_coalesce_evicted_deferred_clears(). */
+   CHECK(vdms[0] != vdms[1]);
+   cmd->state.deferred_clear_count = 0;
+   cmd->state.evicted_carry_clear_count = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      cmd->state.evicted_carry_clears[cmd->state.evicted_carry_clear_count++] =
+         (struct hk_deferred_clear){
+            .image = imgs[i],
+            .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+            .base_mip_level = 0,
+            .base_array_layer = 0,
+            .vdm_cs = vdms[i],
+            .from_gfx = true,
+            .non_att_visible = true,
+         };
+   }
+   if (alias)
+      vdms[0]->drain_render_stores_after = true;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+   unsigned vdm_count = 0, marked = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == HK_CS_VDM)
+         vdm_count++;
+      if (cs->drain_render_stores_after)
+         marked++;
+   }
+   if (alias) {
+      report(vdm_count == 2 && marked == 1 &&
+                (cmd->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN),
+             "marked evicted deferred-clear VDM not coalesced and keeps drain flag");
+   } else {
+      report(vdm_count == 1 && marked == 0,
+             "unmarked evicted deferred-clear VDMs coalesce into one VDM");
+   }
+
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyImageView)(device, clear_view2, NULL);
+   PROC(DestroyImage)(device, clear_img2, NULL);
+   PROC(FreeMemory)(device, clear_mem2, NULL);
+}
+
 static void
 check_all(bool alias, bool reaches)
 {
@@ -754,6 +1229,10 @@ check_all(bool alias, bool reaches)
    check_kept(alias, reaches, false);
    check_kept(alias, reaches, true);
    check_reset(alias);
+   check_host_drain_submit(alias);
+   check_host_drain_oq_end(alias);
+   check_host_drain_rpack_tail_restore(alias);
+   check_host_drain_evicted_deferred_clear(alias);
 }
 
 static VkShaderModule

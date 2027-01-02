@@ -305,6 +305,12 @@ struct hk_queue {
        * (hk_cmd_buffer::state.unpublished_cdm). */
       uint64_t unpublished_cdm_point;
 
+      /* Latest timeline point of a submission ending with a render whose
+       * shader stores need end-of-render cache maintenance to finish before
+       * subsequent GPU work starts (agx_chip_render_stores_need_host_drain()),
+       * cleared once waited on or observed complete. */
+      uint64_t render_stores_drain_point;
+
       /* Latest timeline point of a submission carrying a GPU query reset
        * (vkCmdResetQueryPool), cleared to 0 once observed complete. A submit
        * that ends with compute after a reset clears the queue tail, yet its
@@ -461,6 +467,8 @@ struct hk_queue {
    struct util_dynarray dead_clear_pet_mask;
    struct util_dynarray dead_clear_skip_mask;
    struct util_dynarray dead_clear_vdm_remap;
+   /* Scratch for submit-time Gen17+ render-store drain cut indices. */
+   struct util_dynarray render_store_drain_cuts;
 
    /* Rollback log for queue->sync before the submission being built, restored
     * when the kernel refuses it without taking any of it

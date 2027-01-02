@@ -1298,6 +1298,27 @@ agx_chip_cdm_flush_reaches_render_stores(enum agx_chip chip)
 }
 
 /*
+ * Whether render shader stores that must become visible through a second GPU
+ * virtual address require waiting for the render's end-of-render cache
+ * maintenance (via its kernel submission completion signal) before subsequent
+ * GPU work is submitted.
+ *
+ * On VA-tagged Gen17+ chips (G17P / A18 Pro / M4 Pro / M4 Max, M5 family, and
+ * conservatively M6), a later compute command's memory-scoped CDM flush does
+ * not reach render shader stores (!agx_chip_cdm_flush_reaches_render_stores()),
+ * and the firmware starts dependent GPU commands before end-of-render cache
+ * maintenance completes. The kernel signals a submission only after the
+ * maintenance of all its renders finishes (see hk_event.c), so splitting the
+ * submission and waiting for that completion point closes the cross-VA hazard.
+ */
+static inline bool
+agx_chip_render_stores_need_host_drain(enum agx_chip chip)
+{
+   return agx_chip_has_va_tagged_caches(chip) &&
+          !agx_chip_cdm_flush_reaches_render_stores(chip);
+}
+
+/*
  * Whether a native G15 or HAL200 chip implements memory-scoped CDM flushes
  * via the wide-visibility barrier record: 0x600215fe = 0x60000160 | flags=5
  * [0x1400] | AGX3_CDM_BARRIER_WIDE_VISIBILITY [0x0002009e].

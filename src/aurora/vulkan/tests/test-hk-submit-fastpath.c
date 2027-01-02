@@ -47,6 +47,17 @@ test_submit_flags(void)
    assert(vdm_cb.submit_flags ==
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
 
+   /* VDM CB with drain_render_stores_after sets HAS_RENDER_STORE_DRAIN. */
+   vdm_cs.drain_render_stores_after = true;
+   hk_cmd_buffer_finalize_submit_flags(&vdm_cb);
+   assert(vdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN));
+   vdm_cs.drain_render_stores_after = false;
+   hk_cmd_buffer_finalize_submit_flags(&vdm_cb);
+   assert(vdm_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
    /* Pure CDM CB without atomics: VALID | HAS_COMPUTE only. */
    struct hk_cmd_buffer cdm_cb;
    struct hk_cs cdm_cs = {.type = HK_CS_CDM, .stats = {.cmds = 1}};

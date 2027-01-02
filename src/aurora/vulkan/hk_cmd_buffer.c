@@ -3388,6 +3388,7 @@ hk_cmd_buffer_merge_control_streams(struct hk_cmd_buffer *cmd)
       if (cs->type == HK_CS_CDM && last && last->type == HK_CS_CDM &&
           g18_merge_ok &&
           !last->cdm_barrier_split &&
+          !last->drain_render_stores_after && !cs->drain_render_stores_after &&
           !last->g17p_storage_no_merge && !cs->g17p_storage_no_merge &&
           !last->g18_dispatch_sealed && !cs->g18_dispatch_sealed &&
           !last->rt_global_stack_bo && !cs->rt_global_stack_bo &&
@@ -3691,6 +3692,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       summary.heap_slots |= hk_sync_heap_slots(&cs->sync);
       if (unlikely(hk_cs_end_alias_count(cs) > 0))
          summary.has_ts_alias = true;
+      if (unlikely(cs->drain_render_stores_after))
+         flags |= HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN;
       if (cs->type == HK_CS_VDM) {
          flags |= HK_CMD_SUBMIT_HAS_VDM;
          if (unlikely(cs->gen1_native_vertex_rq))
@@ -3842,13 +3845,61 @@ hk_render_stores_may_alias(struct hk_cmd_buffer *cmd)
  * of the kinds in dst_kinds waits for it at once.
  */
 static void
-hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds)
+hk_flush_render_stores(struct hk_cmd_buffer *cmd, uint16_t dst_kinds,
+                       bool at_end)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
+
+   if (agx_chip_render_stores_need_host_drain(dev->dev.chip)) {
+      /* On VA-tagged Gen17+ chips, a CDM flush does not write back render
+       * shader caches; end-of-render cache maintenance does, and the kernel
+       * signals the render's submission only after that maintenance finishes.
+       *
+       * At an explicit dependency barrier, mark the latest render stream so
+       * queue submission splits and waits for its completion point before
+       * dependent work starts, and close any open compute stream ahead of
+       * that render. At EndCommandBuffer() (no barrier inside the CB), mark
+       * the CB's tail stream instead so unordered work already recorded after
+       * the render stays in the same chunk while subsequent CBs/submissions
+       * still wait for the render's maintenance to complete. */
+      struct hk_cs *mark = NULL;
+      if (at_end) {
+         if (!list_is_empty(&cmd->control_streams))
+            mark = list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      } else {
+         list_for_each_entry_rev(struct hk_cs, cs, &cmd->control_streams,
+                                 node) {
+            if (cs->type == HK_CS_VDM) {
+               mark = cs;
+               break;
+            }
+         }
+      }
+      if (mark) {
+         mark->drain_render_stores_after = true;
+         if (!at_end) {
+            if (cmd->current_cs.cs &&
+                cmd->current_cs.cs->sync.seq < mark->sync.seq)
+               hk_cmd_buffer_end_compute(cmd);
+            if (cmd->current_cs.post_gfx &&
+                cmd->current_cs.post_gfx->sync.seq < mark->sync.seq)
+               hk_cmd_buffer_end_compute_internal(cmd,
+                                                  &cmd->current_cs.post_gfx);
+         }
+      }
+      cmd->pass_merge.valid = false;
+      hk_m5_superset_clear(cmd);
+      cmd->render_pack.tail_open = false;
+      cmd->render_pack.tail_why = "render store drain";
+      cmd->state.reorder_fence_epoch++;
+      cmd->state.render_stores = 0;
+      return;
+   }
+
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
@@ -3925,12 +3976,13 @@ hk_cmd_finish_sparse_ro_xfer_write(struct hk_cmd_buffer *cmd, bool prev_state)
          }
       }
 
-      if (agx_chip_cdm_flush_reaches_render_stores(dev->dev.chip) &&
+      if ((agx_chip_cdm_flush_reaches_render_stores(dev->dev.chip) ||
+           agx_chip_render_stores_need_host_drain(dev->dev.chip)) &&
           !list_is_empty(&cmd->control_streams)) {
          struct hk_cs *last =
             list_last_entry(&cmd->control_streams, struct hk_cs, node);
          if (last->type == HK_CS_VDM || cmd->state.render_stores)
-            hk_flush_render_stores(cmd, 0);
+            hk_flush_render_stores(cmd, 0, false);
       }
    }
 
@@ -3955,7 +4007,7 @@ hk_render_stores_barrier(struct hk_cmd_buffer *cmd,
    uint16_t src_kinds, dst_kinds;
    hk_sync_dependency_kinds(info, hk_sync_image_class(cmd), &src_kinds,
                             &dst_kinds);
-   hk_flush_render_stores(cmd, dst_kinds);
+   hk_flush_render_stores(cmd, dst_kinds, false);
 }
 
 /* Note a compute stream that does not publish its writes to the CPU by its end
@@ -4033,12 +4085,19 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_flush_deferred_clears(cmd);
    cmd->state.deferred_clear_flushing_at_end = false;
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool host_drain_render_stores =
+      agx_chip_render_stores_need_host_drain(dev->dev.chip);
+
    /* Later command buffers do not know of the stores, and a semaphore may be
     * all that comes between. After a suspended instance no work may be
-    * recorded: the one that resumes it notes the stores again. */
+    * recorded: the one that resumes it notes the stores again. On chips that
+    * use a CDM flush, emit it while the compute stream is still open; on
+    * host-drain chips, mark the surviving tail stream below after compute
+    * stream close, deferred OQ resolution, and cclear teardown. */
    if (unlikely(cmd->state.render_stores) && !cmd->state.render_suspended &&
-       hk_render_stores_may_alias(cmd))
-      hk_flush_render_stores(cmd, 0);
+       !host_drain_render_stores && hk_render_stores_may_alias(cmd))
+      hk_flush_render_stores(cmd, 0, true);
 
    hk_flush_oq_merges(cmd);
    hk_sync_flush_stamp_copies(cmd);
@@ -4060,7 +4119,10 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_resolve_deferred_oq_available(cmd);
    hk_cclear_end_cmd(cmd);
 
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (unlikely(cmd->state.render_stores) && !cmd->state.render_suspended &&
+       host_drain_render_stores && hk_render_stores_may_alias(cmd))
+      hk_flush_render_stores(cmd, 0, true);
+
    const bool rpack_tail_clean =
       cmd->render_pack.tail_open &&
       cmd->render_pack.tail_epoch == cmd->sync.epoch;
@@ -22207,7 +22269,7 @@ hk_clear_vdm_entry_eligible(const struct hk_cmd_buffer *cmd,
 {
    const struct hk_cs *v = e->vdm_cs;
    if (!v || v->type != HK_CS_VDM || v->stats.cmds != 0 ||
-       v->m5_continued_pass ||
+       v->m5_continued_pass || v->drain_render_stores_after ||
        (v->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) ||
        v->timestamp.start.handle || v->timestamp.end.handle ||
        v->timestamp.vtx_end.handle || v->stream_linked || v->link_weak_end ||

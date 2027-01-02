@@ -253,6 +253,11 @@ hk_stamp_oq_available(struct hk_cmd_buffer *cmd, struct hk_cs *post)
 static void
 hk_drop_oq_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
+   if (unlikely(cs->drain_render_stores_after) &&
+       cs->node.prev != &cmd->control_streams) {
+      list_entry(cs->node.prev, struct hk_cs, node)
+         ->drain_render_stores_after = true;
+   }
    hk_sync_forget_stream(cmd, cs);
    list_del(&cs->node);
    hk_cs_destroy(cs);

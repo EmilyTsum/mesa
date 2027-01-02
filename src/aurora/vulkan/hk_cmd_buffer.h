@@ -4724,6 +4724,10 @@ struct hk_cs {
     * FULLCDMBARRIER; do not merge a following CDM stream into this one at
     * EndCommandBuffer or pack across it at submit time. */
    bool cdm_barrier_split;
+   /* End-of-render cache maintenance for this render's shader stores must
+    * finish (via kernel submission completion wait) before subsequent GPU work
+    * is submitted (agx_chip_render_stores_need_host_drain()). */
+   bool drain_render_stores_after;
    /* The only launch of this stream is the scratch store a timestamp-only
     * command needs in order to complete (stamp_carrier_launch_cs()). */
    bool stamp_carrier_launch;
@@ -7120,6 +7124,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
+   HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN = BITFIELD_BIT(16),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -7130,7 +7135,7 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
-    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS)
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS | HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -8574,15 +8579,16 @@ hk_cmd_track_qcopy_dst_mem(struct hk_cmd_buffer *cmd, bool raw_addr_wrapper,
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
 
-/* The shaders of a render may store to memory. Kept where a flush can make the
- * stores visible at every address of the memory. @classes carries
- * HK_RENDER_STORES_BUF and/or HK_RENDER_STORES_IMG (or 0 to fail closed to
- * both). */
+/* The shaders of a render may store to memory. Kept where a CDM flush or
+ * end-of-render host drain makes the stores visible at every address of the
+ * memory. @classes carries HK_RENDER_STORES_BUF and/or HK_RENDER_STORES_IMG
+ * (or 0 to fail closed to both). */
 static inline void
 hk_note_render_stores(struct hk_cmd_buffer *cmd, uint8_t classes)
 {
-   if (agx_chip_cdm_flush_reaches_render_stores(
-          hk_cmd_buffer_device(cmd)->dev.chip))
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   if (agx_chip_cdm_flush_reaches_render_stores(chip) ||
+       agx_chip_render_stores_need_host_drain(chip))
       cmd->state.render_stores |=
          HK_RENDER_STORES_PENDING |
          (classes ? classes : (HK_RENDER_STORES_BUF | HK_RENDER_STORES_IMG));
@@ -12245,6 +12251,11 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
        * that is the one job the stamp can ride on. */
       if (cs->stats.cmds == 0 && cs->stats.flushes == 0 &&
           !cs->timestamp.end.handle && !cs->timestamp.start.handle) {
+         if (unlikely(cs->drain_render_stores_after) &&
+             cs->node.prev != &cmd->control_streams) {
+            list_entry(cs->node.prev, struct hk_cs, node)
+               ->drain_render_stores_after = true;
+         }
          hk_sync_forget_stream(cmd, cs);
          list_del(&cs->node);
          hk_cs_recycle_for_cmd(cmd, cs);

@@ -1597,6 +1597,85 @@ test_lazy_twin_remap_and_bda_propagation(void)
    }
 }
 
+static void
+test_render_store_drain_blocks_hoist_pack(void)
+{
+   struct img_bundle *scene =
+      make_image(VK_FORMAT_R8G8B8A8_UNORM, UINT64_C(0x2802100000), 0);
+   struct img_bundle *aux =
+      make_image(VK_FORMAT_R8G8B8A8_UNORM, UINT64_C(0x2803100000), 0);
+
+   struct vdm_spec sp_a = {
+      .color = scene,
+      .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 2,
+   };
+   struct vdm_spec sp_b = {
+      .color = aux,
+      .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 1,
+   };
+   struct vdm_spec sp_c = {
+      .color = scene,
+      .color_load = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+      .draws = 2,
+   };
+
+   /* 1. Marked link target C must not be linked into A or recycled. */
+   {
+      reset_ops();
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
+      struct hk_cs *b = add_vdm(cmd, &sp_b, NULL, NULL);
+      struct hk_cs *c = add_vdm(cmd, &sp_c, NULL, NULL);
+      c->drain_render_stores_after = true;
+
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      T("Marked link target C blocks hoist-pack and preserves drain flag",
+        merged == 0 && g_ops.recycle_calls == 0 &&
+           list_length(&cmd->control_streams) == 3 &&
+           a->node.next == &b->node && b->node.next == &c->node &&
+           c->drain_render_stores_after);
+   }
+
+   /* 2. Marked intervening pass B must not be hoisted past A. */
+   {
+      reset_ops();
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
+      struct hk_cs *b = add_vdm(cmd, &sp_b, NULL, NULL);
+      struct hk_cs *c = add_vdm(cmd, &sp_c, NULL, NULL);
+      b->drain_render_stores_after = true;
+
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      T("Marked intervening pass B blocks hoist-pack and preserves order",
+        merged == 0 && g_ops.recycle_calls == 0 &&
+           list_length(&cmd->control_streams) == 3 &&
+           a->node.next == &b->node && b->node.next == &c->node &&
+           b->drain_render_stores_after);
+   }
+
+   /* 3. Marked anchor A must not absorb C across its drain boundary. */
+   {
+      reset_ops();
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
+      struct hk_cs *b = add_vdm(cmd, &sp_b, NULL, NULL);
+      struct hk_cs *c = add_vdm(cmd, &sp_c, NULL, NULL);
+      a->drain_render_stores_after = true;
+
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      T("Marked anchor pass A blocks hoist-pack and preserves drain flag",
+        merged == 0 && g_ops.recycle_calls == 0 &&
+           list_length(&cmd->control_streams) == 3 &&
+           a->node.next == &b->node && b->node.next == &c->node &&
+           a->drain_render_stores_after);
+   }
+}
+
 int
 main(void)
 {
@@ -1617,6 +1696,7 @@ main(void)
       test_scissor_dbias_rebase_and_prefix();
       test_refusals_and_sync_invariants();
       test_lazy_twin_remap_and_bda_propagation();
+      test_render_store_drain_blocks_hoist_pack();
 
       ralloc_free(test_ctx);
       test_ctx = NULL;

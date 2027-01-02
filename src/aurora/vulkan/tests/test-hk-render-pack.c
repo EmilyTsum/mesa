@@ -5589,6 +5589,11 @@ test_robust_index_pre_cs_coalesce(void)
         !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
                                                  sizeof(term), true));
       pre[0].reads_ro_shadow = false;
+      pre[0].drain_render_stores_after = true;
+      T("drain_render_stores_after rejects pre_cs coalescing",
+        !hk_render_pack_pre_cs_coalesce_eligible(&dev, &pre[0], term,
+                                                 sizeof(term), true));
+      pre[0].drain_render_stores_after = false;
    }
 
    /* 3b. Two groups in one buffer: each has its own flush in front, and the
