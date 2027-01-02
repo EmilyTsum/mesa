@@ -931,9 +931,10 @@ agx_gen10_msaa_compression_color_format(enum pipe_format format)
  *     to 16 levels): <= 8-byte formats;
  *   - 1x single-level 3D volumes: <= 8-byte formats excluding R11G11B10_FLOAT.
  *
- * As on Gen9, nothing decompresses these in place: a spilling MRT framebuffer,
- * feedback loop, or shader-image binding reallocates uncompressed through
- * agx_decompress().
+ * Single-context workloads reallocate uncompressed through agx_decompress() on
+ * a spilling MRT framebuffer, feedback loop, or shader-image binding;
+ * cross-context M5 colour images marked cross_context_image decompress in
+ * place via agx_resource_decompresses_in_place().
  */
 static bool
 agx_gen10_private_compression_allowed(const struct agx_device *dev,

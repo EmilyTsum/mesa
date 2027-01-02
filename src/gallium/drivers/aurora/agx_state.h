@@ -2386,7 +2386,9 @@ agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
       return true;
 
    return agx_gallium_shared_color_decompress_supported(chip) &&
-          !util_format_is_depth_or_stencil(rsrc->layout.format);
+          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
+          !(rsrc->base.b.target == PIPE_TEXTURE_3D &&
+            rsrc->layout.levels != 1);
 }
 
 static inline bool

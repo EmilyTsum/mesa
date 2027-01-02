@@ -21312,9 +21312,12 @@ agx_legalize_feedback_loop_surf(struct agx_context *ctx,
          return;
 
       /* Use our current context batch. If it already touched
-       * this buffer, that will have been flushed above.
+       * this buffer, that will have been flushed above. Only
+       * logically compressed mip levels need in-place decompression;
+       * small mip tails are already uncompressed.
        */
-      agx_decompress_inplace(batch, surf, "Texture feedback loop");
+      if (ail_is_level_logically_compressed(&rsrc->layout, surf->level))
+         agx_decompress_inplace(batch, surf, "Texture feedback loop");
 
       /* Mark it as a feedback cbuf, so it will be written to
        * uncompressed despite having a compressed layout.
