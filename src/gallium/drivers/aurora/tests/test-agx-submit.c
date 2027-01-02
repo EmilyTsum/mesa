@@ -66,6 +66,7 @@ __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
 static struct {
    bool active;
    bool hold_prior;
+   bool fail_blocking_wait;
    uint32_t prior_syncobj;
    uint32_t unsent_syncobj;
    struct agx_batch *prior_batch;
@@ -221,6 +222,12 @@ __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
             if (handles[i] == refusal_drain.unsent_syncobj)
                refusal_drain.saw_unsent_wait = true;
          }
+      }
+      if (refusal_drain.fail_blocking_wait) {
+         if (timeout == 0)
+            return -ETIME;
+         errno = EIO;
+         return -EIO;
       }
       if (refusal_drain.hold_prior) {
          if (timeout == 0)
@@ -2038,6 +2045,7 @@ test_disjoint_cdm_barriers(struct pipe_screen *screen)
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
    struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
    p_atomic_set(&agx_screen(screen)->flush_wait_seqid, 0);
    ctx->flush_my_seqid = 0;
    ctx->flush_other_seqid = 0;
@@ -2502,12 +2510,12 @@ refusal_case(struct pipe_screen *screen, bool feature, int error,
    struct drm_asahi_cmd_render r = {0};
    struct agx_batch *batch = agx_get_batch(ctx);
    const uint32_t batch_syncobj = batch->syncobj;
-   if (error == E2BIG)
+   if (error == E2BIG || error == 524)
       batch->syncobj = 1003;
    signalled_syncobj = 0;
    agx_batch_submit(ctx, batch, &c, &r);
    CHECK(refusal.calls == expect_calls);
-   if (error == E2BIG) {
+   if (error == E2BIG || error == 524) {
       /* The kernel left an error fence there, which would fail a later wait. */
       CHECK(signalled_syncobj == 1003);
       batch->syncobj = batch_syncobj;
@@ -2640,7 +2648,7 @@ refusal_drain_retry_case(struct pipe_screen *screen, int error)
  * work first: the batch may have taken over as the writer of a resource that
  * the earlier work still writes. */
 static void
-refusal_drain_drop_case(struct pipe_screen *screen, bool coalesced)
+refusal_drain_drop_case(struct pipe_screen *screen, bool coalesced, int error)
 {
    struct agx_device *dev = agx_device(screen);
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
@@ -2677,7 +2685,7 @@ refusal_drain_drop_case(struct pipe_screen *screen, bool coalesced)
 
    refusal.calls = 0;
    refusal.refuse = 1;
-   refusal.error = E2BIG;
+   refusal.error = error;
    if (coalesced) {
       agx_batch_queue_or_submit(ctx, next, NULL, &r);
       agx_batch_queue_or_submit(ctx, agx_get_batch(ctx), NULL, &r);
@@ -2693,7 +2701,8 @@ refusal_drain_drop_case(struct pipe_screen *screen, bool coalesced)
    CHECK(!agx_batch_is_submitted(prior));
    CHECK(!agx_batch_is_submitted(next));
    CHECK(!ctx->any_faults);
-   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) ==
+         (error == 524 ? PIPE_NO_RESET : PIPE_UNKNOWN_CONTEXT_RESET));
 
    refusal_drain.active = false;
    agx_sync_all(ctx, "refusal drop retirement");
@@ -2739,17 +2748,168 @@ refusal_pending_case(struct pipe_screen *screen, int error,
    b2->syncobj = orig_syncobj;
    CHECK(!agx_batch_is_submitted(b1) && !agx_batch_is_submitted(b2));
    CHECK(!ctx->any_faults);
-   CHECK(refusal_resets == 1);
-   CHECK(refusal_last_reset == PIPE_UNKNOWN_CONTEXT_RESET);
-   CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+   const enum pipe_reset_status expect_status =
+      error == 524 ? PIPE_NO_RESET : PIPE_UNKNOWN_CONTEXT_RESET;
+   CHECK(refusal_resets == (expect_status != PIPE_NO_RESET));
+   CHECK(refusal_last_reset == expect_status);
+   CHECK(pctx->get_device_reset_status(pctx) == expect_status);
 
    /* Subsequent work still submits if a non-robust caller continues. */
    agx_batch_submit(ctx, agx_get_batch(ctx), NULL, &r);
    CHECK(refusal.calls == expect_calls + 1 && !ctx->any_faults);
-   CHECK(refusal_resets == 1);
+   CHECK(refusal_resets == (expect_status != PIPE_NO_RESET));
 
    agx_sync_all(ctx, "refusal pending retirement");
    dev->params.features = saved;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_drop_drains_prior_case(struct pipe_screen *screen, bool queued_prior,
+                               bool native_rejected)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   struct agx_batch *prior = agx_get_batch(ctx);
+   const uint32_t orig_prior_syncobj = prior->syncobj;
+   prior->syncobj = 1001;
+   struct agx_bo *probe =
+      agx_bo_create(dev, 0x4000, 0x4000, 0, "drop prior writer probe");
+   CHECK(probe);
+   agx_batch_add_bo(prior, probe);
+   agx_bo_unreference(dev, probe);
+
+   memset(&refusal, 0, sizeof(refusal));
+   memset(&refusal_drain, 0, sizeof(refusal_drain));
+   refusal_drain.active = true;
+   refusal_drain.hold_prior = true;
+   refusal_drain.prior_syncobj = prior->syncobj;
+   refusal_drain.prior_batch = prior;
+   refusal_drain.prior_probe = probe;
+
+   struct drm_asahi_cmd_render r = {0};
+   if (queued_prior) {
+      agx_batch_queue_or_submit(ctx, prior, NULL, &r);
+      CHECK(ctx->pending.batches.size > 0);
+      CHECK(agx_batch_is_queued(prior));
+      CHECK(!agx_batch_is_submitted(prior));
+   } else {
+      agx_batch_submit(ctx, prior, NULL, &r);
+      CHECK(agx_batch_is_submitted(prior));
+   }
+
+   struct agx_batch *next = agx_get_batch(ctx);
+   CHECK(next != prior);
+   const uint32_t orig_next_syncobj = next->syncobj;
+   next->syncobj = 1002;
+   refusal_drain.unsent_syncobj = next->syncobj;
+
+   if (native_rejected) {
+      next->native_rejected = true;
+      if (queued_prior)
+         agx_batch_queue_or_submit(ctx, next, NULL, &r);
+      else
+         agx_batch_submit(ctx, next, NULL, &r);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   } else {
+      next->pool.failed = true;
+      agx_batch_drop_alloc_failed(ctx, next);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_UNKNOWN_CONTEXT_RESET);
+   }
+
+   CHECK(ctx->pending.batches.size == 0);
+   CHECK(refusal_drain.drain_waits == 1);
+   CHECK(!refusal_drain.saw_unsent_wait);
+   CHECK(!agx_batch_is_queued(prior));
+   CHECK(!agx_batch_is_submitted(prior));
+   CHECK(!agx_batch_is_submitted(next));
+   CHECK(!ctx->any_faults);
+
+   refusal_drain.active = false;
+   agx_sync_all(ctx, "drop drains prior retirement");
+   prior->syncobj = orig_prior_syncobj;
+   next->syncobj = orig_next_syncobj;
+   pctx->destroy(pctx);
+}
+
+static void
+refusal_drop_pending_quarantine_case(struct pipe_screen *screen,
+                                     bool native_rejected)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   struct agx_batch *prior = agx_get_batch(ctx);
+   const uint32_t orig_prior_syncobj = prior->syncobj;
+   struct agx_bo *prior_probe =
+      agx_bo_create(dev, 0x4000, 0x4000, 0, "drop pending quarantine prior");
+   CHECK(prior_probe);
+   agx_batch_add_bo(prior, prior_probe);
+   agx_bo_unreference(dev, prior_probe);
+
+   memset(&refusal, 0, sizeof(refusal));
+   memset(&refusal_drain, 0, sizeof(refusal_drain));
+
+   struct drm_asahi_cmd_render r = {0};
+   agx_batch_queue_or_submit(ctx, prior, NULL, &r);
+   CHECK(ctx->pending.batches.size > 0);
+   CHECK(agx_batch_is_queued(prior));
+
+   struct agx_batch *next = agx_get_batch(ctx);
+   CHECK(next != prior);
+   const uint32_t orig_next_syncobj = next->syncobj;
+   struct agx_bo *next_probe =
+      agx_bo_create(dev, 0x4000, 0x4000, 0, "drop pending quarantine next");
+   CHECK(next_probe);
+   agx_batch_add_bo(next, next_probe);
+   agx_bo_unreference(dev, next_probe);
+
+   /* Make flushing the queued prior fail with an inconclusive wait so prior is
+    * quarantined; agx_batch_drop_unsubmitted() must quarantine next too rather
+    * than cleaning up next while prior may still be running. */
+   refusal.refuse = 1;
+   refusal.error = EIO;
+   refusal_drain.active = true;
+   refusal_drain.fail_blocking_wait = true;
+
+   if (native_rejected) {
+      next->native_rejected = true;
+      agx_batch_queue_or_submit(ctx, next, NULL, &r);
+   } else {
+      next->pool.failed = true;
+      agx_batch_drop_alloc_failed(ctx, next);
+   }
+
+   CHECK(ctx->pending.batches.size == 0);
+   CHECK(prior->submit_quarantined);
+   CHECK(next->submit_quarantined);
+   CHECK(ctx->submit_quarantined);
+   CHECK(ctx->any_faults);
+   CHECK(agx_batch_is_submitted(prior));
+   CHECK(agx_batch_is_submitted(next));
+   CHECK(prior_probe->refcnt == 1);
+   CHECK(next_probe->refcnt == 1);
+
+   /* Release the quarantined batches cleanly so LSan and later tests stay clean. */
+   refusal_drain.active = false;
+   if (prior->failed_syncobjs[1]) {
+      drmSyncobjDestroy(dev->fd, prior->failed_syncobjs[1]);
+      prior->failed_syncobjs[1] = 0;
+   }
+   prior->submit_quarantined = false;
+   next->submit_quarantined = false;
+   ctx->submit_quarantined = false;
+   p_atomic_set(&agx_screen(screen)->submit_quarantined, false);
+   prior->syncobj = orig_prior_syncobj;
+   next->syncobj = orig_next_syncobj;
+   agx_sync_all(ctx, "drop pending quarantine cleanup");
    pctx->destroy(pctx);
 }
 
@@ -2833,14 +2993,26 @@ run_refusal_checks(struct pipe_screen *screen)
    refusal_drain_retry_case(screen, ENOMEM);
    refusal_drain_retry_case(screen, ENOSPC);
 
-   /* Coalesced pending batches hitting repeated untouched ENOMEM. */
+   /* Coalesced pending batches hitting repeated untouched ENOMEM, ENOTSUPP,
+    * or E2BIG. */
    refusal_pending_case(screen, ENOMEM, 2);
-
-   /* One of them needs more than the GPU's limits. */
+   refusal_pending_case(screen, 524, 1);
    refusal_pending_case(screen, E2BIG, 1);
 
-   refusal_drain_drop_case(screen, false);
-   refusal_drain_drop_case(screen, true);
+   refusal_drain_drop_case(screen, false, E2BIG);
+   refusal_drain_drop_case(screen, true, E2BIG);
+   refusal_drain_drop_case(screen, false, 524);
+   refusal_drain_drop_case(screen, true, 524);
+
+   /* Dropped batches on a healthy context must flush queued prior batches and
+    * drain in-flight batches before releasing overwritten writer entries, and
+    * must quarantine the dropped batch if flushing pending work quarantines. */
+   refusal_drop_drains_prior_case(screen, false, false);
+   refusal_drop_drains_prior_case(screen, false, true);
+   refusal_drop_drains_prior_case(screen, true, false);
+   refusal_drop_drains_prior_case(screen, true, true);
+   refusal_drop_pending_quarantine_case(screen, false);
+   refusal_drop_pending_quarantine_case(screen, true);
 
    /* agx_batch_drop_alloc_failed() reports PIPE_UNKNOWN_CONTEXT_RESET without
     * poisoning ctx->any_faults or downgrading PIPE_GUILTY_CONTEXT_RESET. */

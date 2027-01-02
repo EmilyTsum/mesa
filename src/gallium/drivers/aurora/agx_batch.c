@@ -2743,23 +2743,6 @@ agx_drain_submitted(struct agx_context *ctx, uint32_t accepted_syncobj,
    return complete;
 }
 
-/* E2BIG from SUBMIT: a command needs more than the hardware's fixed limits,
- * such as a framebuffer whose tiles outgrow the tilemap. The kernel runs the
- * commands before it in the same submission and nothing after, and the VM and
- * queue stay healthy. Sending the same submission again cannot work, so its
- * batches are dropped.
- *
- * A dropped batch may have replaced an earlier one as the writer of a resource
- * (agx_batch_writes()), and a CPU access after the drop would not wait for that
- * one. Let the earlier work complete first, or else give up on the context. */
-static bool
-agx_submit_refused_too_big(struct agx_context *ctx, int error,
-                           uint32_t accepted_syncobj)
-{
-   return error == E2BIG &&
-          agx_drain_submitted(ctx, accepted_syncobj, INT64_MAX);
-}
-
 /* Submit; on an untouched refusal, drain this context's own in-flight work,
  * give the BO cache back to the kernel, and send the same submission once more
  * before the caller sees the failure. */
@@ -2946,19 +2929,26 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
     * lost. */
    const bool untouched = agx_submit_refused_untouched(dev, error);
 
-   /* Lost work on a healthy VM, reported the same way */
-   const bool too_big =
-      agx_submit_refused_too_big(ctx, error, accepted_syncobj);
+   /* Lost work on a healthy VM (a command exceeded the hardware's fixed
+    * limits, such as tilemap bounds), reported the same way. */
+   const bool too_big = (error == E2BIG);
+   const bool keep_context = refused || g17_refused || untouched || too_big;
 
    /* An ioctl error does not cancel accepted commands. Wait for both the
     * failed ioctl's aggregate (if published) and any earlier split/chunked
     * compute submission (even when the subsequent ioctl was refused).
-    * Keep both handles alive until completion is established.
+    * When keeping the context usable, also drain this context's earlier
+    * submitted batches before cleaning up: a dropped batch may have replaced
+    * an earlier in-flight batch as a resource's writer (agx_batch_writes()),
+    * and clearing that writer entry early would let a CPU read race with the
+    * GPU. Keep both handles alive until completion is established.
     */
-   bool complete = refused || agx_wait_failed_submit(dev, error_syncobj, false);
-   complete &= agx_wait_failed_submit(dev, accepted_syncobj, true);
-   if (complete && anchor_point &&
-       (refused || g17_refused || untouched || too_big))
+   bool complete = keep_context
+                      ? agx_drain_submitted(ctx, accepted_syncobj, INT64_MAX)
+                      : agx_wait_failed_submit(dev, accepted_syncobj, true);
+   if (complete && !refused)
+      complete = agx_wait_failed_submit(dev, error_syncobj, false);
+   if (complete && anchor_point && keep_context)
       complete = agx_reset_sibling_anchor(dev, ctx);
 
    /* Never put resources in the BO cache on an inconclusive wait. Keep the
@@ -2974,11 +2964,12 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
          drmSyncobjDestroy(dev->fd, accepted_syncobj);
       if (error_syncobj)
          drmSyncobjDestroy(dev->fd, error_syncobj);
-      /* A G17 or E2BIG refusal signals an error fence into every output, and
-       * ctx->syncobj may name this one. A later wait on it would fail as a
-       * cancelled dependency, so replace it with a clean signalled fence:
-       * the slot's earlier work has completed and this batch ran nothing. */
-      if ((g17 && (refused || g17_refused)) || untouched || too_big)
+      /* ENOTSUPP (G16/G17/G18), G17 EINVAL, and E2BIG refusals signal an error
+       * fence into every output, and ctx->syncobj may name this one. A later
+       * wait on it would fail as a cancelled dependency, so replace it with a
+       * clean signalled fence: the slot's earlier work has completed and this
+       * batch ran nothing. */
+      if (keep_context)
          drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
       agx_batch_cleanup(ctx, batch, false);
    } else {
@@ -3012,6 +3003,33 @@ agx_retire_failed_submit(struct agx_context *ctx, struct agx_batch *batch,
    errno = error;
 }
 
+/* Drain this context's earlier queued and submitted batches before dropping an
+ * unsubmitted batch that may have overwritten one of them in ctx->writers.
+ * If the drain fails or leaves the context quarantined, quarantine the batch
+ * and fault the context instead of releasing writer entries or BOs while GPU
+ * work may still be running. */
+static bool
+agx_batch_drop_unsubmitted(struct agx_context *ctx, struct agx_batch *batch)
+{
+   if (ctx->pending.batches.size)
+      agx_submit_pending(ctx);
+   const bool drained =
+      agx_drain_submitted(ctx, 0, INT64_MAX) && !ctx->submit_quarantined;
+   if (ctx->batch == batch)
+      ctx->batch = NULL;
+   agx_batch_mark_submitted(batch);
+   if (drained) {
+      agx_batch_cleanup(ctx, batch, false);
+   } else {
+      batch->submit_quarantined = true;
+      ctx->submit_quarantined = true;
+      p_atomic_set(&agx_screen(ctx->base.screen)->submit_quarantined, true);
+      agx_publish_batch_query_state(ctx, batch, true);
+      agx_batch_mark_context_fault(ctx);
+   }
+   return drained;
+}
+
 /* Drop a batch whose allocation failed (agx_batch_alloc_failed) instead of
  * submitting it. Its draws are lost, so report PIPE_UNKNOWN_CONTEXT_RESET
  * while keeping ctx->any_faults false so non-robust contexts stay usable and
@@ -3034,11 +3052,8 @@ agx_batch_drop_alloc_failed(struct agx_context *ctx, struct agx_batch *batch)
    mesa_loge("aurora: out of GPU memory: dropping batch %u, nothing was "
              "submitted",
              agx_batch_idx(batch));
-   if (ctx->batch == batch)
-      ctx->batch = NULL;
-   agx_batch_mark_submitted(batch);
-   agx_batch_cleanup(ctx, batch, false);
-   agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
+   if (agx_batch_drop_unsubmitted(ctx, batch))
+      agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
 }
 
 /* Drop a batch on a context that has faulted, without encoding it. This is
@@ -3463,13 +3478,10 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
       mesa_loge("aurora: dropping work: batch %u used state with no proven "
                 "native encoding on %s; nothing was submitted",
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
-      if (ctx->batch == batch)
-         ctx->batch = NULL;
       batch->compute_dropped = true;
       batch->render_dropped = true;
       agx_batch_clear_timestamps(dev, batch);
-      agx_batch_mark_submitted(batch);
-      agx_batch_cleanup(ctx, batch, false);
+      agx_batch_drop_unsubmitted(ctx, batch);
       return false;
    }
 
@@ -3506,12 +3518,9 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
       batch->compute_dropped = true;
       if (!render) {
          batch_debug(batch, "EMPTY");
-         if (ctx->batch == batch)
-            ctx->batch = NULL;
          /* No GPU timestamps were written for it. */
          agx_batch_clear_timestamps(dev, batch);
-         agx_batch_mark_submitted(batch);
-         agx_batch_cleanup(ctx, batch, false);
+         agx_batch_drop_unsubmitted(ctx, batch);
          return false;
       }
    }
@@ -3543,13 +3552,10 @@ agx_validate_batch_for_submit(struct agx_context *ctx, struct agx_batch *batch,
       mesa_loge("aurora: dropping work: batch %u used state with no proven "
                 "native encoding on %s; nothing was submitted",
                 agx_batch_idx(batch), agx_chip_name(dev->chip));
-      if (ctx->batch == batch)
-         ctx->batch = NULL;
       batch->compute_dropped = true;
       batch->render_dropped = true;
       agx_batch_clear_timestamps(dev, batch);
-      agx_batch_mark_submitted(batch);
-      agx_batch_cleanup(ctx, batch, false);
+      agx_batch_drop_unsubmitted(ctx, batch);
       return false;
    }
 
@@ -4752,9 +4758,12 @@ agx_retire_failed_pending(struct agx_context *ctx,
    const bool g17 = agx_m5_render_resources(dev);
    const bool g17_refused = g17 && error == EINVAL;
    const bool untouched = agx_submit_refused_untouched(dev, error);
-   const bool too_big = agx_submit_refused_too_big(ctx, error, 0);
-   const bool complete =
-      refused || agx_wait_failed_submit(dev, error_syncobj, false);
+   const bool too_big = (error == E2BIG);
+   const bool keep_context = refused || g17_refused || untouched || too_big;
+   bool complete =
+      keep_context ? agx_drain_submitted(ctx, 0, INT64_MAX) : true;
+   if (complete && !refused)
+      complete = agx_wait_failed_submit(dev, error_syncobj, false);
 
    for (unsigned k = 0; k < count; ++k) {
       struct agx_batch *batch = entries[k].batch;
@@ -4763,7 +4772,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
       agx_batch_mark_submitted(batch);
 
       if (complete) {
-         if ((g17 && (refused || g17_refused)) || untouched || too_big)
+         if (keep_context)
             drmSyncobjSignal(dev->fd, &batch->syncobj, 1);
          agx_batch_cleanup(ctx, batch, false);
       } else {
@@ -4793,7 +4802,7 @@ agx_retire_failed_pending(struct agx_context *ctx,
                 "work is dropped, reporting unknown context reset",
                 count, strerror(error));
       agx_context_mark_reset(ctx, PIPE_UNKNOWN_CONTEXT_RESET);
-   } else if (!refused && !(g17_refused && complete)) {
+   } else if (!((refused || g17_refused) && complete)) {
       agx_batch_mark_context_fault(ctx);
    }
 
