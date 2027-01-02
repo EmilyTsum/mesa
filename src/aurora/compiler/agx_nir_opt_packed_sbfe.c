@@ -1204,6 +1204,208 @@ process_packed_3bit_sub_block(nir_builder *b, nir_block *block)
    return result;
 }
 
+static bool
+scalar_is_u1(nir_scalar s)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size == 1)
+      return true;
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) <= 1;
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_b2i32:
+      return true;
+   case nir_op_u2u32:
+      return nir_scalar_chase_alu_src(s, 0).def->bit_size == 1;
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(k) && (nir_scalar_as_uint(k) & ~1ull) == 0)
+            return true;
+      }
+      return false;
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      return nir_scalar_is_const(bits) && nir_scalar_as_uint(bits) <= 1;
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      return s.def->bit_size == 32 && nir_scalar_is_const(sh) &&
+             (nir_scalar_as_uint(sh) & 31u) == 31u;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+match_u8_byte_src(nir_scalar s, nir_scalar *clean_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+      return false;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_u2u32: {
+      nir_scalar inner = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (inner.def->bit_size == 8) {
+         *clean_out = inner;
+         return true;
+      }
+      return false;
+   }
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_scalar k = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(k) && nir_scalar_as_uint(k) == 0xffu) {
+            nir_scalar other =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1 - i));
+            /* Drop redundant `& 0xff` on a top-byte shift `ushr(w, 24)` so
+             * `agx_opt_agx3_normflt_byte_pairs()` matches lane 3 directly. */
+            if (nir_scalar_is_alu(other) &&
+                nir_scalar_alu_op(other) == nir_op_ushr &&
+                other.def->bit_size == 32) {
+               nir_scalar sh = nir_scalar_chase_alu_src(other, 1);
+               if (nir_scalar_is_const(sh) &&
+                   (nir_scalar_as_uint(sh) & 31u) == 24u) {
+                  *clean_out = other;
+                  return true;
+               }
+            }
+            *clean_out = s;
+            return true;
+         }
+      }
+      return false;
+   case nir_op_ubitfield_extract: {
+      nir_scalar off = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      if (nir_scalar_is_const(off) && nir_scalar_is_const(bits) &&
+          nir_scalar_as_uint(bits) == 8u &&
+          (nir_scalar_as_uint(off) & 7u) == 0u &&
+          nir_scalar_as_uint(off) <= 24u) {
+         *clean_out = s;
+         return true;
+      }
+      return false;
+   }
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(sh) && (nir_scalar_as_uint(sh) & 31u) == 24u) {
+         *clean_out = s;
+         return true;
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+is_negation_of(nir_scalar neg_s, nir_scalar s)
+{
+   neg_s = nir_scalar_chase_movs(neg_s);
+   if (!nir_scalar_is_alu(neg_s) || neg_s.def->bit_size != 32)
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(neg_s);
+   if (op == nir_op_ineg)
+      return nir_scalar_equal(nir_scalar_chase_movs(
+                                 nir_scalar_chase_alu_src(neg_s, 0)),
+                              s);
+
+   if (op == nir_op_isub) {
+      nir_scalar lhs = nir_scalar_chase_alu_src(neg_s, 0);
+      nir_scalar rhs =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(neg_s, 1));
+      return nir_scalar_is_const(lhs) && nir_scalar_as_uint(lhs) == 0u &&
+             nir_scalar_equal(rhs, s);
+   }
+
+   return false;
+}
+
+/*
+ * Lower two's-complement conditional negation of an unsigned byte converted to
+ * float (`i2f32((b ^ -s) + s)` for `b in [0, 255]` and `s in {0, 1}`, as in
+ * IQ3_XXS / IQ3_S dequantization) into `bcsel(s != 0, -u2f32(b), u2f32(b))`.
+ *
+ * Bit-exact for all `b != 0`; for `b == 0 && s == 1` produces `-0.0f` instead
+ * of `+0.0f`, so require signed-zero preservation and exactness to be absent.
+ * Exposing `u2f32(b)` unlocks AGX3C `normflt_agx3(U8NORM)` byte-pair unpacking
+ * and downstream `agx_opt_agx3_normflt_dot_scale()` scale/sign factoring.
+ */
+static bool
+process_signed_u8_neg_block(nir_builder *b, nir_block *block)
+{
+   bool progress = false;
+
+   nir_foreach_instr_safe(instr, block) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *conv = nir_instr_as_alu(instr);
+      if (conv->op != nir_op_i2f32 || conv->def.num_components != 1 ||
+          conv->def.bit_size != 32 ||
+          (conv->fp_math_ctrl &
+           (nir_fp_preserve_signed_zero | nir_fp_no_transform)))
+         continue;
+
+      nir_scalar add_s = nir_scalar_chase_movs(
+         nir_scalar_chase_alu_src(nir_get_scalar(&conv->def, 0), 0));
+      if (!nir_scalar_is_alu(add_s) ||
+          nir_scalar_alu_op(add_s) != nir_op_iadd ||
+          nir_def_instr(add_s.def)->block != block ||
+          !list_is_singular(&add_s.def->uses))
+         continue;
+
+      nir_scalar sign_s = {0}, byte_s = {0};
+      bool matched = false;
+      for (unsigned i = 0; i < 2 && !matched; ++i) {
+         nir_scalar cand_xor =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(add_s, i));
+         nir_scalar cand_sign =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(add_s, 1 - i));
+         if (!scalar_is_u1(cand_sign) || !nir_scalar_is_alu(cand_xor) ||
+             nir_scalar_alu_op(cand_xor) != nir_op_ixor ||
+             nir_def_instr(cand_xor.def)->block != block ||
+             !list_is_singular(&cand_xor.def->uses))
+            continue;
+
+         for (unsigned j = 0; j < 2; ++j) {
+            nir_scalar x0 =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(cand_xor, j));
+            nir_scalar x1 =
+               nir_scalar_chase_movs(nir_scalar_chase_alu_src(cand_xor, 1 - j));
+            nir_scalar clean_b = {0};
+            if (is_negation_of(x0, cand_sign) &&
+                match_u8_byte_src(x1, &clean_b)) {
+               sign_s = cand_sign;
+               byte_s = clean_b;
+               matched = true;
+               break;
+            }
+         }
+      }
+
+      if (!matched)
+         continue;
+
+      b->cursor = nir_before_instr(&conv->instr);
+      b->fp_math_ctrl = conv->fp_math_ctrl;
+      nir_def *u = nir_u2f32(b, nir_mov_scalar(b, byte_s));
+      nir_def *cond = nir_ine_imm(b, nir_mov_scalar(b, sign_s), 0);
+      nir_def *res = nir_bcsel(b, cond, nir_fneg(b, u), u);
+      nir_def_replace(&conv->def, res);
+      progress = true;
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_opt_packed_sbfe(nir_shader *shader)
 {
@@ -1215,6 +1417,8 @@ agx_nir_opt_packed_sbfe(nir_shader *shader)
 
       nir_foreach_block(block, impl) {
          if (process_packed_3bit_sub_block(&b, block))
+            impl_progress = true;
+         if (process_signed_u8_neg_block(&b, block))
             impl_progress = true;
       }
 

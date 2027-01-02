@@ -2112,4 +2112,256 @@ TEST(NormfltDotScale, SingleTermAffineNegativeControls)
    }
 }
 
+TEST(NormfltDotScale, SharedF16WrappedPartnerAndSignSelectHoist)
+{
+   /* IQ2_XXS/XS/S pattern: 4 lanes `normflt * 255 -> sign flip -> icmpsel ->
+    * f2f16 -> hmul(lane_f16, f2f16(fmul(0.5 + convert(s), fmul(d, 0.25))))`. */
+   const agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G18G};
+   for (agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index sc_u32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index signs[4] = {
+         agx_preload(b, agx_register(6, AGX_SIZE_32)),
+         agx_preload(b, agx_register(8, AGX_SIZE_32)),
+         agx_preload(b, agx_register(10, AGX_SIZE_32)),
+         agx_preload(b, agx_register(12, AGX_SIZE_32)),
+      };
+
+      agx_index d_f32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d_f32, d_f16, agx_negzero());
+      agx_index d_quarter = agx_fmul(b, d_f32, agx_mov_imm(b, 32, fui(0.25f)));
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), sc_u32,
+                     AGX_ROUND_RTE);
+      agx_index sc_p = agx_fadd(b, sc_f, agx_mov_imm(b, 32, fui(0.5f)));
+      agx_index db_f32 = agx_fmul(b, sc_p, d_quarter);
+      agx_index db_f16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fadd_to(b, db_f16, db_f32, agx_negzero());
+
+      agx_index lanes[4];
+      emit_u8_pair(b, h0, &lanes[0]);
+      emit_u8_pair(b, h1, &lanes[2]);
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index ksign = agx_mov_imm(b, 32, 0x80000000u);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index m = agx_fmul(b, lanes[i], k255);
+         agx_index neg_m = agx_temp(b->shader, AGX_SIZE_32);
+         agx_iadd_to(b, neg_m, m, ksign, 0);
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, sel, signs[i], agx_zero(), m, neg_m, AGX_ICOND_UEQ);
+         agx_index sel16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, sel16, sel, agx_negzero());
+         agx_index out16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_hmul_to(b, out16, sel16, db_f16);
+         agx_unit_test(b, out16);
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after f16-wrapped partner sign hoist");
+
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 0u);
+      EXPECT_EQ(count_fmul_const(b->shader, 63.75f), 1u);
+      unsigned hmuls = 0, f2f16s = 0, sign_iadds = 0, narrow_fmuls = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_HMUL)
+            hmuls++;
+         else if (I->op == AGX_OPCODE_FADD && I->dest[0].size == AGX_SIZE_16 &&
+                  agx_is_equiv(I->src[1], agx_negzero()))
+            f2f16s++;
+         else if (I->op == AGX_OPCODE_IADD)
+            sign_iadds++;
+         else if (I->op == AGX_OPCODE_FMUL && I->dest[0].size == AGX_SIZE_16)
+            narrow_fmuls++;
+      }
+      EXPECT_EQ(hmuls, 0u);
+      EXPECT_EQ(f2f16s, 0u);
+      EXPECT_EQ(narrow_fmuls, 4u);
+      EXPECT_EQ(sign_iadds, 1u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(NormfltDotScale, SharedF32PartnerSignSelectHoist)
+{
+   /* IQ3_XXS / IQ3_S pattern: 4 lanes `normflt * 255 -> sign flip -> icmpsel
+    * -> fmul(db_f32) -> f2f16`. */
+   const agx_chip chips[] = {AGX_CHIP_G17C, AGX_CHIP_G18G};
+   for (agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index sc_u32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index signs[4] = {
+         agx_preload(b, agx_register(6, AGX_SIZE_32)),
+         agx_preload(b, agx_register(8, AGX_SIZE_32)),
+         agx_preload(b, agx_register(10, AGX_SIZE_32)),
+         agx_preload(b, agx_register(12, AGX_SIZE_32)),
+      };
+
+      agx_index d_f32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d_f32, d_f16, agx_negzero());
+      agx_index d_half = agx_fmul(b, d_f32, agx_mov_imm(b, 32, fui(0.5f)));
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), sc_u32,
+                     AGX_ROUND_RTE);
+      agx_index sc_p = agx_fadd(b, sc_f, agx_mov_imm(b, 32, fui(0.5f)));
+      agx_index db = agx_fmul(b, sc_p, d_half);
+
+      agx_index lanes[4];
+      emit_u8_pair(b, h0, &lanes[0]);
+      emit_u8_pair(b, h1, &lanes[2]);
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index ksign = agx_mov_imm(b, 32, 0x80000000u);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index m = agx_fmul(b, lanes[i], k255);
+         agx_index neg_m = agx_temp(b->shader, AGX_SIZE_32);
+         agx_iadd_to(b, neg_m, m, ksign, 0);
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, sel, signs[i], agx_zero(), m, neg_m, AGX_ICOND_UEQ);
+         agx_index prod = agx_fmul(b, sel, db);
+         agx_index out16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, out16, prod, agx_negzero());
+         agx_unit_test(b, out16);
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after shared f32 partner sign hoist");
+
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 0u);
+      EXPECT_EQ(count_fmul_const(b->shader, 127.5f), 1u);
+      unsigned sign_iadds = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_IADD)
+            sign_iadds++;
+      }
+      EXPECT_EQ(sign_iadds, 1u);
+      ralloc_free(mem);
+   }
+}
+
+TEST(NormfltDotScale, SharedPartnerNegativeControls)
+{
+   /* 1. Extra external use of f16-wrapped partner prevents removing wrapper. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index sc_u32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index s0 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      agx_index d_f32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d_f32, d_f16, agx_negzero());
+      agx_index d_q = agx_fmul(b, d_f32, agx_mov_imm(b, 32, fui(0.25f)));
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), sc_u32,
+                     AGX_ROUND_RTE);
+      agx_index db_f32 = agx_fmul(b, sc_f, d_q);
+      agx_index db_f16 = agx_temp(b->shader, AGX_SIZE_16);
+      agx_fadd_to(b, db_f16, db_f32, agx_negzero());
+      agx_unit_test(b, db_f16); /* extra non-hmul use! */
+
+      agx_index lanes[4];
+      emit_u8_pair(b, h0, &lanes[0]);
+      emit_u8_pair(b, h1, &lanes[2]);
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index ksign = agx_mov_imm(b, 32, 0x80000000u);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index m = agx_fmul(b, lanes[i], k255);
+         agx_index neg_m = agx_temp(b->shader, AGX_SIZE_32);
+         agx_iadd_to(b, neg_m, m, ksign, 0);
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, sel, s0, agx_zero(), m, neg_m, AGX_ICOND_UEQ);
+         agx_index sel16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, sel16, sel, agx_negzero());
+         agx_index out16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_hmul_to(b, out16, sel16, db_f16);
+         agx_unit_test(b, out16);
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after extra-use f16 partner negative control");
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 4u);
+      EXPECT_EQ(count_fmul_const(b->shader, 63.75f), 0u);
+      ralloc_free(mem);
+   }
+
+   /* 2. no_reassoc on exit fmul blocks shared-partner scale factoring. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+
+      agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index d_f16 = agx_preload(b, agx_register(2, AGX_SIZE_16));
+      agx_index sc_u32 = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index s0 = agx_preload(b, agx_register(6, AGX_SIZE_32));
+
+      agx_index d_f32 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fadd_to(b, d_f32, d_f16, agx_negzero());
+      agx_index d_half = agx_fmul(b, d_f32, agx_mov_imm(b, 32, fui(0.5f)));
+      agx_index sc_f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_convert_to(b, sc_f, agx_immediate(AGX_CONVERT_U32_TO_F), sc_u32,
+                     AGX_ROUND_RTE);
+      agx_index db = agx_fmul(b, sc_f, d_half);
+
+      agx_index lanes[4];
+      emit_u8_pair(b, h0, &lanes[0]);
+      emit_u8_pair(b, h1, &lanes[2]);
+      agx_index k255 = agx_mov_imm(b, 32, fui(255.0f));
+      agx_index ksign = agx_mov_imm(b, 32, 0x80000000u);
+
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index m = agx_fmul(b, lanes[i], k255);
+         agx_index neg_m = agx_temp(b->shader, AGX_SIZE_32);
+         agx_iadd_to(b, neg_m, m, ksign, 0);
+         agx_index sel = agx_temp(b->shader, AGX_SIZE_32);
+         agx_icmpsel_to(b, sel, s0, agx_zero(), m, neg_m, AGX_ICOND_UEQ);
+         agx_index prod = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *fm = agx_fmul_to(b, prod, sel, db);
+         fm->no_reassoc = true;
+         agx_index out16 = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fadd_to(b, out16, prod, agx_negzero());
+         agx_unit_test(b, out16);
+      }
+
+      agx_opt_agx3_normflt_dot_scale(b->shader);
+      agx_validate(b->shader, "after no_reassoc shared partner negative control");
+      EXPECT_EQ(count_fmul_const(b->shader, 255.0f), 4u);
+      EXPECT_EQ(count_fmul_const(b->shader, 127.5f), 0u);
+      ralloc_free(mem);
+   }
+}
+
 } // namespace

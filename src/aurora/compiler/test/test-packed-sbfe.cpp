@@ -788,4 +788,191 @@ TEST(PackedSbfe, EndToEnd4x3BitSignedCompilesAcrossChips)
    }
 }
 
+TEST(PackedSbfe, RewritesSignedU8TwoComplementNegation)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "signed_u8_neg_iq3");
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *base = nir_u2u64(&b, tid);
+   nir_def *grid = nir_load_global(&b, 1, 32, base);
+   nir_def *signs = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4));
+
+   nir_def *bytes[4] = {
+      nir_iand_imm(&b, grid, 0xffu),
+      nir_ubitfield_extract_imm(&b, grid, 8, 8),
+      nir_ubitfield_extract_imm(&b, grid, 16, 8),
+      nir_iand_imm(&b, nir_ushr_imm(&b, grid, 24), 0xffu),
+   };
+   nir_def *sbits[4] = {
+      nir_iand_imm(&b, signs, 1u),
+      nir_ubitfield_extract_imm(&b, signs, 1, 1),
+      nir_ubitfield_extract_imm(&b, signs, 2, 1),
+      nir_ubitfield_extract_imm(&b, signs, 3, 1),
+   };
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *neg_s = nir_ineg(&b, sbits[i]);
+      nir_def *signed_i = nir_iadd(&b, nir_ixor(&b, bytes[i], neg_s), sbits[i]);
+      acc = nir_fadd(&b, acc, nir_i2f32(&b, signed_i));
+   }
+   nir_store_global(&b, acc, nir_iadd_imm(&b, base, 16));
+
+   nir_validate_shader(b.shader, "before signed u8 neg");
+   EXPECT_TRUE(agx_nir_opt_packed_sbfe(b.shader));
+   nir_validate_shader(b.shader, "after signed u8 neg");
+   nir_opt_dce(b.shader);
+
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_i2f32), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ineg), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ixor), 0u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_u2f32), 4u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_fneg), 4u);
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 4u);
+
+   /* Verify the redundant `& 0xff` on `ushr(grid, 24)` was dropped so lane 3
+    * feeds `u2f32` directly. */
+   unsigned u2f_from_ushr = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_u2f32) {
+            nir_scalar src = nir_scalar_chase_movs(
+               nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 0));
+            if (nir_scalar_is_alu(src) && nir_scalar_alu_op(src) == nir_op_ushr)
+               u2f_from_ushr++;
+         }
+      }
+   }
+   EXPECT_EQ(u2f_from_ushr, 1u);
+
+   ralloc_free(b.shader);
+}
+
+TEST(PackedSbfe, SignedU8NegationNegativeControls)
+{
+   /* 1. nir_fp_preserve_signed_zero must not turn +0.0 into -0.0 when b == 0. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "signed_u8_neg_nsz_guard");
+      b.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *base =
+         nir_u2u64(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+      nir_def *grid = nir_load_global(&b, 1, 32, base);
+      nir_def *s = nir_iand_imm(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4)), 1u);
+      nir_def *val = nir_iand_imm(&b, grid, 0xffu);
+      nir_def *res = nir_i2f32(&b, nir_iadd(&b, nir_ixor(&b, val, nir_ineg(&b, s)), s));
+      nir_store_global(&b, res, nir_iadd_imm(&b, base, 8));
+      EXPECT_FALSE(agx_nir_opt_packed_sbfe(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. nir_fp_no_transform must block rewriting. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "signed_u8_neg_exact_guard");
+      b.fp_math_ctrl = nir_fp_no_transform;
+      nir_def *base =
+         nir_u2u64(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+      nir_def *grid = nir_load_global(&b, 1, 32, base);
+      nir_def *s = nir_iand_imm(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4)), 1u);
+      nir_def *val = nir_iand_imm(&b, grid, 0xffu);
+      nir_def *res = nir_i2f32(&b, nir_iadd(&b, nir_ixor(&b, val, nir_ineg(&b, s)), s));
+      nir_store_global(&b, res, nir_iadd_imm(&b, base, 8));
+      EXPECT_FALSE(agx_nir_opt_packed_sbfe(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Non-u1 sign (mask 3) must not match. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "signed_u8_neg_non_u1");
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *base =
+         nir_u2u64(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+      nir_def *grid = nir_load_global(&b, 1, 32, base);
+      nir_def *s = nir_iand_imm(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4)), 3u);
+      nir_def *val = nir_iand_imm(&b, grid, 0xffu);
+      nir_def *res = nir_i2f32(&b, nir_iadd(&b, nir_ixor(&b, val, nir_ineg(&b, s)), s));
+      nir_store_global(&b, res, nir_iadd_imm(&b, base, 8));
+      EXPECT_FALSE(agx_nir_opt_packed_sbfe(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Non-u8 byte source (mask 0x1ff) must not match. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "signed_u8_neg_non_u8");
+      b.fp_math_ctrl = nir_fp_fast_math;
+      nir_def *base =
+         nir_u2u64(&b, nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+      nir_def *grid = nir_load_global(&b, 1, 32, base);
+      nir_def *s = nir_iand_imm(&b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4)), 1u);
+      nir_def *val = nir_iand_imm(&b, grid, 0x1ffu);
+      nir_def *res = nir_i2f32(&b, nir_iadd(&b, nir_ixor(&b, val, nir_ineg(&b, s)), s));
+      nir_store_global(&b, res, nir_iadd_imm(&b, base, 8));
+      EXPECT_FALSE(agx_nir_opt_packed_sbfe(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(PackedSbfe, EndToEndSignedU8NegationCompilesAcrossChips)
+{
+   const agx_chip chips[] = {AGX_CHIP_G15G, AGX_CHIP_G17P, AGX_CHIP_G17C,
+                             AGX_CHIP_G18G};
+   for (agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "iq3_signed_u8_e2e");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *addr = nir_u2u64(&b, nir_ishl_imm(&b, gid, 5));
+      nir_def *grid = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      nir_def *signs =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+      nir_def *d_f16 =
+         nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 8), .align_mul = 2);
+      nir_def *scale_f =
+         nir_fadd_imm(&b, nir_u2f32(&b, nir_ushr_imm(&b, signs, 28)), 0.5f);
+      nir_def *db =
+         nir_fmul(&b, nir_fmul_imm(&b, nir_f2f32(&b, d_f16), 0.5f), scale_f);
+
+      nir_def *bytes[4] = {
+         nir_iand_imm(&b, grid, 0xffu),
+         nir_ubitfield_extract_imm(&b, grid, 8, 8),
+         nir_ubitfield_extract_imm(&b, grid, 16, 8),
+         nir_iand_imm(&b, nir_ushr_imm(&b, grid, 24), 0xffu),
+      };
+      nir_def *out[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         nir_def *sb = i ? nir_ubitfield_extract_imm(&b, signs, i, 1)
+                         : nir_iand_imm(&b, signs, 1u);
+         nir_def *neg_s = nir_ineg(&b, sb);
+         nir_def *si = nir_iadd(&b, nir_ixor(&b, bytes[i], neg_s), sb);
+         out[i] = nir_f2f16(&b, nir_fmul(&b, nir_i2f32(&b, si), db));
+      }
+      nir_store_global(&b, nir_vec(&b, out, 4), nir_iadd_imm(&b, addr, 16),
+                       .align_mul = 8);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      EXPECT_GT(part.info.binary_size, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
 } // namespace
