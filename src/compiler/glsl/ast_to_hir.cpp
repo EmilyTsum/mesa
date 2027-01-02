@@ -7879,6 +7879,9 @@ ast_process_struct_or_iface_block_members(ir_exec_list *instructions,
          fields[i].sample = qual->flags.q.sample ? 1 : 0;
          fields[i].patch = qual->flags.q.patch ? 1 : 0;
          fields[i].per_primitive = qual->flags.q.per_primitive ? 1 : 0;
+         fields[i].invariant =
+            (qual->flags.q.invariant ||
+             (state->all_invariant && var_mode == ir_var_shader_out)) ? 1 : 0;
          fields[i].offset = -1;
          fields[i].explicit_xfb_buffer = explicit_xfb_buffer;
          fields[i].xfb_buffer = xfb_buffer;
@@ -8996,6 +8999,10 @@ ast_interface_block::hir(ir_exec_list *instructions,
          var->data.stream = qual_stream;
          var->data.location = fields[i].location;
          var->data.per_primitive = fields[i].per_primitive;
+         if (fields[i].invariant) {
+            var->data.invariant = true;
+            var->data.explicit_invariant = true;
+         }
 
          if (fields[i].location != -1)
             var->data.explicit_location = true;
@@ -9057,6 +9064,10 @@ ast_interface_block::hir(ir_exec_list *instructions,
             } else {
                var->data.how_declared = ir_var_declared_in_block;
                var->reinit_interface_type(block_type);
+               if (fields[i].invariant) {
+                  var->data.invariant = true;
+                  var->data.explicit_invariant = true;
+               }
             }
             continue;
          }

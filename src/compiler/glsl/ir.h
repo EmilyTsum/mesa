@@ -2065,6 +2065,12 @@ public:
     */
    virtual int precision() const = 0;
 
+   /**
+    * Return true if the dereferenced variable or an enclosing interface-block
+    * member is declared invariant.
+    */
+   virtual bool is_invariant() const = 0;
+
 protected:
    ir_dereference(enum ir_node_type t)
       : ir_rvalue(t)
@@ -2094,6 +2100,11 @@ public:
    virtual int precision() const
    {
       return this->var->data.precision;
+   }
+
+   virtual bool is_invariant() const
+   {
+      return this->var->data.invariant;
    }
 
    virtual ir_variable *whole_variable_referenced()
@@ -2150,6 +2161,13 @@ public:
          return deref->precision();
    }
 
+   virtual bool is_invariant() const
+   {
+      ir_dereference *deref = this->array->as_dereference();
+
+      return deref != NULL && deref->is_invariant();
+   }
+
    virtual void accept(ir_visitor *v)
    {
       v->visit(this);
@@ -2190,6 +2208,18 @@ public:
       const glsl_struct_field *field = record->type->fields.structure + field_idx;
 
       return field->precision;
+   }
+
+   virtual bool is_invariant() const
+   {
+      if (this->record->type->base_type == GLSL_TYPE_INTERFACE &&
+          this->field_idx >= 0 &&
+          (unsigned)this->field_idx < this->record->type->length &&
+          this->record->type->fields.structure[this->field_idx].invariant)
+         return true;
+
+      ir_dereference *deref = this->record->as_dereference();
+      return deref != NULL && deref->is_invariant();
    }
 
    virtual void accept(ir_visitor *v)

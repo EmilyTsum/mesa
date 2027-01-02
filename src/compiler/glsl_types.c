@@ -1591,6 +1591,9 @@ glsl_record_compare(const glsl_type *a, const glsl_type *b, bool match_name,
           a->fields.structure[i].precision
           != b->fields.structure[i].precision)
          return false;
+      if (a->fields.structure[i].invariant
+          != b->fields.structure[i].invariant)
+         return false;
       if (a->fields.structure[i].explicit_xfb_buffer
           != b->fields.structure[i].explicit_xfb_buffer)
          return false;

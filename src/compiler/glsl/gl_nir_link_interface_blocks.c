@@ -329,6 +329,22 @@ interstage_member_mismatch(struct gl_shader_program *prog,
 }
 
 static bool
+interface_member_invariant_mismatch(const struct glsl_type *a,
+                                    const struct glsl_type *b)
+{
+   if (a->length != b->length)
+      return true;
+
+   for (unsigned i = 0; i < a->length; i++) {
+      if (a->fields.structure[i].invariant !=
+          b->fields.structure[i].invariant)
+         return true;
+   }
+
+   return false;
+}
+
+static bool
 is_interface_instance(nir_variable *var)
 {
  return glsl_without_array(var->type) == var->interface_type;
@@ -366,7 +382,9 @@ intrastage_match(nir_variable *a,
            b->data.how_declared != nir_var_declared_implicitly) &&
           (!prog->IsES ||
            interstage_member_mismatch(prog, a->interface_type,
-                                      b->interface_type)))
+                                      b->interface_type) ||
+           interface_member_invariant_mismatch(a->interface_type,
+                                               b->interface_type)))
          return false;
    }
 
@@ -449,15 +467,30 @@ interstage_match(struct gl_shader_program *prog, nir_variable *producer,
    }
 
    /* If a block is an array then it must match across shaders.
-    * Since unsized arrays have been ruled out, we can check this by just
-    * making sure the types are equal.
+    * Since unsized arrays have been ruled out, compare only the array
+    * dimensions here: the underlying interface block type was already
+    * validated above by interstage_member_mismatch().
     */
    if ((is_interface_instance(consumer) &&
         glsl_type_is_array(consumer_instance_type)) ||
        (is_interface_instance(producer) &&
         glsl_type_is_array(producer_instance_type))) {
-      if (consumer_instance_type != producer_instance_type)
+      if (!is_interface_instance(consumer) ||
+          !is_interface_instance(producer))
          return false;
+
+      while (glsl_type_is_array(consumer_instance_type) ||
+             glsl_type_is_array(producer_instance_type)) {
+         if (!glsl_type_is_array(consumer_instance_type) ||
+             !glsl_type_is_array(producer_instance_type) ||
+             consumer_instance_type->length !=
+             producer_instance_type->length)
+            return false;
+         consumer_instance_type =
+            glsl_get_array_element(consumer_instance_type);
+         producer_instance_type =
+            glsl_get_array_element(producer_instance_type);
+      }
    }
 
    return true;

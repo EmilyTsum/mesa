@@ -1904,8 +1904,8 @@ nir_visitor::visit(ir_assignment *ir)
    unsigned num_components = ir->lhs->type->vector_elements;
    unsigned write_mask = ir->write_mask;
 
-   bool exact = ir->lhs->variable_referenced()->data.invariant ||
-                  ir->lhs->variable_referenced()->data.precise;
+   bool exact = ir->lhs->is_invariant() ||
+                ir->lhs->variable_referenced()->data.precise;
    b.fp_math_ctrl = exact ? nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf
                           : nir_fp_fast_math;
 
