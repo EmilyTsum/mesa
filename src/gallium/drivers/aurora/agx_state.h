@@ -799,6 +799,32 @@ struct agx_barrier_state {
  * HK_G17P_NO_OVERFLOW_PRIMITIVES). */
 #define AGX_NO_OVERFLOW_PRIMITIVES 256u
 
+/* The buffers accessed by the compute dispatches since the last CDM barrier and
+ * by the dispatch being recorded, each buffer once. A dispatch whose accesses
+ * do not fit is ordered by barriers on both sides.
+ */
+#define AGX_MAX_CDM_ACCESSES 64
+
+#define AGX_CDM_READ  BITFIELD_BIT(0)
+#define AGX_CDM_WRITE BITFIELD_BIT(1)
+
+struct agx_cdm_accesses {
+   struct {
+      const struct agx_bo *bo;
+
+      /* AGX_CDM_* of the previous dispatches, and of the one being recorded */
+      uint8_t previous;
+      uint8_t current;
+   } list[AGX_MAX_CDM_ACCESSES];
+   unsigned nr;
+
+   /* The dispatch being recorded depends on a previous one. */
+   bool conflict;
+
+   /* The list does not tell all that the dispatch being recorded accesses. */
+   bool incomplete;
+};
+
 struct agx_batch {
    struct agx_context *ctx;
    /* Screen-wide unique sequence assigned on batch init (never 0). */
@@ -1049,6 +1075,13 @@ struct agx_batch {
     */
    uint8_t *cdm_barrier_end;
    uint8_t *cdm_strong_barrier_end;
+
+   /* On native AGX3, end of the trailing CDM barrier if the next dispatch may
+    * take it back: it follows an application dispatch whose accesses are all
+    * in cdm_accesses.
+    */
+   uint8_t *cdm_overlap_end;
+   struct agx_cdm_accesses cdm_accesses;
 
    /* If true, agx_memory_barrier() kept this active compute batch open for
     * in-stream compute ordering; switching to a graphics batch must flush it
@@ -2746,6 +2779,7 @@ void agx_batch_writes_storage(struct agx_batch *batch,
 void agx_batch_writes_storage_range(struct agx_batch *batch,
                                     struct agx_resource *rsrc,
                                     unsigned offset, unsigned size);
+bool agx_batch_overlap_dispatch(struct agx_batch *batch, bool application);
 void agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
                            const struct pipe_image_view *image, bool needs_pbe);
 

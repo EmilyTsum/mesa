@@ -25877,10 +25877,22 @@ agx_launch(struct agx_batch *batch, struct agx_grid grid,
          };
       }
 
+      /* An empty direct grid launches nothing, so the barrier before it must
+       * stay for the next dispatch. What it would have accessed counts as
+       * accessed by that one, which can only keep a barrier. */
+      if (grid.mode == AGX_CDM_MODE_DIRECT &&
+          (!grid.count[0] || !grid.count[1] || !grid.count[2]))
+         return;
+
+      const bool may_overlap = agx_batch_overlap_dispatch(
+         batch, stage == MESA_SHADER_COMPUTE && agx_batch_is_compute(batch) &&
+                   grid.mode == AGX_CDM_MODE_DIRECT &&
+                   !ctx->compute_blitter.active);
       if (!agx_g17p_append_compute(batch, cs, &cs->b.info, cs->b.binary, cs->bo,
                                    linked, grid, wg, ranges, range_count,
                                    variable_shared_mem))
          agx_rejected_unless_oom(batch, "compute Ioto dispatch");
+      batch->cdm_overlap_end = may_overlap ? batch->cdm.current : NULL;
       return;
    }
 
