@@ -8971,7 +8971,23 @@ hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
     * and checking the stream. Unbinding can only remove the required view. */
    const bool different_area =
       memcmp(&prev->area, &info->renderArea, sizeof(prev->area)) != 0;
-   if (different_area && !hk_may_change_area(dev->dev.chip, prev, info)) {
+   /* The clear already owns the entire subresource, including the tile
+    * dependencies of any contained draw. Keep its background and empty-tile
+    * processing. The shared evaluator still checks the view, bounds, layout
+    * and LOAD/STORE contract before we consume the deferred clear. */
+   const bool after_clear =
+      different_area && allow_owned_deferred_clear && cs &&
+      cmd->state.deferred_clear_count == 1 &&
+      agx_chip_native_agx3(dev->dev.chip) && !cs->stats.cmds &&
+      cs->cr.process_empty_tiles && !cs->m5_continued_pass &&
+      !cs->bg_clear_rect && !cs->cclear && prev->color_att_count == 1 &&
+      info->colorAttachmentCount == 1 && !info->pNext && !info->flags &&
+      !info->pColorAttachments[0].pNext && prev->color_att[0].clear &&
+      !prev->color_att[0].initial_transition &&
+      !prev->color_att[0].feedback_loop && !prev->m5_attachments_alias_image &&
+      !prev->m5_attachments_reach_memory;
+   if (different_area && !after_clear &&
+       !hk_may_change_area(dev->dev.chip, prev, info)) {
       hk_frame_anatomy_note(dev, "pass-merge end: geometry");
       return false;
    }
@@ -9027,12 +9043,16 @@ retry_eval:
    if (!why) {
       hk_m5_pass_desc_from_render(&prev_desc, prev);
       prev_desc.multiple_areas = cs->multiple_render_areas;
+      prev_desc.owned_full_clear = after_clear;
       prev_desc.descriptor_reachable =
          m->att_descriptor_reachable || cs->m5_att_descriptor_reachable;
       hk_m5_pass_desc_from_info(&next_desc, info);
       why = hk_pass_merge_eval_subset_ex(dev->dev.chip, &prev_desc, &next_desc,
                                          allow_upgrade, &subset);
-      if (!why && (different_area || cs->multiple_render_areas) &&
+      /* A tiny draw should not turn a metadata fill into a full pixel store. */
+      if (!why && after_clear && hk_deferred_clear_prefers_fill(cmd, 0))
+         why = "large fast clear";
+      if (!why && !after_clear && (different_area || cs->multiple_render_areas) &&
           !hk_can_continue_area(cmd, cs, prev, info, different_area))
          why = "area hazard";
       slot = subset.slot;
@@ -9852,8 +9872,12 @@ retry_eval:
    hk_copy_rendering_state(render, prev);
    if (different_area) {
       /* Keep the API rectangle and scissor state specific to this instance.
-       * Only the limit on which tiles the hardware visits spans both. No
-       * empty tiles are processed, and each touched tile loads its contents. */
+       * Only the tile traversal spans both. A full clear still processes
+       * empty tiles, while an atlas continuation loads touched tiles. */
+      if (after_clear) {
+         render->cr.whole_attachments = false;
+         cs->cr.whole_attachments = false;
+      }
       render->area = info->renderArea;
       cs->area_x1 = MAX2(cs->area_x1,
                          render->area.offset.x + render->area.extent.width);

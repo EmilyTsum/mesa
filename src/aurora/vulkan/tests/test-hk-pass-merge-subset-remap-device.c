@@ -807,6 +807,60 @@ main(void)
 
    VkPipeline atlas =
       make_dyn_pipeline_ex(layout_empty, vs_mod, fs2_mod, 1, false, 0, true);
+   /* A retained full clear can supply the untouched pixels after the draw.
+    * An offset draw or another image must still start a new stream. */
+   for (unsigned which = 0; agx_chip_native_agx3(hk_dev->dev.chip) && which < 4;
+        ++which) {
+      VkCommandBuffer cb = alloc_and_begin(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkRenderingAttachmentInfo color = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = iv_c[0],
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue.color.float32 = {0.5f, 0.25f, 0.75f, 1.0f},
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {64, 64}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &color,
+      };
+      PROC(CmdBeginRendering)(cb, &ri);
+      PROC(CmdEndRendering)(cb);
+      emit_att_barrier(cb);
+      const VkRect2D box = {{which == 1, 0}, {19, 27}};
+      begin_atlas_pass(cb, atlas, iv_c[which == 2], box);
+      struct hk_cs *first = cmd->current_cs.gfx;
+      if (which == 0 || which == 3) {
+         CHECK(first && first->multiple_render_areas);
+         CHECK(first->cr.process_empty_tiles && !first->cr.whole_attachments);
+         CHECK(first->area_x1 == 64 && first->area_y1 == 64);
+         CHECK(!memcmp(&cmd->state.gfx.render.area, &box, sizeof(box)));
+         CHECK(!cmd->state.deferred_clear_count);
+      } else {
+         CHECK(first && !first->multiple_render_areas);
+      }
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      if (which == 3) {
+         CHECK(util_dynarray_resize_bytes_zero(&first->scissor, UINT16_MAX,
+                                               AGX_SCISSOR_LENGTH));
+         PROC(CmdSetScissor)(cb, 0, 1, &(VkRect2D){{1, 1}, {15, 16}});
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(cmd->current_cs.gfx != first);
+      }
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      if (which == 0 || which == 3) {
+         CHECK(count_vdm_streams(cmd, NULL) == (which == 3 ? 2 : 1));
+         CHECK(first->cr.process_empty_tiles);
+         CHECK(!cmd->render_pack.head && !cmd->render_pack.tail);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
    /* One atlas, five LOAD/STORE scopes. Keep the first area's far edge
     * and the next area's bottom edge when reopening the stream. */
    for (unsigned hazard = 0; agx_chip_native_agx3(hk_dev->dev.chip) && hazard < 2;

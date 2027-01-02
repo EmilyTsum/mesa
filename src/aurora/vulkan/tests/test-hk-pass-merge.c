@@ -62,6 +62,30 @@ main(void)
       CHECK(!ACCEPTS());
       a.multiple_areas = false;
       CHECK(ACCEPTS());
+
+      a.area = (VkRect2D){{0, 0}, {128, 128}};
+      a.color[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      a.whole_attachments = true;
+      b.area = (VkRect2D){{0, 0}, {37, 19}};
+      b.color[0] = att;
+      CHECK(!ACCEPTS());
+      a.owned_full_clear = true;
+      CHECK(ACCEPTS());
+      CHECK(!res.color_eot_changed && res.active_color_mask == 1);
+      a.whole_attachments = false;
+      CHECK(!ACCEPTS());
+      a.whole_attachments = true;
+      b.color[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      CHECK(!ACCEPTS());
+      b.color[0] = att;
+      b.area.extent.width = 129;
+      CHECK(!ACCEPTS());
+      b.area.extent.width = 37;
+      b.depth = att;
+      CHECK(!ACCEPTS());
+      b.depth = (struct hk_pass_merge_att_desc){0};
+      a.multiple_areas = true;
+      CHECK(!ACCEPTS());
 #undef ACCEPTS
    }
 
