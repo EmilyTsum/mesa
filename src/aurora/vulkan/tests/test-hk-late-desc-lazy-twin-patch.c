@@ -6189,6 +6189,77 @@ record_direct(struct patch_fixture *f, unsigned i)
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 }
 
+/* The grid producer writes two adjacent VkDispatchIndirectCommand records.
+ * Refit publishes them together and leaves the consumers independent. Exercise
+ * the driver-private dispatch used by the refit code, including the firmware
+ * path that synthesizes a geometry block for each launch.
+ */
+static void
+test_refit_group_stream(enum agx_chip chip, uint64_t features,
+                        bool native_groups, bool wide)
+{
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   if (!native_groups) {
+      f->dev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      f->pdev.dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      if (!f->dev.g17p_grid_helper)
+         f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
+   }
+   CHECK(agx_dev_native_indirect_groups(&f->dev.dev) == native_groups);
+   struct hk_api_shader *plain = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_plain_compute_shader(), 0, NULL);
+   f->cmd.current_cs.gfx = NULL;
+   f->cmd.in_meta = true;
+   f->cmd.state.as_build_recording = true;
+   f->cmd.state.cs.shader = plain;
+
+   const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f->cmd);
+   const VkMemoryBarrier2 publish = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &publish,
+   };
+   const uint64_t grids = launch_push(0);
+   record_direct(f, 0);
+   hk_CmdPipelineBarrier2(cb, &dep);
+   CHECK(f->cs.pending_indirect_arg_flush && !f->cs.stats.flushes);
+   for (unsigned i = 0; i < 2; ++i) {
+      hk_cmd_dispatch_indirect_addr(cb, grids + i * sizeof(VkDispatchIndirectCommand));
+      CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1, "refit group counts");
+   }
+   hk_flush_pending_indirect(&f->cmd, &f->cs);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+
+   const struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
+   check_kinds(&r, native_groups ? "DBGGB" : "DBDDBIIB");
+   CHECK(f->cs.stats.flushes == (unsigned)wide);
+   CHECK(agx3_cmdstream_load_le32(r.at[1]) ==
+         (native_groups && wide ? 0x600215feu : 0x60000160u));
+   CHECK(agx3_cmdstream_load_le32(r.at[r.count - 1]) == 0x60000160u);
+   if (native_groups) {
+      for (unsigned i = 0; i < 2; ++i) {
+         const uint8_t *record = r.at[2 + i];
+         const uint64_t addr = ((uint64_t)agx3_cmdstream_load_le32(record + 16) << 32) |
+                               agx3_cmdstream_load_le32(record + 20);
+         CHECK(addr == grids + i * sizeof(VkDispatchIndirectCommand));
+      }
+   } else {
+      CHECK(agx3_cmdstream_load_le32(r.at[4]) == 0x600215feu);
+   }
+   hk_api_shader_destroy(&f->dev.vk, &plain->vk, &f->dev.vk.alloc);
+   batch_fixture_destroy(f);
+}
+
 static void
 record_compute_barrier(struct patch_fixture *f)
 {
@@ -7438,6 +7509,11 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    test_local_read_fs_disables_late_desc_lazy_twin();
    test_g17p_dma_indexed_address_and_valid();
+   test_refit_group_stream(AGX_CHIP_G17P, 0, true, false);
+   test_refit_group_stream(AGX_CHIP_G16G, 0, true, false);
+   test_refit_group_stream(AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH,
+                           true, true);
+   test_refit_group_stream(AGX_CHIP_G15S, 0, false, true);
    test_g18g_native_indirect_dispatch_coalescing();
    test_fs2cs_deferred_emulation_twin_after_fast_bind_only();
    test_g18g_combined_tables_rejects_uab_pool_layout();
