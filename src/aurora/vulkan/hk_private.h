@@ -297,6 +297,17 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
           (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }
 
+/* Precise final depth/stencil store control (hk_pack_zls_control_final() and
+ * pending_zs_store_mask): safe on AGX2 (M1/M2), native AGX3 / M5, and G18G
+ * kernels advertising DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. */
+static inline bool
+hk_dev_has_zls_precise(const struct agx_device *dev)
+{
+   return agx_chip_is_agx2(dev->chip) ||
+          agx_chip_agx3bc_path(dev->chip) ||
+          hk_dev_has_g18_partial_depth_store(dev);
+}
+
 /* Bitmask classifying samplers that require software custom-border emulation
  * inside a descriptor set, layout, or descriptor buffer:
  * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,

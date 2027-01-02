@@ -509,6 +509,23 @@ main(void)
       assert(!hk_dev_has_g18_partial_depth_store(&g18_old));
       assert(hk_dev_has_g18_partial_depth_store(&g18_new));
       assert(!hk_dev_has_g18_partial_depth_store(&g17g_bit));
+
+      /* zls_precise runs on AGX2 (M1/M2), native AGX3 / M5, and G18G with
+       * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; old G18G kernels and
+       * unadmitted chips stay off. */
+      assert(!hk_dev_has_zls_precise(&g18_old));
+      assert(hk_dev_has_zls_precise(&g18_new));
+      assert(hk_dev_has_zls_precise(&g17g_bit));
+      const enum agx_chip zls_precise_chips[] = {
+         AGX_CHIP_G13G, AGX_CHIP_G13X, AGX_CHIP_G14G, AGX_CHIP_G14X,
+         AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G,
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(zls_precise_chips); ++i) {
+         struct agx_device d = {.chip = zls_precise_chips[i]};
+         assert(hk_dev_has_zls_precise(&d));
+      }
+      struct agx_device g15p = {.chip = AGX_CHIP_G15P};
+      assert(!hk_dev_has_zls_precise(&g15p));
    }
    {
 

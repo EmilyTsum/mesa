@@ -4405,15 +4405,16 @@ hk_pack_zls_control(struct agx_zls_control_packed *packed,
  *    stores per storeOp/resolve.
  *
  * Suspending passes keep the forced store (a later command buffer reloads).
- * Firmware partial renders (TVB overflow) are unaffected on native AGX3 / M5:
- * the G17/M5 kernel derives their ZLS word with both load and store forced
- * (g17_uapi.rs partial_depth_flags). On G18G, kernels advertising
- * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force depth store bit 19 on
- * partial stores (and depth load bit 15 on partial loads) just like stencil;
- * older G18 kernels copy p.depth_flags verbatim for depth, so zls_precise
- * stays gated on agx_chip_agx3bc_path() ||
- * hk_dev_has_g18_partial_depth_store(). Stencil follows the same
- * rule. The CTS failure in hk_pack_zls_control()'s TODO
+ * Firmware partial renders (TVB overflow) are unaffected on AGX2 (M1/M2) and
+ * native AGX3 / M5: AGX2 firmware synthesizes partial ZLS load/store from
+ * job_params3's partial pointers even when zls_control clears z_store/s_store
+ * (matching Gallium's agx_pipe.c), and the G17/M5 kernel derives the partial
+ * ZLS word with both load and store forced (g17_uapi.rs partial_depth_flags).
+ * On G18G, kernels advertising DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE force
+ * depth store bit 19 on partial stores (and depth load bit 15 on partial loads)
+ * just like stencil; older G18 kernels copy p.depth_flags verbatim for depth,
+ * so zls_precise stays gated on hk_dev_has_zls_precise(). Stencil follows the
+ * same rule. The CTS failure in hk_pack_zls_control()'s TODO
  * (renderpass ... d32_sfloat_s8_uint.input.dont_care.store.
  * self_dep_clear_draw_use_input_aspect) is the store of a stream that does
  * not end its pass: its self-dependency splits the pass, and the next stream
@@ -10725,10 +10726,8 @@ retry_eval:
          cs->cr.zls_control = render->cr.zls_control;
          cs->cr.zls_control_partial = render->cr.zls_control_partial;
          cs->render_pack_zls_elided_load = hk_render_undef_zs_loads(render);
-         render->zls_precise =
-            (agx_chip_agx3bc_path(dev->dev.chip) ||
-             hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
-            (z_layout != NULL || s_layout != NULL);
+         render->zls_precise = hk_dev_has_zls_precise(&dev->dev) &&
+                               (z_layout != NULL || s_layout != NULL);
          const bool ds_precise =
             agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
          if (depth_added && ds_precise && z_layout &&
@@ -13333,15 +13332,13 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
                        true);
 
    /* Per-aspect ZLS elision (untouched plane removal and read-only store
-    * elision) is safe across all agx3_path chips (including G18G) and
-    * hardware-verified G13G (M1). Precise final stores
-    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on native
-    * AGX3 / M5 and on G18G kernels advertising
-    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE; AGX2 keeps zls_precise off. */
+    * elision) is safe across all admitted chips. Precise final stores
+    * (hk_pack_zls_control_final() and pending_zs_store_mask) run on AGX2
+    * (M1/M2), native AGX3 / M5, and G18G kernels advertising
+    * DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE. */
    const bool ds_precise =
       agx_chip_has_separate_ds_attachment_access(dev->dev.chip);
-   render->zls_precise = (agx_chip_agx3bc_path(dev->dev.chip) ||
-                          hk_dev_has_g18_partial_depth_store(&dev->dev)) &&
+   render->zls_precise = hk_dev_has_zls_precise(&dev->dev) &&
                          (z_layout != NULL || s_layout != NULL);
    render->g17p_zls_touched = 0;
    render->g17p_zls_written = 0;
