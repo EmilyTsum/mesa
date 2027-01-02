@@ -1651,7 +1651,8 @@ TEST_F(Agx3bComputeOccupancySchedule, SpillingComputeSkipsZeroGrowthLoadHoist)
 }
 
 static void
-build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
+build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex,
+                             bool stress_hoist = false)
 {
    b->shader->info.workgroup_size[0] = 32;
    b->shader->info.workgroup_size[1] = 1;
@@ -1687,6 +1688,11 @@ build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
    nir_def *init_acc = nir_imm_float(b, 0.0f);
    for (unsigned k = 0; k < ARRAY_SIZE(consts); ++k)
       init_acc = nir_ffma(b, init_acc, consts[k], live[k]);
+   /* A long dependent chain reaches the large shader trial budget. */
+   if (stress_hoist) {
+      for (unsigned k = 0; k < 1550; ++k)
+         init_acc = nir_ffma(b, init_acc, consts[k % 6], live[k % nr_live]);
+   }
    nir_store_var(b, acc_var, init_acc, 1);
    nir_store_var(b, iter_var, nir_imm_int(b, 0), 1);
 
@@ -1698,14 +1704,16 @@ build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
       nir_pop_if(b, NULL);
 
       nir_def *acc = nir_load_var(b, acc_var);
-      if (with_tex) {
+      const unsigned taps = stress_hoist ? 14 : (with_tex ? 1 : 0);
+      for (unsigned j = 0; j < taps; ++j) {
          nir_tex_instr *tex = nir_tex_instr_create(b->shader, 1);
          tex->op = nir_texop_txf;
          tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
          tex->dest_type = nir_type_float32;
          tex->coord_components = 2;
-         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1,
-                                           nir_vec2(b, tid, i));
+         nir_def *x = stress_hoist ? nir_iadd_imm(b, tid, j) : tid;
+         tex->src[0] =
+            nir_tex_src_for_ssa(nir_tex_src_backend1, nir_vec2(b, x, i));
          nir_def_init(&tex->instr, &tex->def, 4, 32);
          nir_builder_instr_insert(b, &tex->instr);
          nir_def *s0 = nir_fadd(b, nir_channel(b, &tex->def, 0),
@@ -1713,7 +1721,20 @@ build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
          nir_def *s1 = nir_fadd(b, nir_channel(b, &tex->def, 2),
                                 nir_channel(b, &tex->def, 3));
          acc = nir_fadd(b, acc, nir_fadd(b, s0, s1));
-      } else {
+
+         if (stress_hoist) {
+            nir_def *index = nir_iadd_imm(b, nir_iadd(b, tid, i), j * 7);
+            nir_def *off = nir_u2u64(b, nir_imul_imm(b, index, 16));
+            nir_def *wide =
+               nir_load_global(b, 4, 32, nir_iadd(b, base_addr, off));
+            nir_intrinsic_set_align(nir_def_as_intrinsic(wide), 16, 0);
+            nir_intrinsic_set_access(nir_def_as_intrinsic(wide),
+                                     ACCESS_NON_WRITEABLE);
+            for (unsigned c = 0; c < 4; ++c)
+               acc = nir_ffma(b, acc, consts[c], nir_channel(b, wide, c));
+         }
+      }
+      if (!with_tex) {
          nir_def *off = nir_imul_imm(b, nir_iadd(b, tid, i), 16);
          nir_def *vec =
             nir_load_global(b, 4, 32, nir_iadd(b, base_addr, nir_u2u64(b, off)));
@@ -1738,6 +1759,45 @@ build_near_tier_loop_compute(nir_builder *b, unsigned nr_live, bool with_tex)
       nir_iadd(b, base_addr, nir_u2u64(b, nir_imul_imm(b, tid, 4)));
    nir_intrinsic_instr *st = nir_store_global(b, res, dst);
    nir_intrinsic_set_align(st, 4, 0);
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, ComputeHoistRetriesOnlyAfterFailedFit)
+{
+   /* Interleave texture and wide buffer loads in a loop. Vary the live
+    * inputs to exercise both sides of the first cap's allocation limit.
+    */
+   auto check = [](unsigned live, unsigned limit, unsigned retries) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "compute_hoist_retry");
+      build_near_tier_loop_compute(&b, live, false, true);
+      agx_preprocess_nir(b.shader);
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+      key.has_scratch = true;
+      key.optional_spills = true;
+
+      agx_outer_retry_counts counts = {};
+      agx_shader_part part = {};
+      agx_set_outer_retry_counts(&counts);
+      bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      agx_set_outer_retry_counts(nullptr);
+      free(part.binary);
+      ralloc_free(b.shader);
+
+      ASSERT_TRUE(ok);
+      EXPECT_EQ(counts.tight_hoist_rescues, retries);
+      EXPECT_LE(part.info.nr_gprs, limit);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(part.info.stats.fills, 0u);
+      EXPECT_EQ(part.info.scratch_size, 0u);
+   };
+
+   check(53, 136, 1);
+   check(70, 184, 0);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, TextureComputeLiftsOccupancyTierOnAgx3b)
