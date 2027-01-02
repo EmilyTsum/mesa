@@ -49,7 +49,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/compiler/agx3_compose/agx3_compose.h"
+#include "aurora/compiler/agx3_compose/agx3_decode.h"
 #include "aurora/compiler/agx3_compute_program.h"
+#include "aurora/isa/disasm.h"
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3_cdm_direct_launch_semantic_core.h"
@@ -2497,6 +2500,7 @@ find_range(const struct captured_ranges *c, uint64_t address)
 static void
 check_disjoint_ranges(const struct captured_ranges *c)
 {
+   CHECK(c->count > 0);
    for (unsigned i = 0; i < c->count; ++i) {
       const struct agx3_ioto_uniform_range *a = &c->ranges[i];
       for (unsigned j = 0; j < i; ++j) {
@@ -2813,22 +2817,6 @@ broadcast_colour(nir_shader *nir, unsigned count)
    }
 }
 
-/* Give the main shader constants in uniforms. M5 refuses an inline program that
- * puts constants in uniforms the main shader does not have. One that writes
- * spilled targets would, unless the main shader has constants of its own: then
- * it uses only those. */
-static nir_shader *
-use_uniform_constants(nir_shader *nir)
-{
-   nir_intrinsic_instr *store = final_store(nir);
-   nir_builder b = nir_builder_at(nir_before_instr(&store->instr));
-   nir_def *colour = store->src[1].ssa;
-   for (unsigned i = 0; i < 4; ++i)
-      colour = nir_fadd_imm(&b, nir_fmul_imm(&b, colour, 0.7f), 0.3f);
-   nir_src_rewrite(&store->src[1], colour);
-   return nir;
-}
-
 /* The tilebuffer layout that a pass with RGBA32F targets gets. */
 static struct agx_tilebuffer_layout
 rgba32f_tilebuffer(enum agx_chip chip, unsigned count, unsigned samples)
@@ -2860,6 +2848,9 @@ enum epilog_uniforms {
     * shaded samples of six targets. It takes halves 8..11, which every fragment
     * shader leaves free. */
    EPILOG_INLINE_SPILL_TABLE,
+   /* The table in an inline sample-shading program for four shaded samples of
+    * eight RGBA32F targets (AGX3B and M5). */
+   EPILOG_INLINE_SPILL_TABLE_4X,
 };
 
 /* The program must load `address`, which only its epilog reads, into uniforms
@@ -2870,7 +2861,7 @@ check_epilog_uniforms(enum agx_chip chip, const struct hk_shader *fs,
                       uint64_t address, unsigned size_halfs)
 {
    const struct agx_shader_info *info = &fs->b.info;
-   const bool in_gap = fs->info.fs.m5_inline_sample_shading;
+   const bool in_gap = fs->info.fs.inline_sample_shading;
    const struct agx3_ioto_uniform_range *r = find_range(loads, address);
    CHECK(r && r->size_halfs == size_halfs);
    /* What the main shader reads is not recorded on M5 and later, so there the
@@ -2903,7 +2894,7 @@ static struct hk_linked_shader *
 link_to_rgba32f_targets(struct patch_fixture *f, struct hk_image_view *rt,
                         struct hk_api_shader *vs_api,
                         struct hk_api_shader *fs_api, unsigned rt_count,
-                        unsigned samples, bool blend_inline,
+                        unsigned samples, bool blend, bool blend_const,
                         struct hk_fast_link_key_fs *fs_key)
 {
    struct hk_shader *fs = hk_fs_variant(fs_api, samples);
@@ -2919,23 +2910,20 @@ link_to_rgba32f_targets(struct patch_fixture *f, struct hk_image_view *rt,
    gfx->render.active_color_mask = all_rts;
    gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
    dyn->ms.rasterization_samples = samples;
-   dyn->ms.sample_mask = BITFIELD_MASK(samples);
+   dyn->ms.sample_mask = (uint16_t)BITFIELD_MASK(samples);
    dyn->cb.attachment_count = rt_count;
    dyn->cb.color_write_enables = all_rts;
    for (unsigned i = 0; i < ARRAY_SIZE(dyn->cal.color_map); ++i)
       dyn->cal.color_map[i] = i < rt_count ? i : MESA_VK_ATTACHMENT_UNUSED;
-   const bool inline_samples = fs->info.fs.m5_inline_sample_shading;
    for (unsigned i = 0; i < rt_count; ++i) {
       gfx->render.color_att[i].iview = rt;
       gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
       dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
-         .blend_enable = !inline_samples || blend_inline,
-         .src_color_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_COLOR,
-         .src_alpha_blend_factor = inline_samples
-                                      ? VK_BLEND_FACTOR_ONE
-                                      : VK_BLEND_FACTOR_CONSTANT_ALPHA,
+         .blend_enable = blend || blend_const,
+         .src_color_blend_factor = blend_const ? VK_BLEND_FACTOR_CONSTANT_COLOR
+                                               : VK_BLEND_FACTOR_ONE,
+         .src_alpha_blend_factor = blend_const ? VK_BLEND_FACTOR_CONSTANT_ALPHA
+                                               : VK_BLEND_FACTOR_ONE,
          .dst_color_blend_factor = VK_BLEND_FACTOR_ONE,
          .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
          .color_blend_op = VK_BLEND_OP_ADD,
@@ -2962,13 +2950,17 @@ link_to_rgba32f_targets(struct patch_fixture *f, struct hk_image_view *rt,
 static void
 test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 {
-   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE;
+   const bool inline_samples = mode == EPILOG_INLINE_SPILL_TABLE ||
+                               mode == EPILOG_INLINE_SPILL_TABLE_4X;
    const bool spills = mode != EPILOG_BLEND_CONSTANTS;
-   const unsigned rt_count = inline_samples ? 6 : spills ? 8 : 1;
+   const unsigned rt_count = mode == EPILOG_INLINE_SPILL_TABLE ? 6
+                             : spills                          ? 8
+                                                               : 1;
    /* M5 and later spill eight such targets only if they are multisampled. */
-   const unsigned samples = inline_samples                          ? 8
+   const unsigned samples = mode == EPILOG_INLINE_SPILL_TABLE    ? 8
+                            : mode == EPILOG_INLINE_SPILL_TABLE_4X ? 4
                             : spills && agx_chip_hal300_path(chip) ? 4
-                                                                    : 1;
+                                                                   : 1;
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
@@ -2984,21 +2976,23 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
                     build_sampled_2d_vertex_shader(), 1, layouts);
    nir_shader *fs_nir = build_sampled_2d_fragment_shader();
    if (inline_samples)
-      use_uniform_constants(fs_nir)->info.fs.uses_sample_shading = true;
+      fs_nir->info.fs.uses_sample_shading = true;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->border_source);
    CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
    struct hk_shader *fs = hk_fs_variant(fs_api, samples);
-   CHECK(fs->info.fs.m5_inline_sample_shading == inline_samples);
+   CHECK(fs->info.fs.inline_sample_shading == inline_samples);
 
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
    struct hk_image_view *rt = calloc(1, sizeof(*rt));
    CHECK(rt);
    struct hk_fast_link_key_fs fs_key;
    struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
-      f, rt, vs_api, fs_api, rt_count, samples, false, &fs_key);
+      f, rt, vs_api, fs_api, rt_count, samples, false, !inline_samples, &fs_key);
+   if (inline_samples)
+      CHECK(linked_fs->g17p_layout != NULL);
    CHECK(agx_tilebuffer_spills(&gfx->render.tilebuffer) == spills);
    CHECK(fs_key.epilog.native_spills == spills);
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
@@ -3068,6 +3062,432 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
    free(f);
 }
 
+/* Verify inline sample shading with spilled RGBA32F targets without main-shader
+ * uniform constants (#3692) and at 4x MSAA with eight targets across AGX3B and
+ * M5 (#3693), including root-backed blend constants and G18G fixed-sample
+ * refusal reporting. */
+static void
+test_agx3_inline_sample_shading_case(enum agx_chip chip, unsigned rt_count,
+                                     unsigned samples, bool expect_inline,
+                                     bool blend_const)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev,
+      blend_const ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT
+                  : 0,
+      0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir = build_sampled_2d_fragment_shader();
+   fs_nir->info.fs.uses_sample_shading = true;
+   broadcast_colour(fs_nir, rt_count);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   CHECK(fs != NULL);
+   CHECK(fs->info.fs.inline_sample_shading == expect_inline);
+   if (expect_inline)
+      CHECK(!fs->info.agx3_combined_sampler_valid);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   struct hk_fast_link_key_fs fs_key;
+   struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
+      f, rt, vs_api, fs_api, rt_count, samples, expect_inline && !blend_const,
+      blend_const, &fs_key);
+   if (expect_inline) {
+      CHECK(linked_fs->g17p_layout != NULL);
+      CHECK(linked_fs->g17p_emrt_heap_base == 8);
+      CHECK(linked_fs->g17p_blend_const_from_root == blend_const);
+      const struct agx_shader_part *p = &linked_fs->g17p_layout->b;
+      const uint8_t *code = (const uint8_t *)p->binary + p->info.main_offset;
+      const size_t n = p->info.main_size;
+      bool has_gate = false, final_release = false;
+      if (agx_chip_hal300_path(chip)) {
+         static const uint8_t gate_c[6] = {0x07, 0x30, 0x00, 0x05, 0x00, 0x00};
+         CHECK(p->info.agx3_colour_link.entry_emitted);
+         const uint32_t off = p->info.agx3_colour_link.entry_offset;
+         has_gate = (off & 1) == 0 && off <= n && n - off >= sizeof(gate_c) &&
+                    !memcmp(code + off, gate_c, sizeof(gate_c));
+         if (n >= 10 && code[n - 4] == 0x0e) {
+            const uint8_t *rel = code + n - 10;
+            final_release = (rel[0] & 0x07) == 0x07 && (rel[1] & 0x10) != 0 &&
+               rel[2] == 0x00 && rel[3] == 0x04 && rel[4] == 0x00 &&
+               rel[5] == 0x00;
+         }
+      } else {
+         static const uint8_t gate[6] = {0x87, 0x02, 0x54, 0x00, 0x06, 0x00};
+         for (size_t o = 0; o + sizeof(gate) <= n && !has_gate; o += 2)
+            has_gate = !memcmp(code + o, gate, sizeof(gate));
+         final_release = n >= 10 && code[n - 4] == 0x0e &&
+            code[n - 10] == 0x07 && code[n - 9] == 0x02 &&
+            code[n - 8] == 0x54 && (code[n - 6] & 0x02) &&
+            code[n - 5] == 0x00;
+      }
+      CHECK(has_gate && final_release);
+   }
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+
+   memset(captured, 0, sizeof(captured));
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(captured[1].count > 0);
+   if (expect_inline) {
+      const struct agx3_ioto_uniform_range *heaps =
+         find_range(&captured[1], f->dev.rodata.indexed_heap_pointers);
+      CHECK(heaps && heaps->start_halfs == 0 && heaps->size_halfs == 8);
+      const struct agx3_ioto_uniform_range *emrt =
+         find_range(&captured[1], gfx->g17p_spilled_rt_descs.pointer);
+      CHECK(emrt && emrt->start_halfs == 8 && emrt->size_halfs == 4);
+   }
+   if (linked_fs->g17p_prolog_uses_root) {
+      const struct agx3_ioto_uniform_range *root_r =
+         find_range(&captured[1], gfx->root);
+      CHECK(root_r && root_r->start_halfs == AGX_ABI_FUNI_ROOT);
+   }
+   check_disjoint_ranges(&captured[1]);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+static unsigned
+count_agx3b_movmsk(const struct agx_shader_part *part)
+{
+   const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
+   unsigned count = 0;
+   for (size_t off = 0; off < part->info.main_size;) {
+      const signed n =
+         agx3b_instr_length(code + off, part->info.main_size - off, NULL);
+      CHECK(n > 0);
+      uint64_t fields[AGX3_MAX_FIELDS];
+      count += agx3_decode(&agx3b_table, code + off, (unsigned)n,
+                           AGX3_MN_movmsk, fields) >= 0;
+      off += (size_t)n;
+   }
+   return count;
+}
+
+/* Sample-shaded fragment shader with a texture-dependent conditional discard
+ * writing `rt_count` RGBA32F targets (and optionally a global memory store). */
+static nir_shader *
+build_sampled_2d_cond_discard_fs(unsigned rt_count, bool writes_memory)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "cond discard ss fs");
+   b.shader->info.internal = false;
+   b.shader->info.fs.uses_sample_shading = true;
+   b.shader->info.fs.uses_discard = true;
+
+   nir_variable *sampler = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "s");
+   sampler->data.descriptor_set = 0;
+   sampler->data.binding = 0;
+
+   nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_def *uv = nir_vec2(&b, nir_fmul_imm(&b, sid, 0.01f),
+                          nir_imm_float(&b, 0.5f));
+   nir_deref_instr *deref = nir_build_deref_var(&b, sampler);
+   nir_def *texel =
+      nir_tex(&b, uv, .texture_deref = deref, .sampler_deref = deref);
+
+   nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, texel, 0), 0.5f));
+   nir_demote(&b);
+   nir_pop_if(&b, NULL);
+
+   if (writes_memory) {
+      nir_def *addr = nir_imm_int64(&b, UINT64_C(0x76000000));
+      nir_store_global(&b, nir_channel(&b, texel, 0), addr);
+      b.shader->info.writes_memory = true;
+   }
+
+   for (unsigned rt = 0; rt < rt_count; ++rt) {
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, texel, 0xf);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+setup_fractional_viewport(struct patch_fixture *f)
+{
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   gfx->render.cr.width = 32;
+   gfx->render.cr.height = 32;
+   gfx->object_type = AGX_OBJECT_TYPE_TRIANGLE;
+   dyn->ia.primitive_topology = MESA_PRIM_TRIANGLES;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){
+      .x = 0.25f,
+      .y = 0.25f,
+      .width = 31.5f,
+      .height = 31.5f,
+      .minDepth = 0.0f,
+      .maxDepth = 1.0f,
+   };
+   gfx->descriptors.root.draw.viewport_cut = UINT64_C(0x77000000);
+}
+
+/* Verify overflowing-MRT inline sample shading with texture-dependent
+ * conditional discards (and optional fractional viewport cuts) coalesces
+ * coverage updates into a single testing MOVMSK on AGX3B and preserves
+ * viewport_cuts across AGX3B (epilog) and M5 (prolog). */
+static void
+test_agx3_inline_sample_shading_discard_and_cuts(enum agx_chip chip,
+                                                 unsigned rt_count,
+                                                 unsigned samples,
+                                                 bool with_discard,
+                                                 bool fractional_vp,
+                                                 bool with_a2c)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, 0, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir = with_discard
+      ? build_sampled_2d_cond_discard_fs(rt_count, false)
+      : build_sampled_2d_fragment_shader();
+   if (!with_discard) {
+      fs_nir->info.fs.uses_sample_shading = true;
+      broadcast_colour(fs_nir, rt_count);
+   }
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, samples) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, samples);
+   CHECK(fs != NULL);
+   CHECK(fs->info.fs.inline_sample_shading);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   if (fractional_vp)
+      setup_fractional_viewport(f);
+   f->cmd.vk.dynamic_graphics_state.ms.alpha_to_coverage_enable = with_a2c;
+
+   struct hk_fast_link_key_fs fs_key;
+   struct hk_linked_shader *linked_fs = link_to_rgba32f_targets(
+      f, rt, vs_api, fs_api, rt_count, samples, false, false, &fs_key);
+   CHECK(linked_fs->g17p_layout != NULL);
+
+   if (fractional_vp) {
+      const bool expect_epilog = agx_chip_native_agx3(chip);
+      CHECK(fs_key.epilog.viewport_cuts == (expect_epilog ? 1u : 0u));
+      CHECK(fs_key.prolog.viewport_cuts == (expect_epilog ? 0u : 1u));
+      CHECK((fs_key.epilog.viewport_cut_root_B +
+             fs_key.prolog.viewport_cut_root_B) ==
+            hk_root_descriptor_offset(draw.viewport_cut));
+      CHECK(linked_fs->g17p_prolog_uses_root);
+   }
+
+   if (!agx_chip_hal300_path(chip)) {
+      const struct agx_shader_part *p = &linked_fs->g17p_layout->b;
+      /* agx_nir_split_g17p_sample_tests() splits one dynamic testing
+       * sample_mask_agx on AGX3B into at most two mutually exclusive if/else
+       * movmsk instructions (one testing arm + one all-dead kill-only arm);
+       * unmerged per-sample discards would emit >= 4 movmsk instructions. */
+      const unsigned movmsks = count_agx3b_movmsk(p);
+      CHECK(movmsks >= 1 && movmsks <= 2);
+   }
+
+   gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
+   gfx->descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+
+   memset(captured, 0, sizeof(captured));
+   CHECK(hk_upload_usc_words(&f->cmd, fs, linked_fs) != 0);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   if (fractional_vp) {
+      const struct agx3_ioto_uniform_range *root_r =
+         find_range(&captured[1], gfx->root);
+      CHECK(root_r && root_r->start_halfs == AGX_ABI_FUNI_ROOT);
+   }
+   const struct agx3_ioto_uniform_range *emrt_r =
+      find_range(&captured[1], gfx->g17p_spilled_rt_descs.pointer);
+   CHECK(emrt_r && emrt_r->start_halfs == 8 && emrt_r->size_halfs == 4);
+   check_disjoint_ranges(&captured[1]);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+/* Verify an AGX3B inline sample-shading shader that writes memory and has a
+ * conditional discard never emits multiple testing coverage updates. */
+static void
+test_agx3b_inline_sample_shading_mem_discard(enum agx_chip chip)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, chip);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, 0, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+   nir_shader *fs_nir = build_sampled_2d_cond_discard_fs(8, true);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+   CHECK(hk_fs_build_sample_variant(&f->dev, fs_api, 4) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, 4);
+   CHECK(fs != NULL && fs->info.fs.inline_sample_shading);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   struct hk_image_view *rt = calloc(1, sizeof(*rt));
+   CHECK(rt);
+   rt->planes[0].emrt_pbe_valid = true;
+   rt->planes[0].emrt_read_heap_index = 1;
+   gfx->render.tilebuffer = rgba32f_tilebuffer(chip, 8, 4);
+   gfx->render.g17p_rt0_layout_supported = true;
+   gfx->render.color_att_count = 8;
+   gfx->render.active_color_mask = 0xff;
+   gfx->effective_fragment_pass_type = AGX_PASS_TYPE_OPAQUE;
+   dyn->ms.rasterization_samples = 4;
+   dyn->ms.sample_mask = 0xf;
+   dyn->cb.attachment_count = 8;
+   dyn->cb.color_write_enables = 0xff;
+   for (unsigned i = 0; i < 8; ++i) {
+      dyn->cal.color_map[i] = i;
+      gfx->render.color_att[i].iview = rt;
+      gfx->render.color_att[i].vk_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+      dyn->cb.attachments[i] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+   }
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   struct hk_fast_link_key_fs fs_key;
+   CHECK(hk_fill_fast_link_key_fs(
+      &f->cmd, fs, &vs_api->variants[HK_VS_VARIANT_HW], &fs_key, false));
+   struct hk_linked_shader *linked_fs = hk_get_fast_linked(&f->dev, fs, &fs_key);
+   CHECK(linked_fs != NULL && linked_fs->g17p_layout != NULL);
+   CHECK(count_agx3b_movmsk(&linked_fs->g17p_layout->b) <= 2);
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(rt);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_g18g_4x_8rt_sample_shading_refusal(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G18G);
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX,
+                    build_sampled_2d_vertex_shader(), 1, layouts);
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "g18g 8rt 4x ss");
+   b.shader->info.internal = false;
+   b.shader->info.fs.uses_sample_shading = true;
+   nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_def *col = nir_vec4(&b, sid, sid, sid, nir_imm_float(&b, 1.0f));
+   for (unsigned rt = 0; rt < 8; ++rt) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, col, 0xf);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = 4,
+      .sample_shading_enable = true,
+      .min_sample_shading = 1.0f,
+      .sample_mask = 0xf,
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct hk_api_shader *fs_api = NULL;
+   CHECK(hk_compile_shader(&f->dev, &info, &state, &f->dev.vk.enabled_features,
+                           &f->dev.vk.alloc, &fs_api) == VK_SUCCESS);
+   struct hk_shader *fs = hk_fs_variant(fs_api, 4);
+   CHECK(fs != NULL);
+   CHECK(fs->info.fs.uses_sample_shading);
+   CHECK(fs->info.fs.g17p_samples == 4);
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   struct vk_dynamic_graphics_state *dyn = &f->cmd.vk.dynamic_graphics_state;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->shaders[MESA_SHADER_FRAGMENT] = fs_api;
+   gfx->render.tilebuffer = rgba32f_tilebuffer(AGX_CHIP_G18G, 8, 4);
+   gfx->render.color_att_count = 8;
+   gfx->render.active_color_mask = 0xff;
+   dyn->ms.rasterization_samples = 4;
+   dyn->ms.sample_mask = 0xf;
+   struct hk_fast_link_key_fs fs_key;
+   CHECK(!hk_fill_fast_link_key_fs(
+      &f->cmd, fs, &vs_api->variants[HK_VS_VARIANT_HW], &fs_key, false));
+
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
 /* Write the texel of this sample, as a feedback loop reads its own depth. With
  * `conditional`, only some pixels read it, so the read cannot run first. */
 static nir_shader *
@@ -3126,8 +3546,7 @@ test_m5_inline_feedback_loop_read_order(enum agx_chip chip, bool blend,
    struct hk_api_shader *vs_api =
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
                     build_sampled_2d_vertex_shader(), 1, layouts);
-   nir_shader *fs_nir =
-      use_uniform_constants(build_sample_fetch_fragment_shader(conditional));
+   nir_shader *fs_nir = build_sample_fetch_fragment_shader(conditional);
    fs_nir->info.fs.uses_sample_shading = true;
    broadcast_colour(fs_nir, rt_count);
    struct hk_api_shader *fs_api =
@@ -3135,13 +3554,13 @@ test_m5_inline_feedback_loop_read_order(enum agx_chip chip, bool blend,
    struct hk_api_shader *twin = hk_fbl_twin(&f->dev, fs_api);
    CHECK(twin != NULL && twin != fs_api);
    CHECK(hk_fs_build_sample_variant(&f->dev, twin, samples) == VK_SUCCESS);
-   CHECK(hk_fs_variant(twin, samples)->info.fs.m5_inline_sample_shading);
+   CHECK(hk_fs_variant(twin, samples)->info.fs.inline_sample_shading);
 
    struct hk_image_view *rt = calloc(1, sizeof(*rt));
    CHECK(rt);
    struct hk_fast_link_key_fs fs_key;
    capture_merged_fs = true;
-   link_to_rgba32f_targets(f, rt, vs_api, twin, rt_count, samples, blend,
+   link_to_rgba32f_targets(f, rt, vs_api, twin, rt_count, samples, blend, false,
                            &fs_key);
    capture_merged_fs = false;
 
@@ -7437,6 +7856,45 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G15G, EPILOG_INLINE_SPILL_TABLE_4X);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G16G, EPILOG_INLINE_SPILL_TABLE_4X);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17P, EPILOG_INLINE_SPILL_TABLE_4X);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17G, EPILOG_INLINE_SPILL_TABLE_4X);
+   test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE_4X);
+   for (unsigned bc = 0; bc < 2; ++bc) {
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17G, 6, 8, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17G, 8, 8, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17S, 8, 8, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G15G, 8, 4, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G16G, 8, 4, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17P, 8, 4, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17G, 8, 4, true, bc);
+      test_agx3_inline_sample_shading_case(AGX_CHIP_G17S, 8, 4, true, bc);
+   }
+   test_agx3_inline_sample_shading_case(AGX_CHIP_G15G, 6, 4, true, false);
+   test_agx3_inline_sample_shading_case(AGX_CHIP_G16G, 6, 4, true, false);
+   test_agx3_inline_sample_shading_case(AGX_CHIP_G17P, 6, 4, true, false);
+   test_agx3_inline_sample_shading_case(AGX_CHIP_G17G, 6, 4, false, false);
+   for (unsigned m = 0; m < 4; ++m) {
+      const bool disc = (m == 0 || m == 2 || m == 3);
+      const bool cuts = (m == 1 || m == 2 || m == 3);
+      const bool a2c = (m == 3);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G15G, 8, 4, disc, cuts, a2c);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G16G, 8, 4, disc, cuts, a2c);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G17P, 8, 4, disc, cuts, a2c);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G17G, 8, 4, disc, cuts, a2c);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G17S, 8, 4, disc, cuts, a2c);
+      test_agx3_inline_sample_shading_discard_and_cuts(
+         AGX_CHIP_G17G, 6, 8, disc, cuts, a2c);
+   }
+   test_agx3b_inline_sample_shading_mem_discard(AGX_CHIP_G16G);
+   test_agx3b_inline_sample_shading_mem_discard(AGX_CHIP_G17P);
+   test_g18g_4x_8rt_sample_shading_refusal();
    for (unsigned i = 0; i < 4; ++i) {
       test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17S, i & 1, i & 2);
       test_m5_inline_feedback_loop_read_order(AGX_CHIP_G17G, i & 1, i & 2);

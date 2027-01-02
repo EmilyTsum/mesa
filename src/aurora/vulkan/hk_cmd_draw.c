@@ -20684,8 +20684,8 @@ hk_g17p_mono_resolve_exports(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_metadata_require(impl, nir_metadata_dominance);
-   nir_scalar slot[256];
-   uint8_t slot_bits[256] = {0};
+   nir_scalar slot[640];
+   uint8_t slot_bits[640] = {0};
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
@@ -21190,7 +21190,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
       memcpy(parts, partitions, sizeof(parts));
 
    /* Host-uniform metadata follows a cached shader part. */
-   const char magic[8] = "hkmonoF";
+   const char magic[8] = "hkmonoG";
    const uint8_t preopt_flag =
       (shader->g17p_mono_preoptimized ? 1 : 0) |
       (agx_dev_native_graphics_preamble(&dev->dev) ? 4 : 0) |
@@ -21545,6 +21545,184 @@ hk_g17p_mono_log(struct hk_device *dev, const struct hk_shader *shader,
                   ekey->link.write_s, ekey->nr_samples);
 }
 
+static unsigned
+hk_g17p_count_testing_sample_masks(const nir_shader *nir)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_sample_mask_agx)
+               continue;
+            if (!nir_src_is_const(intr->src[1]) ||
+                nir_src_as_uint(intr->src[1]) != 0)
+               count++;
+         }
+      }
+   }
+   return count;
+}
+
+struct hk_mono_epilog_demote_clone {
+   nir_builder *b;
+   struct hash_table *remap;
+   const nir_scalar *slot;
+   const uint8_t *slot_bits;
+   unsigned slot_count;
+   nir_block *eb_start;
+   bool ok;
+};
+
+static nir_def *
+hk_mono_clone_epilog_def(struct hk_mono_epilog_demote_clone *ctx, nir_def *def);
+
+static bool
+hk_mono_clone_epilog_src_cb(nir_src *src, void *data)
+{
+   struct hk_mono_epilog_demote_clone *ctx = data;
+   return hk_mono_clone_epilog_def(ctx, src->ssa) != NULL;
+}
+
+static nir_def *
+hk_mono_clone_epilog_def(struct hk_mono_epilog_demote_clone *ctx, nir_def *def)
+{
+   if (!ctx->ok)
+      return NULL;
+
+   struct hash_entry *he = _mesa_hash_table_search(ctx->remap, def);
+   if (he)
+      return he->data;
+
+   nir_instr *src = nir_def_instr(def);
+   if (src->block != ctx->eb_start) {
+      ctx->ok = false;
+      return NULL;
+   }
+
+   if (src->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(src);
+      if (intr->intrinsic == nir_intrinsic_load_exported_agx) {
+         const unsigned step = def->bit_size / 16;
+         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < def->num_components; ++c) {
+            const unsigned h = nir_intrinsic_base(intr) + c * step;
+            if (h >= ctx->slot_count) {
+               ctx->ok = false;
+               return NULL;
+            }
+            if (!ctx->slot_bits[h]) {
+               comps[c] = nir_undef(ctx->b, 1, def->bit_size);
+            } else if (ctx->slot_bits[h] != def->bit_size) {
+               ctx->ok = false;
+               return NULL;
+            } else {
+               comps[c] = nir_mov_scalar(ctx->b, ctx->slot[h]);
+            }
+         }
+         nir_def *res = nir_vec(ctx->b, comps, def->num_components);
+         _mesa_hash_table_insert(ctx->remap, def, res);
+         return res;
+      }
+   }
+
+   if (!nir_foreach_src(src, hk_mono_clone_epilog_src_cb, ctx)) {
+      ctx->ok = false;
+      return NULL;
+   }
+
+   nir_instr *copy = nir_instr_clone_deep(ctx->b->shader, src, ctx->remap);
+   nir_builder_instr_insert(ctx->b, copy);
+   nir_def *res = nir_instr_def(copy);
+   _mesa_hash_table_insert(ctx->remap, def, res);
+   return res;
+}
+
+/* Move unlowered epilog demote_samples (alpha-to-coverage, viewport cuts,
+ * deferred API sample mask) into the main shader before separate per-sample
+ * unrolling so every sample's discards coalesce into a single coverage update
+ * ahead of all tilebuffer and spilled-RT stores. */
+static bool
+hk_g17p_mono_hoist_epilog_demotes(nir_shader *main, nir_shader *epilog,
+                                  void *mem)
+{
+   bool has_demote = false;
+   nir_function_impl *eb_impl = nir_shader_get_entrypoint(epilog);
+   nir_block *eb_start = nir_start_block(eb_impl);
+   nir_foreach_block(block, eb_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         if (nir_instr_as_intrinsic(instr)->intrinsic !=
+             nir_intrinsic_demote_samples)
+            continue;
+         if (block != eb_start)
+            return false;
+         has_demote = true;
+      }
+   }
+   if (!has_demote)
+      return true;
+
+   agx_nir_lower_sample_exports_to_end(main);
+   nir_function_impl *main_impl = nir_shader_get_entrypoint(main);
+   nir_scalar slot[256];
+   uint8_t slot_bits[256] = {0};
+   nir_foreach_block(block, main_impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_export_agx)
+            continue;
+         nir_def *v = intr->src[0].ssa;
+         if (v->bit_size != 16 && v->bit_size != 32)
+            return false;
+         const unsigned step = v->bit_size / 16;
+         for (unsigned c = 0; c < v->num_components; ++c) {
+            const unsigned h = nir_intrinsic_base(intr) + c * step;
+            if (h >= ARRAY_SIZE(slot) || slot_bits[h])
+               return false;
+            slot[h] = nir_get_scalar(v, c);
+            slot_bits[h] = v->bit_size;
+         }
+      }
+   }
+
+   nir_builder b = nir_builder_at(nir_after_impl(main_impl));
+   struct hk_mono_epilog_demote_clone ctx = {
+      .b = &b,
+      .remap = _mesa_pointer_hash_table_create(mem),
+      .slot = slot,
+      .slot_bits = slot_bits,
+      .slot_count = ARRAY_SIZE(slot),
+      .eb_start = eb_start,
+      .ok = true,
+   };
+
+   nir_foreach_instr_safe(instr, eb_start) {
+      if (instr->type != nir_instr_type_intrinsic)
+         continue;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_demote_samples)
+         continue;
+      nir_def *mask = hk_mono_clone_epilog_def(&ctx, intr->src[0].ssa);
+      if (!mask || !ctx.ok)
+         return false;
+      nir_demote_samples(&b, mask);
+      nir_instr_remove(instr);
+   }
+
+   main->info.fs.uses_discard = true;
+   epilog->info.fs.uses_discard = false;
+   nir_progress(true, main_impl, nir_metadata_none);
+   nir_progress(true, eb_impl, nir_metadata_none);
+   NIR_PASS(_, epilog, nir_opt_dce);
+   return true;
+}
+
 static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
@@ -21556,8 +21734,9 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
 #define HK_MONO_REFUSE(reason)                                                 \
    do {                                                                        \
       why = (reason);                                                          \
-      if (shader->info.fs.m5_inline_sample_shading)                             \
-         mesa_loge("M5 inline sample shading: %s", why);                        \
+      if (shader->info.fs.inline_sample_shading)                               \
+         mesa_loge("%s inline sample shading: %s",                             \
+                   agx_chip_name(dev->dev.chip), why);                         \
       final_refusal = true;                                                    \
       goto fail;                                                               \
    } while (0)
@@ -21584,7 +21763,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       return NULL;
    const unsigned samples = hk_inline_blend_samples(
       shader->g17p_mono_key.fs.nr_samples, ekey->nr_samples);
-   const bool inline_samples = shader->info.fs.m5_inline_sample_shading;
+   const bool inline_samples = shader->info.fs.inline_sample_shading;
    const bool inline_emrt =
       ekey->native_spills && (inline_samples || ekey->blend_const_from_root);
    const bool agx2 =
@@ -21623,15 +21802,25 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          }
          if (part) {
             struct agx_shader_part expected = shader->b;
-            if (inline_emrt)
+            if (inline_emrt) {
                expected.info.push_count = MAX2(expected.info.push_count,
                                                ekey->emrt_heap_base + 4);
+               if (part->info.uses_txf) {
+                  expected.info.uses_txf = true;
+                  expected.info.sampler_state_count =
+                     MAX2(expected.info.sampler_state_count, 1);
+                  expected.info.g17p_sampled_fragment |=
+                     part->info.g17p_sampled_fragment;
+               }
+            }
             const char *cached_why =
                uniform_blend
                   ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
                : inline_samples
-                  ? hk_g17p_mono_layout_mismatch(&expected, part, false)
+                  ? (part->info.has_preamble
+                        ? "has_preamble"
+                        : hk_g17p_mono_layout_mismatch(&expected, part, true))
                   : hk_g17p_mono_part_refusal(dev->dev.chip, shader, &expected,
                                               part, &check);
             if (cached_why) {
@@ -21662,6 +21851,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       struct agx_fs_epilog_key pixel = inline_ekey;
       pixel.link.sample_shading = false;
       pixel.defer_monolithic_msaa = true;
+      pixel.defer_sample_mask = !shader->b.info.early_fragment_tests;
       agx_nir_fs_epilog_ex(&eb, &pixel, &epilog_res);
    } else if (agx_chip_is_agx3d(dev->dev.chip) &&
               (inline_ekey.nr_samples == 2 || inline_ekey.nr_samples == 4)) {
@@ -21766,7 +21956,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * colour from a uniform buffer has a constant program already and keeps
     * its own key; the same terms reach that program here, and the result
     * launches with its own layout (hk_g17p_mono_own_layout()). */
-   bool uniform_exports = !uniform_blend &&
+   bool uniform_exports = !uniform_blend && !inline_samples &&
                           agx_dev_native_graphics_preamble(&dev->dev) &&
                           shader->g17p_mono_key.no_preamble;
    if (uniform_exports) {
@@ -21827,7 +22017,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                 op != nir_intrinsic_load_local_pixel_agx &&
                 op != nir_intrinsic_store_local_pixel_agx)
                HK_MONO_REFUSE("uniform blend epilog has an external input or effect");
-            if (ekey->blend_const_from_root &&
+            if ((ekey->blend_const_from_root || ekey->viewport_cuts) &&
                 op == nir_intrinsic_load_preamble &&
                 nir_intrinsic_base(nir_instr_as_intrinsic(instr)) ==
                    AGX_ABI_FUNI_ROOT)
@@ -21879,6 +22069,56 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
 
+   const bool split_inline_cov =
+      inline_samples && !nir->info.fs.early_fragment_tests &&
+      (nir->info.fs.uses_discard || eb.shader->info.fs.uses_discard);
+   if (split_inline_cov) {
+      struct agx_g17p_colour_layout layout;
+      agx_g17p_colour_layout_init(&layout, ekey->link.loc_written,
+                                  ekey->link.size_32, ekey->link.colour_comps,
+                                  ekey->link.packed_colour);
+      if (!hk_g17p_mono_hoist_epilog_demotes(nir, eb.shader, mem))
+         HK_MONO_REFUSE("epilog discard hoist");
+
+      NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
+      NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
+               ekey->nr_samples, &layout);
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
+
+      const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                          BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+      nir->info.outputs_written |= eb.shader->info.outputs_written & zs;
+      if (!(nir->info.outputs_written & zs) && !nir->info.writes_memory) {
+         if (agx_chip_hal300_path(dev->dev.chip))
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update_m5);
+         else
+            NIR_PASS(_, nir, agx_nir_lower_sample_mask_one_update);
+      } else if (agx_chip_hal300_path(dev->dev.chip)) {
+         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
+                  agx_chip_g17_m5(dev->dev.chip));
+      } else {
+         NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+      }
+      NIR_PASS(_, nir, hk_nir_fold_tests_zs, !ekey->link.already_ran_zs);
+      do {
+         progress = false;
+         NIR_PASS(progress, nir, nir_opt_constant_folding);
+         NIR_PASS(progress, nir, nir_opt_algebraic);
+         NIR_PASS(progress, nir, nir_opt_dead_cf);
+         NIR_PASS(progress, nir, nir_opt_dce);
+      } while (progress);
+
+      NIR_PASS(_, eb.shader, agx_nir_lower_to_per_sample);
+      NIR_PASS(_, eb.shader, agx_nir_unroll_g17p_samples_layout,
+               ekey->nr_samples, &layout);
+   }
+
    {
       struct hash_table *remap = _mesa_pointer_hash_table_create(mem);
       nir_builder b = nir_builder_at(nir_after_impl(impl));
@@ -21889,6 +22129,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    }
    nir->info.outputs_read |= eb.shader->info.outputs_read;
    nir->info.outputs_written |= eb.shader->info.outputs_written;
+   nir->info.fs.uses_discard |= eb.shader->info.fs.uses_discard;
    nir->info.fs.uses_fbfetch_output |= eb.shader->info.fs.uses_fbfetch_output;
    nir->info.fs.uses_sample_shading |= eb.shader->info.fs.uses_sample_shading;
    nir->info.writes_memory |= eb.shader->info.writes_memory;
@@ -21931,13 +22172,15 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
          nir, &early_z_slice, &early_z_total, &early_z_tex, &early_z_skip_why);
    }
    if (inline_samples) {
-      struct agx_g17p_colour_layout layout;
-      agx_g17p_colour_layout_init(&layout, ekey->link.loc_written,
-                                  ekey->link.size_32, ekey->link.colour_comps,
-                                  ekey->link.packed_colour);
-      NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
-      NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
-               ekey->nr_samples, &layout);
+      if (!split_inline_cov) {
+         struct agx_g17p_colour_layout layout;
+         agx_g17p_colour_layout_init(&layout, ekey->link.loc_written,
+                                     ekey->link.size_32, ekey->link.colour_comps,
+                                     ekey->link.packed_colour);
+         NIR_PASS(_, nir, agx_nir_lower_to_per_sample);
+         NIR_PASS(_, nir, agx_nir_unroll_g17p_samples_layout,
+                  ekey->nr_samples, &layout);
+      }
       bool progress;
       do {
          progress = false;
@@ -21947,9 +22190,14 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       } while (progress);
       if (shader->g17p_mono_key.fs.reads_own_zs) {
          NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes_after_reads);
-      } else {
+      } else if (agx_chip_hal300_path(dev->dev.chip)) {
          NIR_PASS(_, nir, agx_nir_hoist_m5_zs_writes);
+      } else {
+         NIR_PASS(_, nir, agx_nir_hoist_g17p_zs_writes);
       }
+      if (shader->g17p_mono_key.dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          hk_g17p_count_testing_sample_masks(nir) > 1)
+         HK_MONO_REFUSE("multiple testing coverage updates");
       NIR_PASS(_, nir, agx_nir_lower_g17p_tile_samples, ekey->nr_samples);
       nir->info.fs.uses_sample_shading = false;
    }
@@ -21973,7 +22221,14 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       }
    }
    key.g17p_emrt = inline_emrt;
-   if (!uniform_blend && shader->b.info.rodata.size_16 && shader->b.binary) {
+   if (inline_emrt)
+      key.reserved_preamble = MAX2(key.reserved_preamble,
+                                   ekey->emrt_heap_base + 4);
+   if (ekey->blend_const_from_root || ekey->viewport_cuts)
+      key.reserved_preamble = MAX2(key.reserved_preamble,
+                                   AGX_ABI_FUNI_ROOT + 4);
+   if (!uniform_blend && !inline_samples && shader->b.info.rodata.size_16 &&
+       shader->b.binary) {
       key.g17p_rodata_hint =
          (const uint16_t *)((const uint8_t *)shader->b.binary +
                             shader->b.info.rodata.offset);
@@ -21991,7 +22246,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * the program exactly as without. */
    nir_shader *without = NULL;
    if (uniform_exports ||
-       (folded && key.no_preamble &&
+       (!inline_samples && folded && key.no_preamble &&
         agx_dev_native_graphics_preamble(&dev->dev))) {
       without = nir_shader_clone(mem, nir);
       if (!without)
@@ -22000,16 +22255,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       key.g17p_native_uniforms = true;
    }
 
-   /* An M5 inline-samples program keeps the main's layout (its emulated
-    * render target heap may extend the push window); any other program must
-    * also follow the pixel protocol (hk_g17p_mono_part_refusal()). Uniform
-    * exports require a native graphics preamble
-    * (agx_dev_native_graphics_preamble()), so an inline-samples program is
-    * compiled once. */
-   struct agx_shader_part expected = shader->b;
-   if (inline_emrt)
-      expected.info.push_count = MAX2(expected.info.push_count,
-                                      ekey->emrt_heap_base + 4);
+   /* An inline-samples program brings its own uniform layout (its unrolled
+    * body and inlined epilog can promote their own constants and uniform DMA
+    * spans, while resources and varyings still come from the API shader); any
+    * other program must also follow the pixel protocol
+    * (hk_g17p_mono_part_refusal()). */
    for (;;) {
       part = rzalloc(NULL, struct agx_shader_part);
       if (!part)
@@ -22033,6 +22283,18 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
        * this key. Don't retry it or persist a negative cache entry. */
       if (agx_compile_should_abort())
          HK_MONO_FAIL("cancelled");
+      struct agx_shader_part expected = shader->b;
+      if (inline_emrt) {
+         expected.info.push_count = MAX2(expected.info.push_count,
+                                         ekey->emrt_heap_base + 4);
+         if (part->info.uses_txf) {
+            expected.info.uses_txf = true;
+            expected.info.sampler_state_count =
+               MAX2(expected.info.sampler_state_count, 1);
+            expected.info.g17p_sampled_fragment |=
+               part->info.g17p_sampled_fragment;
+         }
+      }
       backend_refused = !compiled;
       check = !compiled        ? "backend"
               : uniform_blend  ? "uniform blend launch"
@@ -22042,10 +22304,13 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
             : uniform_blend
                ? (hk_uniform_blend_part(shader, part) ? NULL
                                                          : "uniform blend launch")
-            : inline_samples ? hk_g17p_mono_layout_mismatch(&expected, part, false)
-                             : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
-                                                         &expected, part,
-                                                         &check);
+            : inline_samples
+               ? (part->info.has_preamble
+                     ? "has_preamble"
+                     : hk_g17p_mono_layout_mismatch(&expected, part, true))
+               : hk_g17p_mono_part_refusal(dev->dev.chip, shader,
+                                           &expected, part,
+                                           &check);
       if (!why || !without)
          break;
 
@@ -22534,7 +22799,7 @@ hk_fs_mono_uniform_blend(const struct hk_device *dev,
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
    return (agx2 || agx_chip_g17_m5(dev->dev.chip) ||
            agx_dev_native_graphics_preamble(&dev->dev)) &&
-          !shader->info.fs.m5_inline_sample_shading &&
+          !shader->info.fs.inline_sample_shading &&
           !shader->g17p_mono_preoptimized &&
           hk_uniform_blend_key(&key->epilog);
 }
@@ -22544,12 +22809,13 @@ static bool
 hk_fs_mono_eligible(const struct hk_device *dev, const struct hk_shader *shader,
                     const struct hk_fast_link_key_fs *key, bool uniform_blend)
 {
-   return (uniform_blend || shader->info.fs.m5_inline_sample_shading ||
+   return (uniform_blend || shader->info.fs.inline_sample_shading ||
            (agx_chip_agx3_path(dev->dev.chip) &&
             (key->epilog.blend_const_from_root ||
              (agx_get_fs_structure_flags() & AGX_FS_STRUCTURE_INLINE_BLEND)))) &&
           key->nr_samples_shaded == 0 && !key->generated_push &&
-          !key->epilog.viewport_cuts && shader->g17p_mono_nir;
+          (!key->epilog.viewport_cuts || shader->info.fs.inline_sample_shading) &&
+          shader->g17p_mono_nir;
 }
 
 /* Whether the prolog or the epilog reads the root: the address of a statistics
@@ -22597,12 +22863,15 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
 
    /* An M5 uniform-colour blend variant links with its own launch
-    * source. Any other program with its own constant program brings
-    * its own uniform layout; link it as the main of a shader
-    * describing that layout. */
+    * source. Any other program with its own constant program, or an
+    * inline sample-shading program (whose unrolled body and epilog can
+    * promote their own constants and uniform DMA spans), brings its own
+    * uniform layout; link it as the main of a shader describing that
+    * layout. */
    const bool m5_blend = uniform_blend && !agx2;
    const bool own_layout =
-      !m5_blend && (agx2 || hk_g17p_mono_own_layout(shader, mono));
+      !m5_blend && (agx2 || shader->info.fs.inline_sample_shading ||
+                    hk_g17p_mono_own_layout(shader, mono));
    struct hk_shader *layout =
       own_layout ? hk_g17p_layout_shader_create(dev, shader, mono) : NULL;
    struct hk_linked_shader *mono_linked = NULL;
@@ -22927,11 +23196,11 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
    const bool uniform_blend = hk_fs_mono_uniform_blend(dev, shader, key);
    bool defer_mono = false;
    if (hk_fs_mono_eligible(dev, shader, key, uniform_blend) &&
-       (!prolog || shader->info.fs.m5_inline_sample_shading ||
+       (!prolog || shader->info.fs.inline_sample_shading ||
         key->epilog.blend_const_from_root)) {
       const bool defer = mono_compile != HK_FS_MONO_NOW &&
                          dev->fs_mono_queue_ok &&
-                         !shader->info.fs.m5_inline_sample_shading &&
+                         !shader->info.fs.inline_sample_shading &&
                          !key->epilog.blend_const_from_root;
       struct hk_host_unif_prog host;
       struct agx_shader_part *mono =
@@ -22949,8 +23218,9 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
       }
    }
 
-   if (shader->info.fs.m5_inline_sample_shading) {
-      mesa_loge("M5: required inline sample shading could not be linked");
+   if (shader->info.fs.inline_sample_shading) {
+      mesa_loge("%s: required inline sample shading could not be linked",
+                agx_chip_name(dev->dev.chip));
       return NULL;
    }
 
@@ -28204,14 +28474,15 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
       const unsigned max_emrt_base =
          agx_chip_hal300_path(dev->dev.chip) ? 252u : 508u;
 
-      if (fs->info.fs.m5_inline_sample_shading && can_use_gap) {
+      if (fs->info.fs.inline_sample_shading && can_use_gap) {
          key->emrt_heap_base = 8;
-         if (uses_blend_constant &&
-             !hk_g17p_relocated_blend_constant_base(fs,
-                                                    &key->blend_constant_base))
+         if (uses_blend_constant)
             return hk_fs_use_root_blend_constants(fs, key);
          return true;
       }
+
+      if (fs->info.fs.inline_sample_shading && uses_blend_constant)
+         return false;
 
       uint16_t base = 0;
       const bool have_reloc =
@@ -28235,6 +28506,9 @@ hk_fs_place_epilog_uniforms(const struct hk_device *dev,
          return hk_fs_use_root_blend_constants(fs, key);
       return true;
    }
+
+   if (fs->info.fs.inline_sample_shading && uses_blend_constant)
+      return hk_fs_use_root_blend_constants(fs, key);
 
    if (agx_chip_agx3_path(dev->dev.chip) && uses_blend_constant &&
        (fs->info.agx3_combined_sampler_valid ||
@@ -28970,12 +29244,10 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       fs && fs->b.info.early_fragment_tests && fs->b.info.writes_sample_mask;
    bool epilog_discards = hk_fs_epilog_discards(fs, dyn, nontrivial_force_early);
 
-   /* Kill the samples outside of the viewports. There is no part to do it, or
-    * none that can read the root, for ray queries on Gen1 chips and for
-    * shaders that run per sample on M5: they draw these samples. */
+   /* Kill the samples outside of the viewports. Gen1 ray queries have no
+    * part that can read the root, so they still draw those samples. */
    const unsigned viewport_cuts =
-      fs && (fs->info.fs.m5_inline_sample_shading ||
-             (fs->info.agx3_gen1_fragment_rq && !hk_m5_fragment_rq(dev)))
+      fs && (fs->info.agx3_gen1_fragment_rq && !hk_m5_fragment_rq(dev))
          ? 0 : in->viewport_cuts;
    const bool epilog_cuts =
       viewport_cuts &&
@@ -28990,10 +29262,20 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    const bool native_samples = agx_chip_agx3_path(dev->dev.chip);
    if (native_samples && fs->info.fs.uses_sample_shading &&
        dyn->ms.rasterization_samples > 1) {
-      if (report_errors)
-         mesa_loge("G17P: per-sample fragment execution needs a fixed sample "
-                   "count; refusing a %u-sample draw that requests it",
-                   dyn->ms.rasterization_samples);
+      if (report_errors) {
+         if (fs->info.fs.g17p_samples > 1) {
+            mesa_loge("%s: %u-sample per-sample fragment colour exports "
+                      "exceed the %u-half split register file",
+                      agx_chip_name(dev->dev.chip),
+                      dyn->ms.rasterization_samples,
+                      agx_chip_hal300_path(dev->dev.chip) ? AGX_NUM_REGS
+                                                          : AGX3B_NUM_REGS);
+         } else {
+            mesa_loge("G17P: per-sample fragment execution needs a fixed sample "
+                      "count; refusing a %u-sample draw that requests it",
+                      dyn->ms.rasterization_samples);
+         }
+      }
       return false;
    }
 
@@ -29092,9 +29374,13 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       epilog_cuts ? hk_root_descriptor_offset(draw.viewport_cut) : 0;
    /* A main shader that discards has run the tests by itself. For the samples
     * outside of the viewports the epilog must not run them again, so it only
-    * keeps their colour. */
-   if (epilog_cuts && fs->b.info.writes_sample_mask && !epilog_discards &&
-       !defer_api_sample_mask)
+    * keeps their colour. Late-test inline sample-shading shaders lower main
+    * and epilog discards into one combined update after unrolling, so keep
+    * already_ran_zs clear there. */
+   if (epilog_cuts && fs->b.info.writes_sample_mask &&
+       !(fs->info.fs.inline_sample_shading &&
+         !fs->b.info.early_fragment_tests) &&
+       !epilog_discards && !defer_api_sample_mask)
       key->epilog.link.already_ran_zs = true;
 
    if (hk_g17p_read_only_early_reject_in(dev, fs, in, samples,
@@ -29124,7 +29410,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
                    fs->info.agx3_combined_sampler_valid,
                    fs->info.agx3_indexed_sampler_valid,
                    fs->info.agx3_gen1_fragment_rq, fs->info.agx3_root_uniform,
-                   fs->info.fs.m5_inline_sample_shading);
+                   fs->info.fs.inline_sample_shading);
       }
       return false;
    }

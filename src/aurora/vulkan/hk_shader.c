@@ -17700,14 +17700,16 @@ hk_native_fs_registers(enum agx_chip chip)
 }
 
 static bool
-hk_native_sample_shading_supported(const nir_shader *nir,
-                               const struct hk_fs_key *key, enum agx_chip chip)
+hk_inline_sample_shading_allowed(enum agx_chip chip, unsigned samples)
 {
-   const unsigned samples = hk_native_fs_samples(chip, key);
-   if (samples != 2 && samples != 4 &&
-       !(agx_chip_g17_m5(chip) && samples == 8))
-      return false;
+   return (agx_chip_agx3bc_path(chip) && (samples == 2 || samples == 4)) ||
+          (agx_chip_g17_m5(chip) && samples == 8);
+}
 
+static bool
+hk_native_sample_shading_fits_split(const nir_shader *nir, unsigned samples,
+                                    enum agx_chip chip)
+{
    uint8_t locations =
       (nir->info.outputs_written >> FRAG_RESULT_DATA0) & BITFIELD_MASK(8);
    if (nir->info.fs.color_is_dual_source)
@@ -17733,8 +17735,22 @@ hk_native_sample_shading_supported(const nir_shader *nir,
 
    agx_g17p_colour_layout_init(&layout, locations, size_32, comps, true);
    return agx_g17p_sample_exports_end(&layout, samples) <=
-          hk_native_fs_registers(chip) ||
-          (agx_chip_g17_m5(chip) && samples == 8);
+          hk_native_fs_registers(chip);
+}
+
+static bool
+hk_native_sample_shading_supported(const nir_shader *nir,
+                               const struct hk_fs_key *key, enum agx_chip chip)
+{
+   const unsigned samples = hk_native_fs_samples(chip, key);
+   if (samples != 2 && samples != 4 &&
+       !(agx_chip_g17_m5(chip) && samples == 8))
+      return false;
+
+   if (hk_inline_sample_shading_allowed(chip, samples))
+      return true;
+
+   return hk_native_sample_shading_fits_split(nir, samples, chip);
 }
 
 void
@@ -21110,6 +21126,9 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        !nir->info.internal && dev->dev.compute_placement)
       shader->info.sibling_loop_ops = hk_sibling_loop_ops(nir);
 
+   bool defer_inline_sample_mask = false;
+   bool defer_inline_fold_tests = false;
+
    if (sw_stage == MESA_SHADER_FRAGMENT) {
       shader->info.fs.reads_layer =
          (nir->info.inputs_read & VARYING_BIT_LAYER) ||
@@ -21239,11 +21258,21 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          shader->info.agx3_indexed_sampler_valid = true;
    } else if (agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
               nir->info.stage == MESA_SHADER_FRAGMENT) {
-      /* The combined-sampler lowering can refuse after changing the shader,
-       * so it works on a copy -- made only for a shader it may apply to. */
+      /* The combined-sampler lowering claims halves 0..7 for a single texture
+       * pointer and cannot coexist with spilled render targets, which need the
+       * indexed heap pointers there. Skip it when overflowing sample-shaded
+       * exports will take the inline path (e.g. 6..8 RGBA32F targets at 4x). */
+      const unsigned ss_samples =
+         nir->info.fs.uses_sample_shading && key
+            ? hk_native_fs_samples(dev->dev.chip, &key->fs)
+            : 0;
+      const bool skip_combined_for_inline_ss =
+         hk_inline_sample_shading_allowed(dev->dev.chip, ss_samples) &&
+         !hk_native_sample_shading_fits_split(nir, ss_samples, dev->dev.chip);
       nir_shader *candidate =
          !dev->vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind &&
                !(features & HK_FEAT_DESCRIPTOR_BUFFER) &&
+               !skip_combined_for_inline_ss &&
                agx_nir_g17p_combined_sampler_candidate(nir, native_agx3)
             ? nir_shader_clone(NULL, nir)
             : NULL;
@@ -21516,9 +21545,10 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       const bool g17p_test_once =
          agx_chip_native_agx3(dev->dev.chip) && nir->info.fs.uses_sample_shading &&
          !nir->info.fs.early_fragment_tests;
-      /* M5 unrolls its sample-shaded mains the same way. A main too large
-       * to unroll here (inlined with its epilog at draw time) keeps the
-       * lowering before that unroll. */
+      /* M5 unrolls its sample-shaded mains the same way. Mains too large to
+       * unroll into split registers here keep demote_samples unlowered in
+       * g17p_mono_nir so the draw-time inline compile lowers them after
+       * per-sample unrolling. */
       const bool m5_test_once =
          agx_chip_hal300_path(dev->dev.chip) && nir->info.fs.uses_sample_shading &&
          !nir->info.fs.early_fragment_tests;
@@ -21595,8 +21625,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
 
       if (nir->info.fs.uses_sample_shading &&
           agx_chip_agx3_path(dev->dev.chip)) {
-         /* A split shader exports each sample through fixed registers. M5
-          * fragments that exceed that file retain one sample's NIR until
+         /* A split shader exports each sample through fixed registers. AGX3B
+          * and M5 fragments that exceed that file retain one sample's NIR until
           * the epilog can be inlined, then unroll the complete body. */
          const unsigned raster_samples = hk_native_fs_samples(dev->dev.chip, &key->fs);
          const unsigned registers = hk_native_fs_registers(dev->dev.chip);
@@ -21608,19 +21638,15 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          if (!agx_nir_lower_g17p_sample_shading_file(
                 nir, &shader->info.fs.epilog_key, raster_samples, registers,
                 agx_chip_hal300_path(dev->dev.chip))) {
-            if (agx_chip_g17_m5(dev->dev.chip) && raster_samples == 8) {
-               shader->info.fs.m5_inline_sample_shading = true;
-               /* Not unrolled here: lower as before. */
-               if (m5_test_once) {
-                  NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5, true);
-                  if (fold_tests) {
-                     bool folded = false;
-                     NIR_PASS(folded, nir, nir_shader_intrinsics_pass,
-                              hk_fold_tests_zs, nir_metadata_control_flow,
-                              NULL);
-                     shader->info.fs.static_tests = folded;
-                  }
-               }
+            if (hk_inline_sample_shading_allowed(dev->dev.chip,
+                                                 raster_samples)) {
+               shader->info.fs.inline_sample_shading = true;
+               /* Keep demote_samples unlowered in g17p_mono_nir so the
+                * draw-time monolithic compile can emit a single testing
+                * coverage update after per-sample unrolling; lower on the
+                * metadata-only 1x compile after serialization below. */
+               defer_inline_sample_mask = m5_test_once || g17p_test_once;
+               defer_inline_fold_tests = defer_inline_sample_mask && fold_tests;
             } else {
                ralloc_free(nir);
                return vk_errorf(dev, VK_ERROR_UNKNOWN,
@@ -21629,7 +21655,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
             }
          }
 
-         if (g17p_test_once) {
+         if (g17p_test_once && !shader->info.fs.inline_sample_shading) {
             /* The copies' one-hot sample masks, so that the lowering sees
              * each demote's constant sample. */
             NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -21653,7 +21679,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                         hk_fold_tests_zs, nir_metadata_control_flow, NULL);
                shader->info.fs.static_tests = folded;
             }
-         } else if (m5_test_once && !shader->info.fs.m5_inline_sample_shading) {
+         } else if (m5_test_once && !shader->info.fs.inline_sample_shading) {
             NIR_PASS(_, nir, nir_opt_constant_folding);
             /* As on G17P: kills go into the one testing update where they
              * can. */
@@ -21699,7 +21725,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (hk_chip_shares_center_w(dev->dev.chip, native_samples))
          NIR_PASS(_, nir, agx_nir_share_center_w, native_samples);
 
-      if (!shader->info.fs.m5_inline_sample_shading)
+      if (!shader->info.fs.inline_sample_shading)
          NIR_PASS(_, nir, agx_nir_lower_fs_active_samples_to_register);
       /* G17P exposes the raster layer through the flat coefficient table.
        * SR28 is the compute grid-Z register and does not hold a fragment
@@ -21968,7 +21994,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
        nir->info.num_images || hk_nir_has_tex(nir));
    const bool m5_fs_cprog = agx_chip_g17_m5(dev->dev.chip) &&
       sw_stage == MESA_SHADER_FRAGMENT && fs_reads_descriptors &&
-      !shader->info.fs.m5_inline_sample_shading &&
+      !shader->info.fs.inline_sample_shading &&
       !shader->info.agx3_gen1_fragment_rq;
 
    const bool relocatable_uvs = hw && nir->info.stage == MESA_SHADER_VERTEX &&
@@ -22067,7 +22093,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                             * monolithic linking). */
                            (agx_chip_native_agx3(dev->dev.chip) &&
                             (!agx_dev_native_graphics_preamble(&dev->dev) ||
-                             !fs_reads_descriptors))),
+                             !fs_reads_descriptors ||
+                             shader->info.fs.inline_sample_shading))),
    };
 
    /* The native constant-program lowering applies exactly when G17P or an
@@ -22151,8 +22178,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
    assert(nir->info.io_lowered);
 
    /* Preserve NIR for optional native inline blending, uniform-colour
-    * blending and mandatory M5 sample shading whose split exports exceed the
-    * register file. Native AGX3 inline blending captures the shader's
+    * blending and mandatory AGX3B/M5 sample shading whose split exports exceed
+    * the register file. Native AGX3 inline blending captures the shader's
     * pre-preamble NIR during the standalone compile below so fast-link does
     * not repeat the pre-preamble optimization pipeline. */
    const bool preserve_raw_mono =
@@ -22161,7 +22188,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
         agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2) &&
        hk_uniform_colour(nir)) ||
       (sw_stage == MESA_SHADER_FRAGMENT &&
-       shader->info.fs.m5_inline_sample_shading);
+       shader->info.fs.inline_sample_shading);
    const bool g17p_early_z_mono_candidate =
       agx_chip_native_agx3(dev->dev.chip) &&
       shader->info.fs.epilog_key.write_z &&
@@ -22184,7 +22211,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          shader->g17p_mono_key = backend_key;
          shader->g17p_mono_preoptimized = false;
       }
-      if (shader->info.fs.m5_inline_sample_shading) {
+      if (shader->info.fs.inline_sample_shading) {
          if (!shader->g17p_mono_nir) {
             ralloc_free(nir);
             return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -22192,6 +22219,20 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          /* This compile supplies resource metadata only. Command recording
           * requires the complete inline program before any draw can run. */
          NIR_PASS(_, nir, agx_nir_lower_g17p_1x_sample_shading);
+         if (defer_inline_sample_mask) {
+            if (agx_chip_hal300_path(dev->dev.chip))
+               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_m5,
+                        agx_chip_g17_m5(dev->dev.chip));
+            else
+               NIR_PASS(_, nir, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+            /* hk_lower_sysvals() already ran before serialization; fold
+             * load_shader_part_tests_zs_agx here so the metadata-only compile
+             * has no unlowered sysval. */
+            bool folded = false;
+            NIR_PASS(folded, nir, hk_nir_fold_tests_zs, true);
+            if (defer_inline_fold_tests)
+               shader->info.fs.static_tests = folded;
+         }
          backend_key.fs.inside_sample_loop = false;
       }
    }

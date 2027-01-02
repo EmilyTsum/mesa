@@ -6842,7 +6842,7 @@ check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
 
    struct hk_shader *fs = hk_fs_variant(api, samples);
    CHECK(fs);
-   CHECK(fs->info.fs.m5_inline_sample_shading == expect_inline);
+   CHECK(fs->info.fs.inline_sample_shading == expect_inline);
 
    /* Verify the fast-linked shader compiles cleanly with a partial pSampleMask
     * and suppresses the prolog API mask (since the main shader folds it). */
@@ -8477,8 +8477,12 @@ main(void)
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G16G);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17P);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17S);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G15S, 4, 8, true);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G16G, 4, 8, true);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17P, 4, 8, true);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 2, 1, false);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 4, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 4, 8, true);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 1, false);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 5, true);
    check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 2, 1, false);
