@@ -1133,6 +1133,30 @@ static void hk_device_wait_other_queues_host_qcopy_ops(
  * we simply tie the fences together.
  */
 static VkResult
+hk_queue_wait_timeline_point(struct hk_device *dev, struct hk_queue *queue,
+                             uint32_t handle, uint64_t point);
+
+static VkResult
+hk_queue_drain_render_stores(struct hk_device *dev, struct hk_queue *queue)
+{
+   const uint64_t target = queue->drm.render_stores_drain_point;
+   if (likely(!target))
+      return VK_SUCCESS;
+
+   if (target > p_atomic_read(&queue->drm.signalled_value)) {
+      if (queue->drm.syncobj) {
+         VkResult res = hk_queue_wait_timeline_point(
+            dev, queue, queue->drm.syncobj, target);
+         if (res != VK_SUCCESS)
+            return res;
+         hk_queue_note_signalled(queue, target);
+      }
+   }
+   queue->drm.render_stores_drain_point = 0;
+   return VK_SUCCESS;
+}
+
+static VkResult
 queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
                       struct vk_queue_submit *submit,
                       struct hk_host_qcopy_job *publish_job)
@@ -1401,6 +1425,12 @@ queue_submit_empty_ex(struct hk_device *dev, struct hk_queue *queue,
     * into queue->drm.syncobj only when signalling (and at most once per
     * point), keeping their points armed so later kernel submissions still
     * carry them until observed complete. */
+   if (submit->signal_count > 0 &&
+       unlikely(queue->drm.render_stores_drain_point != 0)) {
+      VkResult drain_res = hk_queue_drain_render_stores(dev, queue);
+      if (drain_res != VK_SUCCESS)
+         return drain_res;
+   }
    if (submit->signal_count > 0 &&
        queue->drm.empty_wait_point > queue->drm.empty_wait_folded_point &&
        hk_queue_empty_wait_pending(dev, queue)) {
@@ -3338,6 +3368,27 @@ hk_device_check_async_fences(struct hk_device *dev)
  * looping the ioctl, submitting slices of the command buffers that are within
  * bounds.
  */
+static unsigned
+hk_submit_chunk_count(unsigned command_count, unsigned max_cmds,
+                      const uint32_t *drain_cuts, unsigned drain_cut_count)
+{
+   if (likely(!drain_cut_count))
+      return 1 + (command_count - 1) / max_cmds;
+
+   unsigned chunks = 0;
+   unsigned prev = 0;
+   for (unsigned i = 0; i < drain_cut_count; ++i) {
+      const unsigned seg = drain_cuts[i] - prev;
+      assert(seg > 0);
+      chunks += 1 + (seg - 1) / max_cmds;
+      prev = drain_cuts[i];
+   }
+   const unsigned tail = command_count - prev;
+   assert(tail > 0);
+   chunks += 1 + (tail - 1) / max_cmds;
+   return chunks;
+}
+
 static VkResult
 queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     struct drm_asahi_submit *submit, size_t sync_cap,
@@ -3346,11 +3397,14 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
                     uint64_t first_chunk_point,
                     struct hk_frame_anatomy_submit *anatomy,
                     struct hk_cmd_pending *pending, bool async_submit,
+                    const uint32_t *drain_cuts, unsigned drain_cut_count,
                     bool *refused)
 {
    uint8_t *cmdbuf = (uint8_t *)(uintptr_t)submit->cmdbuf;
    uint32_t offs = 0;
    unsigned submitted_vdm = 0, submitted_cdm = 0;
+   unsigned submitted_cmds = 0;
+   unsigned cut_idx = 0;
    unsigned commands_remaining = command_count;
    unsigned chunk_index = 0;
    uint64_t last_attempted_point = first_chunk_point - 1;
@@ -3377,10 +3431,18 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
 
    while (commands_remaining) {
       bool first = commands_remaining == command_count;
-      bool last = commands_remaining <= max_commands_per_submit(dev);
-
       unsigned count = MIN2(commands_remaining, max_commands_per_submit(dev));
+      bool drain_after = false;
+      if (unlikely(cut_idx < drain_cut_count)) {
+         const unsigned to_cut = drain_cuts[cut_idx] - submitted_cmds;
+         if (to_cut <= count) {
+            count = to_cut;
+            drain_after = true;
+            cut_idx++;
+         }
+      }
       commands_remaining -= count;
+      bool last = commands_remaining == 0;
 
       assert(!last || commands_remaining == 0);
       assert(count > 0);
@@ -3558,8 +3620,18 @@ queue_submit_looped(struct hk_device *dev, struct hk_queue *queue,
             queue->drm.timeline_value = last_attempted_point;
          return result;
       }
+      if (unlikely(drain_after) && chunk_timelines) {
+         VkResult wait_res = hk_queue_wait_timeline_point(
+            dev, queue, queue->drm.syncobj, chunk_signal->timeline_value);
+         if (wait_res != VK_SUCCESS) {
+            queue->drm.timeline_value = last_attempted_point;
+            return wait_res;
+         }
+         hk_queue_note_signalled(queue, chunk_signal->timeline_value);
+      }
       chunk_index++;
 
+      submitted_cmds += count;
       submitted_cdm += cdm_count;
       submitted_vdm += vdm_count;
    }
@@ -10218,6 +10290,14 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
       flush_sstt = agx_sparse_map_scheme(&dev->dev) && sstt_updated;
    }
 
+   if (unlikely(queue->drm.render_stores_drain_point != 0)) {
+      VkResult drain_res = hk_queue_drain_render_stores(dev, queue);
+      if (drain_res != VK_SUCCESS) {
+         *untouched = !bound;
+         return drain_res;
+      }
+   }
+
    bool qcopy_input_waited = false;
    if (dev->host_qcopy_enabled && submit->wait_count > 0) {
       if (unlikely(p_atomic_read(&dev->host_qcopy_signal_inflight) > 0)) {
@@ -10246,6 +10326,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
    bool has_ts_alias_candidates = false;
    bool has_fused_copy_candidates = false;
    bool has_dead_clear_candidates = false;
+   bool has_render_store_drain = false;
    uint16_t host_flush_kinds = 0;
    struct hk_cs *uts_cs = NULL;
    unsigned render_rq = 0;
@@ -10284,6 +10365,9 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             has_host_qreset_candidates = true;
          if (unlikely(s->has_fused_copy))
             has_fused_copy_candidates = true;
+         if (unlikely(cmdbuf->submit_flags &
+                      HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN))
+            has_render_store_drain = true;
          if (unlikely(check_render_rq)) {
             if (s->has_vertex_rq)
                render_rq |= HK_RENDER_RQ_VERTEX;
@@ -10305,6 +10389,8 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (unlikely(check_uts) && !uts_cs && cs->unordered_start_ts &&
                 cs->timestamp.start.handle)
                uts_cs = cs;
+            if (unlikely(cs->drain_render_stores_after))
+               has_render_store_drain = true;
             if (cs->type == HK_CS_VDM) {
                if (unlikely(check_render_rq)) {
                   if (cs->gen1_native_vertex_rq)
@@ -11253,6 +11339,54 @@ check_ts_aliases:
       command_count - stripped_total - fused_vdm_stripped -
       dead_clear_vdm_stripped;
 
+   const uint32_t *drain_cuts = NULL;
+   unsigned drain_cut_count = 0;
+   bool trailing_render_stores_drain = false;
+   if (unlikely(has_render_store_drain) && post_strip_command_count > 0) {
+      util_dynarray_clear(&queue->render_store_drain_cuts);
+      unsigned cmd_idx = prepend_cdm;
+      unsigned sidx = 0;
+      bool pending_drain = false;
+      for (unsigned ci = 0; ci < submit->command_buffer_count; ++ci) {
+         const struct hk_cmd_buffer *cb =
+            (const struct hk_cmd_buffer *)submit->command_buffers[ci];
+         list_for_each_entry(struct hk_cs, cs, &cb->control_streams, node) {
+            const unsigned cur = sidx++;
+            if ((stripped_total && combined_strip_mask[cur]) ||
+                (fused_vdm_stripped && fused_vdm_mask[cur]) ||
+                (dead_clear_vdm_stripped && dead_clear_vdm_mask[cur])) {
+               if (unlikely(cs->drain_render_stores_after))
+                  pending_drain = true;
+               continue;
+            }
+            if (pending_drain) {
+               if (cmd_idx > 0) {
+                  uint32_t *slot =
+                     util_dynarray_grow(&queue->render_store_drain_cuts,
+                                        uint32_t, 1);
+                  if (!slot) {
+                     if (host_job)
+                        hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
+                     free(strip_mask_heap);
+                     *untouched = !bound;
+                     return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
+                  }
+                  *slot = cmd_idx;
+               }
+               pending_drain = false;
+            }
+            cmd_idx++;
+            if (unlikely(cs->drain_render_stores_after))
+               pending_drain = true;
+         }
+      }
+      drain_cut_count =
+         util_dynarray_num_elements(&queue->render_store_drain_cuts, uint32_t);
+      if (drain_cut_count)
+         drain_cuts = queue->render_store_drain_cuts.data;
+      trailing_render_stores_drain = pending_drain;
+   }
+
    /* Resolved sync fields, one entry per stream occurrence: a
     * simultaneous-use command buffer may occur more than once, and sibling
     * routing inspects the resolved array before emission. A single command
@@ -11273,6 +11407,7 @@ check_ts_aliases:
    bool can_absorb_bare_cdm =
       queue->sync.exact_prior && !queue->sync.serialize &&
       !dev->dev.is_virtio && remaining_streams >= 2 && remaining_cdm >= 1 &&
+      drain_cut_count == 0 &&
       post_strip_command_count <= max_commands_per_submit(dev);
    if (can_absorb_bare_cdm &&
        (!util_dynarray_resize(&queue->absorb_mask, bool, resolved_count) ||
@@ -11326,15 +11461,26 @@ check_ts_aliases:
     */
    const bool cumulative_signals =
       !flush_sstt && hk_queue_uses_cumulative_signals(&dev->dev);
-   const bool chunk_timelines = cumulative_signals &&
-      (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
-      agx_chip_is_admitted(dev->dev.chip) &&
-      post_strip_command_count > max_commands_per_submit(dev);
-   const bool kernel_cumulative = hk_queue_kernel_cumulative_supported(
-      &dev->dev, cumulative_signals, chunk_timelines,
-      host_owns_signals ? 0 : submit->signal_count);
+   const bool drain_chunk_timelines =
+      drain_cut_count > 0 && queue->drm.syncobj != 0;
+   const bool chunk_timelines =
+      drain_chunk_timelines ||
+      (cumulative_signals &&
+       (dev->dev.params.features & DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS) &&
+       agx_chip_is_admitted(dev->dev.chip) &&
+       post_strip_command_count > max_commands_per_submit(dev));
+   const bool forward_drain_signals =
+      (drain_chunk_timelines || trailing_render_stores_drain) &&
+      !host_owns_signals && submit->signal_count > 0 &&
+      queue->drm.syncobj != 0;
+   const bool kernel_cumulative =
+      !forward_drain_signals &&
+      hk_queue_kernel_cumulative_supported(
+         &dev->dev, cumulative_signals, chunk_timelines,
+         host_owns_signals ? 0 : submit->signal_count);
    const unsigned kernel_signal_count =
-      host_owns_signals || (cumulative_signals && !kernel_cumulative)
+      host_owns_signals || forward_drain_signals ||
+      (cumulative_signals && !kernel_cumulative)
          ? 0
          : submit->signal_count;
 
@@ -11416,8 +11562,9 @@ check_ts_aliases:
       queue->retire_submit && original == queue->retire_submit &&
       post_strip_command_count;
    if ((extra_bo_count || retire) && !dev->dev.is_virtio) {
-      unsigned chunks =
-         1 + (post_strip_command_count - 1) / max_commands_per_submit(dev);
+      unsigned chunks = hk_submit_chunk_count(
+         post_strip_command_count, max_commands_per_submit(dev), drain_cuts,
+         drain_cut_count);
       VkResult pin_result = hk_cmd_pending_begin(
          dev, chunks, extra_bos, extra_bo_count, queue, &done_cache->valid,
          &done_cache->point, done_cache->reaped, &pending);
@@ -11470,7 +11617,10 @@ check_ts_aliases:
    };
 
    const uint64_t point_count = chunk_timelines
-      ? 1 + (post_strip_command_count - 1) / max_commands_per_submit(dev) : 1;
+      ? hk_submit_chunk_count(post_strip_command_count,
+                              max_commands_per_submit(dev), drain_cuts,
+                              drain_cut_count)
+      : 1;
    if (queue->drm.timeline_value > UINT64_MAX - point_count) {
       hk_queue_reset_submit_payload(queue);
       hk_cmd_pending_end(dev, pending, queue, VK_ERROR_DEVICE_LOST);
@@ -12088,6 +12238,7 @@ check_ts_aliases:
    bool sib_earlier = false;
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
        !fused_vdm_stripped && !dead_clear_vdm_stripped && !absorbed_cdm &&
+       !drain_cut_count && !trailing_render_stores_drain &&
        !unlikely(anatomy) &&
        !extra_bo_count &&
        !wait_any_floor[HK_SYNC_VDM] && !wait_any_floor[HK_SYNC_CDM] &&
@@ -12258,7 +12409,7 @@ check_ts_aliases:
          }
 
          const bool deferrable =
-            unlikely(cs->sync.heap_reset_only) &&
+            !drain_cut_count && unlikely(cs->sync.heap_reset_only) &&
             hk_sync_cs_is_deferrable_heap_reset(queue, cs);
          if (!deferrable && hk_sync_heap_slots(&cs->sync)) {
             u_foreach_bit(hs, hk_sync_heap_slots(&cs->sync)) {
@@ -13355,8 +13506,9 @@ check_ts_aliases:
       hk_frame_anatomy_prepare(anatomy, dev, payload->data, payload->size);
 
    const bool has_signals = submit->signal_count > 0;
-   const bool forward_signals = !host_owns_signals && has_signals &&
-                                cumulative_signals && !kernel_cumulative;
+   const bool forward_signals =
+      !host_owns_signals && has_signals &&
+      (forward_drain_signals || (cumulative_signals && !kernel_cumulative));
    /* The ordinals cover the signals on the primary kernel queue, except for
     * flush_sstt whose non-cumulative signals cover only the SSTT flush itself
     * and not earlier unrelated vkQueueSubmit() work on this queue. */
@@ -13428,7 +13580,8 @@ check_ts_aliases:
    bool refused = false;
    const bool target_async = sib_target ? queue->sib.async_submit[sib_target]
                                         : queue->drm.async_submit;
-   if (post_strip_command_count <= max_commands_per_submit(dev)) {
+   if (post_strip_command_count <= max_commands_per_submit(dev) &&
+       drain_cut_count == 0) {
       if (unlikely(anatomy))
          hk_frame_anatomy_note_barriers(anatomy, payload->data, 0, payload->size);
       assert((size_t)submit_ioctl.in_sync_count + submit_ioctl.out_sync_count +
@@ -13473,7 +13626,8 @@ check_ts_aliases:
                                    post_strip_command_count,
                                    queue->drm.virt_ring_idx, kq_base,
                                    chunk_timelines, first_chunk_point, anatomy,
-                                   pending, target_async,
+                                   pending, target_async, drain_cuts,
+                                   drain_cut_count,
                                    may_refuse ? &refused : NULL);
    }
    if (multi_queue_atomic_guard) {
@@ -13521,6 +13675,18 @@ check_ts_aliases:
           * access until its point completes. */
          hk_cmd_pending_untried(pending);
          *untouched = true;
+      }
+   }
+   if (result == VK_SUCCESS && trailing_render_stores_drain) {
+      if (has_signals) {
+         if (queue->drm.syncobj) {
+            result = hk_queue_wait_timeline_point(
+               dev, queue, queue->drm.syncobj, queue->drm.timeline_value);
+            if (result == VK_SUCCESS)
+               hk_queue_note_signalled(queue, queue->drm.timeline_value);
+         }
+      } else {
+         queue->drm.render_stores_drain_point = queue->drm.timeline_value;
       }
    }
    if (host_job) {
@@ -19268,15 +19434,20 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    }
    struct hk_cmd_buffer *const *cmds =
       (struct hk_cmd_buffer *const *)submit->command_buffers;
+   bool has_render_store_drain = false;
+   bool linked = false;
+   for (unsigned i = 0; i < n; ++i) {
+      if (cmds[i]->submit_flags & HK_CMD_SUBMIT_HAS_RENDER_STORE_DRAIN)
+         has_render_store_drain = true;
+      if (cmds[i]->render_pack.linked != 0 ||
+          cmds[i]->render_pack.has_rebased_tables)
+         linked = true;
+   }
    const bool enabled = n >= 2 && !submit->buffer_bind_count &&
                         !submit->image_bind_count &&
                         !submit->image_opaque_bind_count &&
+                        !has_render_store_drain &&
                         hk_render_pack_enabled(dev);
-
-   bool linked = false;
-   for (unsigned i = 0; i < n && !linked; ++i)
-      linked = cmds[i]->render_pack.linked != 0 ||
-               cmds[i]->render_pack.has_rebased_tables;
    if (!enabled && !linked)
       return false;
 
@@ -21432,6 +21603,9 @@ hk_queue_trim_scratch(struct hk_queue *queue)
    if (unlikely(queue->dead_clear_vdm_remap.capacity >
                 HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
       util_dynarray_fini(&queue->dead_clear_vdm_remap);
+   if (unlikely(queue->render_store_drain_cuts.capacity >
+                HK_QUEUE_SYNC_SCRATCH_MAX_RETAIN))
+      util_dynarray_fini(&queue->render_store_drain_cuts);
 }
 
 static VkResult
@@ -23269,6 +23443,7 @@ hk_queue_finish(struct hk_device *dev, struct hk_queue *queue)
    util_dynarray_fini(&queue->dead_clear_pet_mask);
    util_dynarray_fini(&queue->dead_clear_skip_mask);
    util_dynarray_fini(&queue->dead_clear_vdm_remap);
+   util_dynarray_fini(&queue->render_store_drain_cuts);
    util_dynarray_fini(&queue->submit_payload);
    hk_queue_pack_free_packets(queue);
    hk_queue_rpack_free_packets(queue);

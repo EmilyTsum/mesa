@@ -1133,10 +1133,13 @@ hk_va_tagged_caches(enum agx_chip chip)
  *
  * That covers what compute and transfer work wrote. What the shaders of a
  * render stored gets a flush of its own (hk_flush_render_stores()) on chips
- * where one reaches it (agx_chip_cdm_flush_reaches_render_stores()): not on
- * G17P and M5. Not covered on any chip: stores of a render recorded before the
- * second address existed, which leave no patch site, and a use through the
- * other address within the same render pass instance.
+ * where one reaches it (agx_chip_cdm_flush_reaches_render_stores()), and on
+ * VA-tagged Gen17+ chips (agx_chip_render_stores_need_host_drain()) waits for
+ * the render submission's kernel completion signal so end-of-render cache
+ * maintenance finishes before subsequent GPU work starts. Not covered on any
+ * chip: stores of a render recorded before the second address existed, which
+ * leave no patch site, and a use through the other address within the same
+ * render pass instance.
  */
 static inline bool
 hk_cdm_alias_scope(const struct hk_device *dev)
