@@ -6,7 +6,7 @@ if get_option('precomp-compiler') == 'system'
 else
   prog_asahi_clc = executable(
     'asahi_clc',
-    ['asahi_clc.c'],
+    ['asahi_clc.c', 'clc_output.c'],
     link_with : [libasahi_compiler],
     include_directories : [inc_include, inc_src],
     c_args : [pre_args, no_override_init_args],
@@ -18,4 +18,18 @@ else
     native : not meson.can_run_host_binaries(),
     install : get_option('install-precomp-compiler'),
   )
+
+  if with_tests
+    test(
+      'asahi-clc-output',
+      executable(
+        'asahi-clc-output-test',
+        ['test-clc-output.c', 'clc_output.c'],
+        c_args : [pre_args],
+        native : not meson.can_run_host_binaries(),
+        build_by_default : false,
+      ),
+      suite : ['asahi'],
+    )
+  endif
 endif
