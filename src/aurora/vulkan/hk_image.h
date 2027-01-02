@@ -10,6 +10,7 @@
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
 #include "aurora/lib/agx_depth_bias.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "vulkan/vulkan_core.h"
 
 #include "hk_device.h"
@@ -308,6 +309,29 @@ hk_image_is_sparse_ro_only(const struct hk_image *image)
    return image &&
           __atomic_load_n(&image->sparse_ro_only, __ATOMIC_ACQUIRE) != 0 &&
           (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
+}
+
+/* Fixed-function ZLS loads and stores directly through the image plane's VA
+ * without an SSTT. Sparse depth/stencil residency therefore leaves unbound
+ * pages unmapped so hardware soft faults read zero and drop stores instead of
+ * aliasing the shared writable scratch page. Requires soft faults and
+ * drm/aurora SKSM, whose render submission accepts unmapped attachment spans.
+ */
+static inline bool
+hk_sparse_depth_stencil_supported(const struct agx_device *dev)
+{
+   return agx_sparse_unmapped_alias(dev) && dev->aurora_v2 &&
+          dev->aurora_v2->info.sched_tier >= DRM_AURORA_TIER_SKSM_HAL200;
+}
+
+static inline bool
+hk_image_sparse_unmapped(const struct agx_device *dev,
+                         const struct hk_image *image)
+{
+   return image &&
+          (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) &&
+          vk_format_is_depth_or_stencil(image->vk.format) &&
+          hk_sparse_depth_stencil_supported(dev);
 }
 
 void hk_image_promote_alias_fd(struct hk_device *dev,

@@ -3751,10 +3751,14 @@ hk_emit_bind_op(struct hk_bind_builder *b, const struct hk_raw_bind_op *raw)
    uint64_t va_addr = b->va->addr + raw->resource_offset;
 
    /* When the app wants to unbind, replace the bound pages with scratch pages
-    * so we don't leave a gap.
+    * so we don't leave a gap, except where soft faults allow leaving unbound
+    * pages unmapped (sparse residency buffers and sparse depth/stencil images).
     */
    struct drm_asahi_gem_bind_op op;
-   if (!raw->mem && b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) {
+   const bool unmap_unbound =
+      (b->buffer && hk_sparse_buffer_unmapped(&b->dev->dev)) ||
+      (b->image && hk_image_sparse_unmapped(&b->dev->dev, b->image));
+   if (!raw->mem && unmap_unbound) {
       op = (struct drm_asahi_gem_bind_op){
          .flags = DRM_ASAHI_BIND_UNBIND,
          .addr = va_addr,
@@ -4030,7 +4034,9 @@ hk_sparse_image_map_commit_ops(struct hk_device *dev, struct hk_image *image,
       assert(op->addr >= va->addr);
       const uint64_t resource_offset = op->addr - va->addr;
       const uint64_t size_page = ail_bytes_to_pages(op->range);
-      const bool enabled = op->handle != dev->sparse_fill->uapi_handle;
+      const bool enabled =
+         op->handle != dev->sparse_fill->uapi_handle &&
+         !(op->flags & DRM_ASAHI_BIND_UNBIND);
 
       for (uint64_t offs_page = 0; offs_page < size_page; ++offs_page) {
          const uint64_t target_page =
@@ -4601,7 +4607,8 @@ hk_sparse_image_opaque_bind_memory(
 static void
 bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
              struct ail_layout *layout, unsigned layer, unsigned level,
-             VkOffset3D offset, VkExtent3D extent, struct ail_tile std_size_el,
+             VkOffset3D offset, VkExtent3D extent, struct ail_tile tilesize_el,
+             struct ail_tile gang, struct ail_tile std_size_el,
              uint64_t mem_offset, unsigned x, unsigned y, unsigned z)
 {
    uint64_t bo_offset_B = hk_sparse_image_tile_offset_B(
@@ -4618,16 +4625,14 @@ bind_hw_tile(struct hk_bind_builder *b, struct hk_device_memory *mem,
    uint64_t mem_offs_stl = (extent_y_stl * extent_w_stl * z) +
                            (extent_w_stl * mem_y_stl) + mem_x_stl;
 
-   /* There are 4 hardware tiles per standard tile, so offset
+   /* There are 4 hardware tiles per standard tile (2x2 or 1x4), so offset
     * accordingly for each hardware tile.
     */
-   uint64_t mem_offset_B = mem_offset + (mem_offs_stl * 4 * AIL_PAGESIZE);
-
-   if (x % std_size_el.width_el)
-      mem_offset_B += AIL_PAGESIZE;
-
-   if (y % std_size_el.height_el)
-      mem_offset_B += (2 * AIL_PAGESIZE);
+   unsigned sub_x = (x % std_size_el.width_el) / tilesize_el.width_el;
+   unsigned sub_y = (y % std_size_el.height_el) / tilesize_el.height_el;
+   unsigned sub_tile = (sub_y * gang.width_el) + sub_x;
+   uint64_t mem_offset_B =
+      mem_offset + ((mem_offs_stl * 4) + sub_tile) * AIL_PAGESIZE;
 
    hk_add_bind(b, mem, bo_offset_B, AIL_PAGESIZE, mem_offset_B);
 }
@@ -4673,12 +4678,15 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
 
       assert(size_B == AIL_PAGESIZE && "fundamental to AGX");
 
-      /* Standard tiles are exactly 4 pages (65K), consisting of a 2x2 grid of
-       * hardware tiles.
+      /* Standard tiles are exactly 4 pages (65K), consisting of a 2x2 or 1x4
+       * grid of hardware tiles.
        */
-      struct ail_tile std_size_el = tilesize_el;
-      std_size_el.width_el *= 2;
-      std_size_el.height_el *= 2;
+      const struct ail_tile gang =
+         hk_sparse_gang_tiles(tilesize_el, layout->sample_count_sa);
+      const struct ail_tile std_size_el = {
+         .width_el = tilesize_el.width_el * gang.width_el,
+         .height_el = tilesize_el.height_el * gang.height_el,
+      };
 
       for (unsigned z = 0; z < bind_extent.depth; z += 1) {
          for (unsigned y = 0; y < bind_extent.height;
@@ -4686,7 +4694,8 @@ hk_sparse_batch_add_image(struct hk_sparse_batch *batch,
             for (unsigned x = 0; x < bind_extent.width;
                  x += tilesize_el.width_el) {
                bind_hw_tile(&b, mem, layout, layer, level, bind_offset,
-                            bind_extent, std_size_el, mem_offset, x, y, z);
+                            bind_extent, tilesize_el, gang, std_size_el,
+                            mem_offset, x, y, z);
             }
          }
       }
