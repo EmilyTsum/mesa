@@ -1111,17 +1111,7 @@ brl_sync_image_barrier_kinds(const VkImageMemoryBarrier2 *barrier,
 static inline bool
 hk_sync_no_linear_image_alias(const struct hk_device *dev)
 {
-   if (!dev)
-      return false;
-   return (dev->host_alias.dynamic
-              ? p_atomic_read(&dev->live_linear_image_buffer_aliases) == 0
-              : p_atomic_read(&dev->had_linear_shader_image) == 0) &&
-          (dev->host_alias.dynamic ||
-           !(dev->vk.enabled_features
-                .descriptorBindingSampledImageUpdateAfterBind ||
-             dev->vk.enabled_features
-                .descriptorBindingStorageImageUpdateAfterBind ||
-             dev->vk.enabled_extensions.EXT_descriptor_buffer));
+   return dev && hk_cmd_no_linear_image_alias(dev);
 }
 
 static inline bool

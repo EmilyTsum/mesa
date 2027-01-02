@@ -8272,9 +8272,11 @@ struct hk_cmd_buffer {
    bool has_ro_shadow_sites;
    /* True if alias_sites holds at least one HK_ALIAS_SITE_OPT_IMG site. */
    bool has_opt_img_alias_sites;
-   /* True if this command buffer deferred a pure-SSBO visibility flush across
-    * an optimal image dispatch or buffer-only barrier assuming
-    * dev->live_linear_image_buffer_aliases == 0. */
+   /* True if this command buffer deferred a CDM flush or barrier assuming
+    * hk_cmd_no_linear_image_alias() (dev->live_linear_image_buffer_aliases == 0).
+    * When a linear-image/buffer alias later becomes live (or at submission),
+    * hk_device_patch_linear_image_sites() / hk_submit_patch_linear_image_sites()
+    * upgrades this recording's alias_sites in place. */
    bool linear_img_deferred_ro_tex;
    struct list_head alias_link;
 
@@ -14042,8 +14044,22 @@ bool hk_cdm_pack_visibility_flush(const struct hk_device *dev, bool memory,
 /* hk_device::cdm_host_write_flush. */
 uint32_t hk_cdm_host_write_flush_word(const struct hk_device *dev);
 
-/* Whether no live linear shader image can alias a VkBuffer (and, without
- * dynamic alias patching, no descriptor feature could bind one post-record). */
+/* May recording rely on linear shader images and buffers being disjoint?
+ *
+ * With dynamic patching (dev->host_alias.dynamic), this is a recording-time
+ * snapshot: CDM deferrals that rely on it mark linear_img_deferred_ro_tex and
+ * record alias patch sites, so command-buffer end, a later linear-image/buffer
+ * alias becoming live, and submission all check whether those sites must be
+ * upgraded in place. The sync classifier (hk_sync_no_linear_image_alias())
+ * separately records buf_barrier_skipped_gfx_img and restores those
+ * dependencies at submission if a linear alias is live.
+ *
+ * Without dynamic patching, require that no tracked linear shader image has
+ * ever been created and that neither image update-after-bind nor descriptor
+ * buffers can introduce one into this command buffer after recording.
+ * Cross-command-buffer safety does not depend on this check: intra-stream CDM
+ * deferrals flush on stream close (hk_cdm_end_stream_flush()), and submit
+ * packing checks hazards across stream boundaries (hk_pack_hazard_decide()). */
 static inline bool
 hk_cmd_no_linear_image_alias(const struct hk_device *dev)
 {
