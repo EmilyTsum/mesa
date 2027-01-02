@@ -79,7 +79,7 @@ ir_visitor_status
 ir_algebraic_visitor::visit_enter(ir_assignment *ir)
 {
    ir_variable *var = ir->lhs->variable_referenced();
-   if (var->data.invariant || var->data.precise) {
+   if (ir->lhs->is_invariant() || var->data.precise) {
       /* If we're assigning to an invariant or precise variable, just bail.
        * Most of the algebraic optimizations aren't precision-safe.
        *

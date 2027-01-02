@@ -152,7 +152,7 @@ ir_visitor_status
 ir_rebalance_visitor::visit_enter(ir_assignment *ir)
 {
    ir_variable *var = ir->lhs->variable_referenced();
-   if (var->data.invariant || var->data.precise) {
+   if (ir->lhs->is_invariant() || var->data.precise) {
       /* If we're assigning to an invariant variable, just bail.  Tree
        * rebalancing (reassociation) isn't precision-safe.
        */

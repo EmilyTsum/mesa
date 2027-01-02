@@ -51,7 +51,8 @@ public:
    ir_invariance_propagation_visitor()
    {
       this->progress = false;
-      this->dst_var = NULL;
+      this->dst_invariant = false;
+      this->dst_precise = false;
    }
 
    virtual ~ir_invariance_propagation_visitor()
@@ -63,7 +64,8 @@ public:
    virtual ir_visitor_status visit_leave(ir_assignment *ir);
    virtual ir_visitor_status visit(ir_dereference_variable *ir);
 
-   ir_variable *dst_var;
+   bool dst_invariant;
+   bool dst_precise;
    bool progress;
 };
 
@@ -72,10 +74,13 @@ public:
 ir_visitor_status
 ir_invariance_propagation_visitor::visit_enter(ir_assignment *ir)
 {
-   assert(this->dst_var == NULL);
+   assert(!this->dst_invariant && !this->dst_precise);
    ir_variable *var = ir->lhs->variable_referenced();
-   if (var->data.invariant || var->data.precise) {
-      this->dst_var = var;
+   bool inv = ir->lhs->is_invariant();
+   bool prec = var->data.precise;
+   if (inv || prec) {
+      this->dst_invariant = inv;
+      this->dst_precise = prec;
       return visit_continue;
    } else {
       return visit_continue_with_parent;
@@ -85,7 +90,8 @@ ir_invariance_propagation_visitor::visit_enter(ir_assignment *ir)
 ir_visitor_status
 ir_invariance_propagation_visitor::visit_leave(ir_assignment *)
 {
-   this->dst_var = NULL;
+   this->dst_invariant = false;
+   this->dst_precise = false;
 
    return visit_continue;
 }
@@ -93,17 +99,17 @@ ir_invariance_propagation_visitor::visit_leave(ir_assignment *)
 ir_visitor_status
 ir_invariance_propagation_visitor::visit(ir_dereference_variable *ir)
 {
-   if (this->dst_var == NULL)
+   if ((!this->dst_invariant && !this->dst_precise) || this->in_assignee)
       return visit_continue;
 
-   if (this->dst_var->data.invariant) {
+   if (this->dst_invariant) {
       if (!ir->var->data.invariant)
          this->progress = true;
 
       ir->var->data.invariant = true;
    }
 
-   if (this->dst_var->data.precise) {
+   if (this->dst_precise) {
       if (!ir->var->data.precise)
          this->progress = true;
 

@@ -507,6 +507,12 @@ struct glsl_struct_field {
           * (as in ir_variable::patch). 0 otherwise.
           */
          unsigned per_primitive:1;
+
+         /**
+          * For interface blocks, 1 if this member is declared invariant
+          * (or covered by #pragma STDGL invariant(all) on an output block).
+          */
+         unsigned invariant:1;
       };
       unsigned flags;
    };
