@@ -86,11 +86,11 @@ translate_mipfilter(VkSamplerMipmapMode mode)
 }
 
 static bool
-uses_border(const VkSamplerCreateInfo *info)
+uses_border_state(const struct vk_sampler_state *state)
 {
-   return info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
-          info->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
-          info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+   return state->address_mode_u == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+          state->address_mode_v == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+          state->address_mode_w == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
 }
 
 static enum agx_border_colour
@@ -181,49 +181,48 @@ translate_max_anisotropy(bool enable, float max_anisotropy)
 
 static bool
 pack_sampler(struct hk_physical_device *pdev,
-             const struct VkSamplerCreateInfo *info, bool custom_to_1,
+             const struct vk_sampler_state *in, bool custom_to_1,
              bool workaround_rgba4, bool int_border_custom,
-             VkSamplerReductionMode reduction_mode,
              struct hk_native_sampler_descriptor *out)
 {
    const struct hk_native_sampler_state state = {
-      .minimum_lod = info->minLod,
-      .maximum_lod = info->maxLod,
-      .lod_bias = info->mipLodBias,
+      .minimum_lod = in->min_lod,
+      .maximum_lod = in->max_lod,
+      .lod_bias = in->mip_lod_bias,
       .maximum_anisotropy =
-         translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy),
-      .magnify = translate_filter(info->magFilter),
-      .minify = translate_filter(info->minFilter),
+         translate_max_anisotropy(in->anisotropy_enable, in->max_anisotropy),
+      .magnify = translate_filter(in->mag_filter),
+      .minify = translate_filter(in->min_filter),
       .mip_filter =
-         (info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
-          info->minLod == 0.0f && info->maxLod == 0.0f &&
-          info->mipLodBias == 0.0f)
+         (in->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+          in->min_lod == 0.0f && in->max_lod == 0.0f &&
+          in->mip_lod_bias == 0.0f)
             ? AGX_MIP_FILTER_NONE
-            : translate_mipfilter(info->mipmapMode),
-      .wrap_s = translate_address_mode(info->addressModeU),
-      .wrap_t = translate_address_mode(info->addressModeV),
-      .wrap_r = translate_address_mode(info->addressModeW),
-      .compare_func = info->compareEnable
-                         ? translate_texsamp_compare_op(info->compareOp)
+            : translate_mipfilter(in->mipmap_mode),
+      .wrap_s = translate_address_mode(in->address_mode_u),
+      .wrap_t = translate_address_mode(in->address_mode_v),
+      .wrap_r = translate_address_mode(in->address_mode_w),
+      .compare_func = in->compare_enable
+                         ? translate_texsamp_compare_op(in->compare_op)
                          : AGX_COMPARE_FUNC_LEQUAL,
       .border_colour =
-         uses_border(info)
-            ? translate_border_color(info->borderColor, custom_to_1,
+         uses_border_state(in)
+            ? translate_border_color(in->border_color, custom_to_1,
                                      workaround_rgba4, int_border_custom)
             : AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
-      .reduction_mode = translate_reduction_mode(reduction_mode),
-      .pixel_coordinates = info->unnormalizedCoordinates,
-      .compare_enable = info->compareEnable,
+      .reduction_mode = translate_reduction_mode(in->reduction_mode),
+      .pixel_coordinates = in->unnormalized_coordinates,
+      .compare_enable = in->compare_enable,
       .seamful_cube_maps =
-         info->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
+         in->flags & VK_SAMPLER_CREATE_NON_SEAMLESS_CUBE_MAP_BIT_EXT,
    };
 
    /* A point sampler reads one texel, so min and max reduce to that texel. */
    struct hk_native_sampler_state point_state = state;
-   if (info->magFilter == VK_FILTER_NEAREST &&
-       info->minFilter == VK_FILTER_NEAREST &&
-       info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
-       !info->anisotropyEnable && !info->compareEnable)
+   if (in->mag_filter == VK_FILTER_NEAREST &&
+       in->min_filter == VK_FILTER_NEAREST &&
+       in->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+       !in->anisotropy_enable && !in->compare_enable)
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
    /* On Gen4/Gen4_HAL200, MIN/MAX reduction is emulated in NIR via
@@ -231,7 +230,7 @@ pack_sampler(struct hk_physical_device *pdev,
     * weighted average while preserving Gen5 native hardware reduction. */
    if ((point_state.reduction_mode == HK_SAMPLER_REDUCTION_MINIMUM ||
         point_state.reduction_mode == HK_SAMPLER_REDUCTION_MAXIMUM) &&
-       !info->compareEnable &&
+       !in->compare_enable &&
        !hk_chip_has_native_sampler_minmax(pdev->dev.chip))
       point_state.reduction_mode = HK_SAMPLER_REDUCTION_WEIGHTED_AVERAGE;
 
@@ -241,20 +240,20 @@ pack_sampler(struct hk_physical_device *pdev,
 /* hk_pack_native_sampler() only reports success, so print the full sampler
  * state when the chip's packer refuses one. */
 static VkResult
-hk_sampler_pack_error(struct hk_device *dev, const VkSamplerCreateInfo *info,
-                      VkSamplerReductionMode reduction, const char *which)
+hk_sampler_pack_error(struct hk_device *dev, const struct vk_sampler_state *in,
+                      const char *which)
 {
    return vk_errorf(
       dev, VK_ERROR_FEATURE_NOT_PRESENT,
       "%s cannot pack a sampler (%s): mag=%u min=%u mip=%u wrap=%u/%u/%u "
       "aniso=%u/%f lod=%f..%f bias=%f compare=%u/%u border=%u reduction=%u "
       "unnorm=%u flags=0x%x",
-      agx_chip_name(dev->dev.chip), which, info->magFilter, info->minFilter,
-      info->mipmapMode, info->addressModeU, info->addressModeV,
-      info->addressModeW, info->anisotropyEnable, info->maxAnisotropy,
-      info->minLod, info->maxLod, info->mipLodBias, info->compareEnable,
-      info->compareOp, info->borderColor, reduction,
-      info->unnormalizedCoordinates, info->flags);
+      agx_chip_name(dev->dev.chip), which, in->mag_filter, in->min_filter,
+      in->mipmap_mode, in->address_mode_u, in->address_mode_v,
+      in->address_mode_w, in->anisotropy_enable, in->max_anisotropy,
+      in->min_lod, in->max_lod, in->mip_lod_bias, in->compare_enable,
+      in->compare_op, in->border_color, in->reduction_mode,
+      in->unnormalized_coordinates, in->flags);
 }
 
 /* A heap sampler at its captured index when the sampler replays
@@ -277,56 +276,50 @@ hk_sampler_add(struct hk_device *dev, const struct hk_sampler_capture *replay,
    return hk_sampler_heap_add(dev, desc, out);
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_CreateSampler(VkDevice device,
-                 const VkSamplerCreateInfo *info /* pCreateInfo */,
-                 const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+static void
+hk_sampler_release_heap(struct hk_device *dev, struct hk_sampler *sampler)
 {
-   VK_FROM_HANDLE(hk_device, dev, device);
-   if (!info || !pSampler)
-      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+   for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
+      if (sampler->planes[plane].hw)
+         hk_sampler_heap_remove(dev, sampler->planes[plane].hw);
+      if (sampler->planes[plane].unbiased)
+         hk_sampler_heap_remove(dev, sampler->planes[plane].unbiased);
+      sampler->planes[plane].hw = NULL;
+      sampler->planes[plane].unbiased = NULL;
+   }
+   sampler->plane_count = 0;
+   if (sampler->rgba4_clamp_1_hw) {
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_hw);
+      sampler->rgba4_clamp_1_hw = NULL;
+   }
+   if (sampler->rgba4_clamp_1_unbiased) {
+      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_unbiased);
+      sampler->rgba4_clamp_1_unbiased = NULL;
+   }
+}
+
+static VkResult
+hk_sampler_init_from_state(struct hk_device *dev, struct hk_sampler *sampler,
+                           const struct vk_sampler_state *in_state,
+                           const struct hk_sampler_capture *replay,
+                           bool capture)
+{
    struct hk_physical_device *pdev = hk_device_physical(dev);
-   struct hk_sampler *sampler;
    VkResult result;
 
-   VkSamplerCreateInfo d3d_info;
-   const float api_mip_lod_bias = info->mipLodBias;
+   struct vk_sampler_state state = *in_state;
+   const float api_mip_lod_bias = state.mip_lod_bias;
    const bool d3d_nearest_mip =
       hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
-   if (d3d_nearest_mip) {
-      d3d_info = *info;
-      d3d_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
-      info = &d3d_info;
-   }
+      state.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   if (d3d_nearest_mip)
+      state.mip_lod_bias += HK_D3D_NEAREST_MIP_BIAS;
 
-   sampler = vk_sampler_create(&dev->vk, info, pAllocator, sizeof(*sampler));
-   if (!sampler)
-      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   const VkSamplerReductionMode reduction_mode = state.reduction_mode;
 
-   const VkSamplerReductionMode reduction_mode = sampler->vk.reduction_mode;
-
-   const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay_info =
-      (info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
-         ? vk_find_struct_const(info->pNext,
-                                OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
-         : NULL;
-   struct hk_sampler_capture replay_data;
-   if (replay_info) {
-      if (!replay_info->opaqueCaptureDescriptorData) {
-         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
-      }
-      memcpy(&replay_data, replay_info->opaqueCaptureDescriptorData,
-             sizeof(replay_data));
-   }
-   const struct hk_sampler_capture *replay = replay_info ? &replay_data : NULL;
-   const bool capture =
-      info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
-
-   sampler->min_filter = info->minFilter;
-   sampler->mag_filter = info->magFilter;
-   sampler->mip_lod_bias = info->mipLodBias;
+   sampler->min_filter = state.min_filter;
+   sampler->mag_filter = state.mag_filter;
+   sampler->mip_lod_bias = state.mip_lod_bias;
    /* With nearest-mip filtering and zero API bias, hk_d3d_nearest_mip's +1/64
     * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
     * view minLod clamp, both clamp either to the same value or into [0, 1/64],
@@ -335,14 +328,16 @@ hk_CreateSampler(VkDevice device,
     * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
    sampler->d3d_nearest_mip_noop_at_zero =
       d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
-      info->magFilter == info->minFilter &&
-      !info->anisotropyEnable &&
-      !info->compareEnable &&
-      !info->unnormalizedCoordinates &&
-      sampler->vk.ycbcr_conversion == NULL &&
-      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
-   if (sampler->vk.ycbcr_conversion) {
-      sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
+      state.mag_filter == state.min_filter &&
+      !state.anisotropy_enable &&
+      !state.compare_enable &&
+      !state.unnormalized_coordinates &&
+      !state.has_ycbcr_conversion &&
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+
+   sampler->has_ycbcr = state.has_ycbcr_conversion;
+   if (state.has_ycbcr_conversion) {
+      sampler->ycbcr = state.ycbcr_conversion;
       /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
        * textures (see hk_image_view.c) and lowered via lower_ycbcr_explicit() /
        * lower_packed_ycbcr_center(), since nir_vk_lower_ycbcr_tex() skips
@@ -373,10 +368,10 @@ hk_CreateSampler(VkDevice device,
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX;
    const bool is_point_sampler =
-      info->magFilter == VK_FILTER_NEAREST &&
-      info->minFilter == VK_FILTER_NEAREST &&
-      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
-      !info->anisotropyEnable && !info->compareEnable;
+      state.mag_filter == VK_FILTER_NEAREST &&
+      state.min_filter == VK_FILTER_NEAREST &&
+      state.mipmap_mode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !state.anisotropy_enable && !state.compare_enable;
    const bool needs_minmax_emu =
       is_minmax_reduction && !is_point_sampler &&
       !hk_chip_has_native_sampler_minmax(pdev->dev.chip);
@@ -394,12 +389,12 @@ hk_CreateSampler(VkDevice device,
     * border emulation. Keep comparison samplers on the depth-gather path. */
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
-      workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
+      workaround_rgba4 && !state.compare_enable && !HK_PERF(dev, NOBORDER);
    if ((is_native_agx3 || defer_gen10) &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
-       uses_border(info) &&
-       info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
-       !capture && !replay && !sampler->vk.ycbcr_conversion &&
+       uses_border_state(&state) &&
+       state.border_color == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
+       !capture && !replay && !state.has_ycbcr_conversion &&
        !needs_minmax_emu) {
       p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
       if (!p_atomic_read(&pdev->has_rgba4_image) &&
@@ -409,8 +404,8 @@ hk_CreateSampler(VkDevice device,
       }
    }
    bool custom_border =
-      uses_border(info) &&
-      is_border_color_custom(info->borderColor, workaround_rgba4,
+      uses_border_state(&state) &&
+      is_border_color_custom(state.border_color, workaround_rgba4,
                              int_border_custom);
 
    /* Shaders compiled from now on emulate the border colour, and shaders
@@ -429,7 +424,7 @@ hk_CreateSampler(VkDevice device,
     * whose only eligible ops are txl(0.0) stay bias-free. Publish before the
     * sampler can reach a descriptor so earlier shaders switch to biased twins
     * on bind/draw. */
-   if (!(info->mipLodBias == 0.0f)) {
+   if (!(state.mip_lod_bias == 0.0f)) {
       uint32_t lod_bias_bit = 0;
       if (agx_chip_sampler_generation(pdev->dev.chip) ==
           AGX_SAMPLER_GENERATION_GEN4) {
@@ -443,7 +438,8 @@ hk_CreateSampler(VkDevice device,
       if (lod_bias_bit &&
           (p_atomic_read(&pdev->lod_bias_emulation) & lod_bias_bit) == 0) {
          const uint32_t prev =
-            __atomic_fetch_or(&pdev->lod_bias_emulation, lod_bias_bit, __ATOMIC_RELEASE);
+            __atomic_fetch_or(&pdev->lod_bias_emulation, lod_bias_bit,
+                              __ATOMIC_RELEASE);
          if ((prev & lod_bias_bit) == 0)
             hk_lod_bias_emulation_remember(pdev);
       }
@@ -455,52 +451,51 @@ hk_CreateSampler(VkDevice device,
    static bool warned_custom_border = false;
    if (HK_PERF(dev, NOBORDER) && custom_border && !warned_custom_border) {
       fprintf(stderr, "custom border colour used, but emulation is disabled\n");
-      fprintf(stderr, "border %u\n", info->borderColor);
-      fprintf(stderr, "unnorm %X\n", info->unnormalizedCoordinates);
-      fprintf(stderr, "compare %X\n", info->compareEnable);
+      fprintf(stderr, "border %u\n", state.border_color);
+      fprintf(stderr, "unnorm %X\n", state.unnormalized_coordinates);
+      fprintf(stderr, "compare %X\n", state.compare_enable);
       fprintf(stderr, "value: %X, %X, %X, %X\n",
-              sampler->vk.border_color_value.uint32[0],
-              sampler->vk.border_color_value.uint32[1],
-              sampler->vk.border_color_value.uint32[2],
-              sampler->vk.border_color_value.uint32[3]);
-      fprintf(stderr, "wraps: %X, %X, %X\n", info->addressModeU,
-              info->addressModeV, info->addressModeW);
+              state.border_color_value.uint32[0],
+              state.border_color_value.uint32[1],
+              state.border_color_value.uint32[2],
+              state.border_color_value.uint32[3]);
+      fprintf(stderr, "wraps: %X, %X, %X\n", state.address_mode_u,
+              state.address_mode_v, state.address_mode_w);
       warned_custom_border = true;
    }
 
    const bool is_agx2_desc =
       hk_descriptor_generation_is_agx2(
          agx_chip_descriptor_generation(pdev->dev.chip));
-   VkSamplerCreateInfo minmax_point_info = *info;
+   struct vk_sampler_state minmax_point_state = state;
    if (needs_minmax_emu) {
-      minmax_point_info.magFilter = VK_FILTER_NEAREST;
-      minmax_point_info.minFilter = VK_FILTER_NEAREST;
-      minmax_point_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-      minmax_point_info.anisotropyEnable = VK_FALSE;
-      minmax_point_info.maxAnisotropy = 1.0f;
-      minmax_point_info.minLod = 0.0f;
-      minmax_point_info.maxLod = VK_LOD_CLAMP_NONE;
-      minmax_point_info.mipLodBias = 0.0f;
+      minmax_point_state.mag_filter = VK_FILTER_NEAREST;
+      minmax_point_state.min_filter = VK_FILTER_NEAREST;
+      minmax_point_state.mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      minmax_point_state.anisotropy_enable = false;
+      minmax_point_state.max_anisotropy = 1.0f;
+      minmax_point_state.min_lod = 0.0f;
+      minmax_point_state.max_lod = VK_LOD_CLAMP_NONE;
+      minmax_point_state.mip_lod_bias = 0.0f;
    }
-   const VkSamplerCreateInfo *hw_info =
-      (needs_minmax_emu && is_agx2_desc) ? &minmax_point_info : info;
+   const struct vk_sampler_state *hw_state =
+      (needs_minmax_emu && is_agx2_desc) ? &minmax_point_state : &state;
 
    struct hk_native_sampler_descriptor samp;
    if (needs_minmax_emu && is_agx2_desc) {
-      if (!pack_sampler(pdev, info, true, workaround_rgba4, int_border_custom,
-                        reduction_mode, &samp)) {
-         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return hk_sampler_pack_error(dev, info, reduction_mode,
-                                      "minmax original state");
+      if (!pack_sampler(pdev, &state, true, workaround_rgba4, int_border_custom,
+                        &samp)) {
+         hk_sampler_release_heap(dev, sampler);
+         return hk_sampler_pack_error(dev, &state, "minmax original state");
       }
       memcpy(&sampler->minmax_orig_word, samp.opaque,
              sizeof(sampler->minmax_orig_word));
    }
 
-   if (!pack_sampler(pdev, hw_info, true, workaround_rgba4, int_border_custom,
-                     reduction_mode, &samp)) {
-      hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-      return hk_sampler_pack_error(dev, hw_info, reduction_mode, "base plane");
+   if (!pack_sampler(pdev, hw_state, true, workaround_rgba4, int_border_custom,
+                     &samp)) {
+      hk_sampler_release_heap(dev, sampler);
+      return hk_sampler_pack_error(dev, hw_state, "base plane");
    }
 
    /* Gen4 has no bias field, so shaders fetch it from the descriptor set.
@@ -509,13 +504,13 @@ hk_CreateSampler(VkDevice device,
    sampler->lod_bias_fp16 =
       agx_chip_sampler_generation(pdev->dev.chip) ==
             AGX_SAMPLER_GENERATION_GEN4
-         ? _mesa_float_to_half(info->mipLodBias)
+         ? _mesa_float_to_half(state.mip_lod_bias)
          : _mesa_float_to_half(0.0f);
 
    result = hk_sampler_add(dev, replay, capture, sampler->plane_count, false,
                            &samp, &sampler->planes[sampler->plane_count].hw);
    if (result != VK_SUCCESS) {
-      hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+      hk_sampler_release_heap(dev, sampler);
       return result;
    }
 
@@ -532,34 +527,30 @@ hk_CreateSampler(VkDevice device,
     */
    /* Packed conversion fetches raw words; chroma filtering runs in the
     * shader and does not consume a second sampler/descriptor plane. */
-   if (sampler->vk.ycbcr_conversion &&
+   if (state.has_ycbcr_conversion &&
        !(agx_chip_has_packed_ycbcr(dev->dev.chip) &&
          hk_packed_ycbcr_bits(sampler->ycbcr.format))) {
-      assert(!uses_border(info) &&
+      assert(!uses_border_state(&state) &&
              "consequence of VUID-VkSamplerCreateInfo-addressModeU-01646");
 
-      const VkFilter chroma_filter =
-         sampler->vk.ycbcr_conversion->state.chroma_filter;
-      if (info->magFilter != chroma_filter ||
-          info->minFilter != chroma_filter) {
-         VkSamplerCreateInfo plane2_info = *info;
-         plane2_info.magFilter = chroma_filter;
-         plane2_info.minFilter = chroma_filter;
+      const VkFilter chroma_filter = state.ycbcr_conversion.chroma_filter;
+      if (state.mag_filter != chroma_filter ||
+          state.min_filter != chroma_filter) {
+         struct vk_sampler_state plane2_state = state;
+         plane2_state.mag_filter = chroma_filter;
+         plane2_state.min_filter = chroma_filter;
 
-         if (!pack_sampler(pdev, &plane2_info, false, workaround_rgba4,
-                          int_border_custom, reduction_mode, &samp)) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
-            return hk_sampler_pack_error(dev, &plane2_info, reduction_mode,
-                                         "chroma plane");
+         if (!pack_sampler(pdev, &plane2_state, false, workaround_rgba4,
+                           int_border_custom, &samp)) {
+            hk_sampler_release_heap(dev, sampler);
+            return hk_sampler_pack_error(dev, &plane2_state, "chroma plane");
          }
          result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
                                  false, &samp,
                                  &sampler->planes[sampler->plane_count].hw);
 
          if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
+            hk_sampler_release_heap(dev, sampler);
             return result;
          }
 
@@ -574,10 +565,10 @@ hk_CreateSampler(VkDevice device,
        * later.
        */
       const bool border_rgba4 = workaround_rgba4 || deferred_rgba4_border;
-      if (!pack_sampler(pdev, hw_info, false, border_rgba4, int_border_custom,
-                        reduction_mode, &samp)) {
-         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-         return hk_sampler_pack_error(dev, hw_info, reduction_mode,
+      if (!pack_sampler(pdev, hw_state, false, border_rgba4, int_border_custom,
+                        &samp)) {
+         hk_sampler_release_heap(dev, sampler);
+         return hk_sampler_pack_error(dev, hw_state,
                                       "custom border clamp-to-0 plane");
       }
       result = hk_sampler_add(dev, replay, capture, sampler->plane_count,
@@ -585,24 +576,22 @@ hk_CreateSampler(VkDevice device,
                               &sampler->planes[sampler->plane_count].hw);
 
       if (result != VK_SUCCESS) {
-         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         hk_sampler_release_heap(dev, sampler);
          return result;
       }
 
       sampler->plane_count++;
 
       if (deferred_rgba4_border) {
-         if (!pack_sampler(pdev, info, true, true, int_border_custom,
-                           reduction_mode, &samp)) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
-            return hk_sampler_pack_error(dev, info, reduction_mode,
+         if (!pack_sampler(pdev, &state, true, true, int_border_custom,
+                           &samp)) {
+            hk_sampler_release_heap(dev, sampler);
+            return hk_sampler_pack_error(dev, &state,
                                          "deferred rgba4 clamp-to-1");
          }
          result = hk_sampler_heap_add(dev, &samp, &sampler->rgba4_clamp_1_hw);
          if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
+            hk_sampler_release_heap(dev, sampler);
             return result;
          }
       }
@@ -612,27 +601,30 @@ hk_CreateSampler(VkDevice device,
        * If there is a border colour component mapping, we need to swizzle with
        * it. Otherwise, we can assume there's nothing to do.
        */
-      VkClearColorValue bc = sampler->vk.border_color_value;
-
-      const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
-         vk_find_struct_const(
-            info->pNext,
-            SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
+      VkClearColorValue bc = state.border_color_value;
+      if (state.border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR) {
+         simple_mtx_lock(&dev->custom_border_lock);
+         if (state.border_color_index < dev->custom_border_color_count &&
+             dev->custom_border_colors[state.border_color_index].used) {
+            bc = dev->custom_border_colors[state.border_color_index].color;
+         }
+         simple_mtx_unlock(&dev->custom_border_lock);
+      }
 
       /* Descriptor generation 9 applies the image view's component mapping
        * to the border when the descriptor is written or sampled (see
        * hk_border_swizzle_word()), and the mapping given here must match
        * the view's, so swizzling here as well would apply it twice. */
-      if (swiz_info &&
-          !agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
-         const bool is_int = vk_border_color_is_int(info->borderColor);
-         bc = vk_swizzle_color_value(bc, swiz_info->components, is_int);
+      if (!agx_chip_has_border_color_swizzle_from_image(pdev->dev.chip)) {
+         const bool is_int = vk_border_color_is_int(state.border_color);
+         bc = vk_swizzle_color_value(bc, state.border_color_component_mapping,
+                                     is_int);
       }
 
       sampler->custom_border = bc;
       sampler->has_border = true;
       sampler->deferred_rgba4_border = deferred_rgba4_border;
-      sampler->border_is_int = vk_border_color_is_int(info->borderColor);
+      sampler->border_is_int = vk_border_color_is_int(state.border_color);
    }
 
    if (needs_minmax_emu && !is_agx2_desc) {
@@ -640,65 +632,147 @@ hk_CreateSampler(VkDevice device,
        * state in the 32-byte sampler heap, while planes[plane].unbiased holds
        * the point-tap companion sampler used by hk_nir_lower_sampler_minmax(). */
       for (unsigned plane = 0; plane < sampler->plane_count; ++plane) {
-         if (!pack_sampler(pdev, &minmax_point_info, plane == 0,
-                           workaround_rgba4, int_border_custom,
-                           reduction_mode, &samp)) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-            return hk_sampler_pack_error(dev, &minmax_point_info, reduction_mode,
+         if (!pack_sampler(pdev, &minmax_point_state, plane == 0,
+                           workaround_rgba4, int_border_custom, &samp)) {
+            hk_sampler_release_heap(dev, sampler);
+            return hk_sampler_pack_error(dev, &minmax_point_state,
                                          "minmax point-tap plane");
          }
          result = hk_sampler_add(dev, replay, capture, plane, true, &samp,
                                  &sampler->planes[plane].unbiased);
          if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            hk_sampler_release_heap(dev, sampler);
             return result;
          }
       }
    } else if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
-              info->mipLodBias != 0.0f) {
-      VkSamplerCreateInfo unbiased_info = *info;
-      unbiased_info.mipLodBias = 0.0f;
+              state.mip_lod_bias != 0.0f) {
+      struct vk_sampler_state unbiased_state = state;
+      unbiased_state.mip_lod_bias = 0.0f;
 
       for (unsigned plane = 0; plane < sampler->plane_count; ++plane) {
-         if (plane && sampler->vk.ycbcr_conversion) {
-            unbiased_info.minFilter = unbiased_info.magFilter =
-               sampler->vk.ycbcr_conversion->state.chroma_filter;
+         if (plane && state.has_ycbcr_conversion) {
+            unbiased_state.min_filter = unbiased_state.mag_filter =
+               state.ycbcr_conversion.chroma_filter;
          }
 
          const bool plane_rgba4 =
             workaround_rgba4 || (deferred_rgba4_border && plane == 1);
-         if (!pack_sampler(pdev, &unbiased_info, plane == 0,
-                           plane_rgba4, int_border_custom,
-                           reduction_mode, &samp)) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
-            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+         if (!pack_sampler(pdev, &unbiased_state, plane == 0,
+                           plane_rgba4, int_border_custom, &samp)) {
+            hk_sampler_release_heap(dev, sampler);
+            return hk_sampler_pack_error(dev, &unbiased_state,
                                          "unbiased plane");
          }
 
          result = hk_sampler_add(dev, replay, capture, plane, true, &samp,
                                  &sampler->planes[plane].unbiased);
          if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+            hk_sampler_release_heap(dev, sampler);
             return result;
          }
       }
 
       if (deferred_rgba4_border) {
-         if (!pack_sampler(pdev, &unbiased_info, true, true, int_border_custom,
-                           reduction_mode, &samp)) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
-            return hk_sampler_pack_error(dev, &unbiased_info, reduction_mode,
+         if (!pack_sampler(pdev, &unbiased_state, true, true, int_border_custom,
+                           &samp)) {
+            hk_sampler_release_heap(dev, sampler);
+            return hk_sampler_pack_error(dev, &unbiased_state,
                                          "deferred rgba4 unbiased clamp-to-1");
          }
          result = hk_sampler_heap_add(dev, &samp,
                                       &sampler->rgba4_clamp_1_unbiased);
          if (result != VK_SUCCESS) {
-            hk_DestroySampler(device, hk_sampler_to_handle(sampler),
-                              pAllocator);
+            hk_sampler_release_heap(dev, sampler);
             return result;
          }
       }
+   }
+
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_sampler_create_from_state(struct hk_device *dev,
+                             const struct vk_sampler_state *state,
+                             struct hk_sampler **out)
+{
+   struct hk_sampler *sampler =
+      vk_zalloc(&dev->vk.alloc, sizeof(*sampler), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!sampler)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result =
+      hk_sampler_init_from_state(dev, sampler, state, NULL, false);
+   if (result != VK_SUCCESS) {
+      vk_free(&dev->vk.alloc, sampler);
+      return result;
+   }
+
+   *out = sampler;
+   return VK_SUCCESS;
+}
+
+void
+hk_sampler_destroy_internal(struct hk_device *dev, struct hk_sampler *sampler)
+{
+   if (!sampler)
+      return;
+
+   hk_sampler_release_heap(dev, sampler);
+   vk_free(&dev->vk.alloc, sampler);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_CreateSampler(VkDevice device,
+                 const VkSamplerCreateInfo *info /* pCreateInfo */,
+                 const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!info || !pSampler)
+      return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+
+   struct vk_sampler_state state;
+   vk_sampler_state_init(&state, info);
+
+   return hk_create_sampler(dev, info, &state, pAllocator, pSampler);
+}
+
+VkResult
+hk_create_sampler(struct hk_device *dev, const VkSamplerCreateInfo *info,
+                  const struct vk_sampler_state *state,
+                  const VkAllocationCallbacks *pAllocator, VkSampler *pSampler)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   struct hk_sampler *sampler =
+      vk_sampler_create(&dev->vk, info, pAllocator, sizeof(*sampler));
+   if (!sampler)
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay_info =
+      (info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
+         ? vk_find_struct_const(info->pNext,
+                                OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
+         : NULL;
+   struct hk_sampler_capture replay_data;
+   if (replay_info) {
+      if (!replay_info->opaqueCaptureDescriptorData) {
+         hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
+      memcpy(&replay_data, replay_info->opaqueCaptureDescriptorData,
+             sizeof(replay_data));
+   }
+   const struct hk_sampler_capture *replay = replay_info ? &replay_data : NULL;
+   const bool capture =
+      info->flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+
+   VkResult result =
+      hk_sampler_init_from_state(dev, sampler, state, replay, capture);
+   if (result != VK_SUCCESS) {
+      hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
+      return result;
    }
 
    *pSampler = hk_sampler_to_handle(sampler);
@@ -716,16 +790,7 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
    if (!sampler)
       return;
 
-   for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
-      hk_sampler_heap_remove(dev, sampler->planes[plane].hw);
-      if (sampler->planes[plane].unbiased)
-         hk_sampler_heap_remove(dev, sampler->planes[plane].unbiased);
-   }
-   if (sampler->rgba4_clamp_1_hw)
-      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_hw);
-   if (sampler->rgba4_clamp_1_unbiased)
-      hk_sampler_heap_remove(dev, sampler->rgba4_clamp_1_unbiased);
-
+   hk_sampler_release_heap(dev, sampler);
    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
 }
 
@@ -750,4 +815,89 @@ hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
    }
    memcpy(pData, &capture, sizeof(capture));
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_RegisterCustomBorderColorEXT(
+   VkDevice device, const VkSamplerCustomBorderColorCreateInfoEXT *pBorderColor,
+   VkBool32 requestIndex, uint32_t *pIndex)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!pBorderColor || !pIndex)
+      return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+
+   const uint32_t max_entries =
+      hk_device_physical(dev)->vk.properties.maxCustomBorderColorSamplers;
+
+   VkResult result = VK_SUCCESS;
+   simple_mtx_lock(&dev->custom_border_lock);
+
+   uint32_t idx = UINT32_MAX;
+   if (requestIndex) {
+      if (*pIndex >= max_entries ||
+          (*pIndex < dev->custom_border_color_count &&
+           dev->custom_border_colors[*pIndex].used)) {
+         result = vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+         goto out;
+      }
+      idx = *pIndex;
+   } else {
+      for (uint32_t i = 0; i < dev->custom_border_color_count; ++i) {
+         if (!dev->custom_border_colors[i].used) {
+            idx = i;
+            break;
+         }
+      }
+      if (idx == UINT32_MAX) {
+         if (dev->custom_border_color_count >= max_entries) {
+            result = vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
+            goto out;
+         }
+         idx = dev->custom_border_color_count;
+      }
+   }
+
+   if (idx >= dev->custom_border_color_count) {
+      size_t new_count = MAX2((size_t)dev->custom_border_color_count * 2, 16u);
+      while (new_count <= idx) {
+         if (new_count >= max_entries / 2) {
+            new_count = max_entries;
+            break;
+         }
+         new_count *= 2;
+      }
+      new_count = MIN2(new_count, (size_t)max_entries);
+      if (new_count > SIZE_MAX / sizeof(*dev->custom_border_colors)) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
+      struct hk_custom_border_entry *grown = realloc(
+         dev->custom_border_colors, new_count * sizeof(*grown));
+      if (!grown) {
+         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         goto out;
+      }
+      memset(grown + dev->custom_border_color_count, 0,
+             (new_count - dev->custom_border_color_count) * sizeof(*grown));
+      dev->custom_border_colors = grown;
+      dev->custom_border_color_count = (uint32_t)new_count;
+   }
+
+   dev->custom_border_colors[idx].color = pBorderColor->customBorderColor;
+   dev->custom_border_colors[idx].used = true;
+   *pIndex = idx;
+
+out:
+   simple_mtx_unlock(&dev->custom_border_lock);
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_UnregisterCustomBorderColorEXT(VkDevice device, uint32_t index)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   simple_mtx_lock(&dev->custom_border_lock);
+   if (index < dev->custom_border_color_count)
+      dev->custom_border_colors[index].used = false;
+   simple_mtx_unlock(&dev->custom_border_lock);
 }

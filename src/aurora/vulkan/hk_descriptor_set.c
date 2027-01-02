@@ -28,8 +28,10 @@
 #include "aurora/compiler/agx_nir.h"
 
 #include "util/cache_ops.h"
+#include "util/hash_table.h"
 #include "util/log.h"
 #include "util/u_debug.h"
+#include "vk_sampler.h"
 
 #include <inttypes.h>
 
@@ -3381,6 +3383,7 @@ hk_get_descriptor(struct hk_device *dev,
       if (likely(record_size <= dataSize)) {
          if (storage && info)
             hk_cover_address_write(dev, info->address, info->range);
+         memset(pDescriptor, 0, record_size);
          hk_texel_buffer_descriptor(dev, info, storage, pDescriptor);
          hk_get_descriptor_zero_tail(pDescriptor, record_size, dataSize);
       } else {
@@ -3402,4 +3405,323 @@ hk_GetDescriptorEXT(VkDevice _device,
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
    hk_get_descriptor(dev, pDescriptorInfo, dataSize, pDescriptor, true);
+}
+
+/* Sampler descriptors refer to indices in the device sampler table. Keep
+ * those entries alive for the lifetime of the untracked heap bytes. */
+static uint32_t
+hk_heap_sampler_state_hash(const void *key)
+{
+   return _mesa_hash_data(key, sizeof(struct vk_sampler_state));
+}
+
+static bool
+hk_heap_sampler_state_equal(const void *a, const void *b)
+{
+   return memcmp(a, b, sizeof(struct vk_sampler_state)) == 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_WriteSamplerDescriptorsEXT(VkDevice device, uint32_t count,
+                              const VkSamplerCreateInfo *infos,
+                              const VkHostAddressRangeEXT *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (count > 0 && (!infos || !out))
+      return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   const size_t slot_size =
+      hk_device_physical(dev)->vk.properties.samplerDescriptorSize;
+   for (unsigned i = 0; i < count; i++) {
+      if (!out[i].address || out[i].size < slot_size)
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   }
+   for (unsigned i = 0; i < count; i++) {
+      /* Explicit replay requests reserve particular hardware indices. */
+      const bool dedup =
+         !(infos[i].flags &
+           VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) ||
+         !vk_find_struct_const(infos[i].pNext,
+                               OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT);
+      VkSampler handle = VK_NULL_HANDLE;
+      struct vk_sampler_state key;
+      vk_sampler_state_init(&key, &infos[i]);
+
+      if (dedup) {
+         /* Resolve once for both lookup and creation. An unregistered
+          * index uses the inline color, just like hk_sampler_init_from_state.
+          */
+         if (key.border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR) {
+            simple_mtx_lock(&dev->custom_border_lock);
+            if (key.border_color_index < dev->custom_border_color_count &&
+                dev->custom_border_colors[key.border_color_index].used)
+               key.border_color_value =
+                  dev->custom_border_colors[key.border_color_index].color;
+            simple_mtx_unlock(&dev->custom_border_lock);
+            key.border_color_index = MESA_VK_MAX_CUSTOM_BORDER_COLOR;
+         }
+
+         simple_mtx_lock(&dev->heap_samplers_lock);
+         if (!dev->heap_samplers_ht) {
+            dev->heap_samplers_ht = _mesa_hash_table_create(
+               NULL, hk_heap_sampler_state_hash, hk_heap_sampler_state_equal);
+         }
+         if (!dev->heap_samplers_ht) {
+            simple_mtx_unlock(&dev->heap_samplers_lock);
+            return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         }
+         struct hash_entry *ent =
+            _mesa_hash_table_search(dev->heap_samplers_ht, &key);
+         if (ent)
+            handle = hk_sampler_to_handle((struct hk_sampler *)ent->data);
+         simple_mtx_unlock(&dev->heap_samplers_lock);
+      }
+
+      if (handle == VK_NULL_HANDLE) {
+         VkResult result =
+            hk_create_sampler(dev, &infos[i], &key, NULL, &handle);
+         if (result != VK_SUCCESS)
+            return result;
+         VK_FROM_HANDLE(hk_sampler, sampler, handle);
+         VkSampler dup_to_destroy = VK_NULL_HANDLE;
+         simple_mtx_lock(&dev->heap_samplers_lock);
+         if (dedup) {
+            struct hash_entry *ent =
+               _mesa_hash_table_search(dev->heap_samplers_ht, &key);
+            if (ent) {
+               dup_to_destroy = handle;
+               handle = hk_sampler_to_handle((struct hk_sampler *)ent->data);
+            } else {
+               struct vk_sampler_state *key_copy =
+                  ralloc(dev->heap_samplers_ht, struct vk_sampler_state);
+               if (key_copy)
+                  memcpy(key_copy, &key, sizeof(key));
+               if (!key_copy ||
+                   !_mesa_hash_table_insert(dev->heap_samplers_ht, key_copy,
+                                            sampler)) {
+                  ralloc_free(key_copy);
+                  simple_mtx_unlock(&dev->heap_samplers_lock);
+                  hk_DestroySampler(device, handle, NULL);
+                  return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+               }
+            }
+         }
+         if (dup_to_destroy == VK_NULL_HANDLE) {
+            sampler->heap_next = dev->heap_samplers;
+            dev->heap_samplers = sampler;
+         }
+         simple_mtx_unlock(&dev->heap_samplers_lock);
+         if (dup_to_destroy != VK_NULL_HANDLE)
+            hk_DestroySampler(device, dup_to_destroy, NULL);
+      }
+
+      VkDescriptorGetInfoEXT get = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .data.pSampler = &handle,
+      };
+      hk_get_descriptor(dev, &get, slot_size, out[i].address, true);
+   }
+   return VK_SUCCESS;
+}
+
+static struct hk_image_view *
+hk_find_reusable_heap_view(VkDevice device, struct hk_image *img,
+                           const struct vk_image_view *key,
+                           const VkImageViewCreateInfo *ci)
+{
+   const VkOpaqueCaptureDescriptorDataCreateInfoEXT *replay =
+      (ci->flags & VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)
+         ? vk_find_struct_const(ci->pNext,
+                                OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
+         : NULL;
+
+   for (struct hk_image_view *v = img->heap_views; v; v = v->heap_next) {
+      if (v->vk.create_flags != key->create_flags ||
+          v->vk.view_type != key->view_type || v->vk.format != key->format ||
+          v->vk.usage != key->usage || v->vk.aspects != key->aspects ||
+          v->vk.base_mip_level != key->base_mip_level ||
+          v->vk.level_count != key->level_count ||
+          v->vk.base_array_layer != key->base_array_layer ||
+          v->vk.layer_count != key->layer_count ||
+          v->vk.swizzle.r != key->swizzle.r ||
+          v->vk.swizzle.g != key->swizzle.g ||
+          v->vk.swizzle.b != key->swizzle.b ||
+          v->vk.swizzle.a != key->swizzle.a ||
+          v->vk.min_lod != key->min_lod ||
+          v->vk.storage.z_slice_offset != key->storage.z_slice_offset ||
+          v->vk.storage.z_slice_count != key->storage.z_slice_count)
+         continue;
+
+      if (replay) {
+         struct hk_image_view_capture capture;
+         const VkImageViewCaptureDescriptorDataInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT,
+            .imageView = hk_image_view_to_handle(v),
+         };
+         if (!replay->opaqueCaptureDescriptorData ||
+             hk_GetImageViewOpaqueCaptureDescriptorDataEXT(device, &info,
+                                                          &capture) != VK_SUCCESS ||
+             memcmp(&capture, replay->opaqueCaptureDescriptorData,
+                    sizeof(capture)) != 0)
+            continue;
+      }
+      return v;
+   }
+   return NULL;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_WriteResourceDescriptorsEXT(VkDevice device, uint32_t count,
+                               const VkResourceDescriptorInfoEXT *infos,
+                               const VkHostAddressRangeEXT *out)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (count > 0 && (!infos || !out))
+      return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   const struct vk_properties *props = &hk_device_physical(dev)->vk.properties;
+   for (unsigned i = 0; i < count; ++i) {
+      size_t min_size;
+      switch (infos[i].type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         min_size = props->imageDescriptorSize;
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         min_size = props->bufferDescriptorSize;
+         break;
+      default:
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+      }
+      if (!out[i].address || out[i].size < min_size)
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   }
+   for (unsigned i = 0; i < count; ++i) {
+      const VkResourceDescriptorDataEXT *data = &infos[i].data;
+      VkDescriptorGetInfoEXT get = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+         .type = infos[i].type,
+      };
+      VkDescriptorImageInfo image = {0};
+      bool reused_view = false;
+      VkDescriptorAddressInfoEXT addr = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+      };
+      switch (get.type) {
+      case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+      case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+      case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+         if (data->pImage && data->pImage->pView) {
+            const VkImageViewCreateInfo *vci = data->pImage->pView;
+            if (agx_chip_agx3_path(dev->dev.chip) &&
+                vci->image != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(hk_image, img, vci->image);
+               /* Use the same pNext and subresource normalization as creation. */
+               struct vk_image_view key = {0};
+               vk_image_view_init(&dev->vk, &key, vci);
+               simple_mtx_lock(&img->heap_views_lock);
+               struct hk_image_view *cached =
+                  hk_find_reusable_heap_view(device, img, &key, vci);
+               simple_mtx_unlock(&img->heap_views_lock);
+               vk_image_view_finish(&key);
+               if (cached != NULL) {
+                  image.imageView = hk_image_view_to_handle(cached);
+                  reused_view = true;
+               }
+            }
+            if (!reused_view) {
+               VkResult result = hk_CreateImageView(device, vci, NULL,
+                                                    &image.imageView);
+               if (result != VK_SUCCESS)
+                  return result;
+            }
+            image.imageLayout = data->pImage->layout;
+         }
+         if (get.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+            get.data.pStorageImage = &image;
+         else if (get.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)
+            get.data.pInputAttachmentImage = &image;
+         else
+            get.data.pSampledImage = &image;
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         if (data->pAddressRange) {
+            addr.address = data->pAddressRange->address;
+            addr.range = data->pAddressRange->size;
+         }
+         if (get.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+            get.data.pStorageBuffer = &addr;
+         else
+            get.data.pUniformBuffer = &addr;
+         break;
+      case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
+         get.data.accelerationStructure =
+            data->pAddressRange ? data->pAddressRange->address : 0;
+         break;
+      case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+      case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+         if (data->pTexelBuffer) {
+            addr.address = data->pTexelBuffer->addressRange.address;
+            addr.range = data->pTexelBuffer->addressRange.size;
+            addr.format = data->pTexelBuffer->format;
+         }
+         if (get.type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+            get.data.pStorageTexelBuffer = &addr;
+         else
+            get.data.pUniformTexelBuffer = &addr;
+         break;
+      default:
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+      }
+      size_t slot_size =
+         (get.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+          get.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          get.type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR)
+            ? props->bufferDescriptorSize
+            : props->imageDescriptorSize;
+      if (image.imageView && get.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+         VK_FROM_HANDLE(hk_image_view, view, image.imageView);
+         if (view && view->plane_count > 1)
+            slot_size *= view->plane_count;
+      }
+      if (out[i].size < slot_size) {
+         if (image.imageView && !reused_view)
+            hk_DestroyImageView(device, image.imageView, NULL);
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+      }
+      if (image.imageView && !reused_view) {
+         VK_FROM_HANDLE(hk_image_view, view, image.imageView);
+         if (agx_chip_agx3_path(dev->dev.chip) && view && view->vk.image &&
+             data->pImage && data->pImage->pView) {
+            struct hk_image *img =
+               container_of(view->vk.image, struct hk_image, vk);
+            VkImageView dup_to_destroy = VK_NULL_HANDLE;
+            simple_mtx_lock(&img->heap_views_lock);
+            struct hk_image_view *winner =
+               hk_find_reusable_heap_view(device, img, &view->vk,
+                                          data->pImage->pView);
+            if (winner != NULL) {
+               dup_to_destroy = image.imageView;
+               image.imageView = hk_image_view_to_handle(winner);
+               reused_view = true;
+            } else {
+               view->heap_next = img->heap_views;
+               img->heap_views = view;
+               reused_view = true;
+            }
+            simple_mtx_unlock(&img->heap_views_lock);
+            if (dup_to_destroy != VK_NULL_HANDLE)
+               hk_DestroyImageView(device, dup_to_destroy, NULL);
+         }
+      }
+      hk_get_descriptor(dev, &get, slot_size, out[i].address, true);
+      if (image.imageView && !reused_view)
+         hk_DestroyImageView(device, image.imageView, NULL);
+   }
+   return VK_SUCCESS;
 }

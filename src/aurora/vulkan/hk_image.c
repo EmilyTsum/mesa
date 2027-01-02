@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "hk_image.h"
+#include "hk_image_view.h"
 #include "hk_frame_anatomy.h"
 #include "hk_instance.h"
 #include "hk_agx3b_compression.h"
@@ -1707,6 +1708,7 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
               const VkImageCreateInfo *pCreateInfo)
 {
    vk_image_init(&dev->vk, &image->vk, pCreateInfo);
+   simple_mtx_init(&image->heap_views_lock, mtx_plain);
 
    /* Choose both plane layouts from the application's usage. Adding SAMPLED
     * for internal MSAA resolves below can otherwise qualify only stencil for
@@ -1965,9 +1967,12 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 /* VK_EXT_descriptor_buffer capture/replay: an address that replays, the
  * captured one if there is one. */
 static struct agx_va *
-hk_image_replay_va(struct hk_device *dev, uint64_t size_B, uint64_t fixed_addr)
+hk_image_replay_va(struct hk_device *dev, uint64_t size_B, uint64_t fixed_addr,
+                   bool sparse_alias)
 {
-   enum agx_va_flags flags = AGX_VA_SPARSE_ALIAS | (fixed_addr ? AGX_VA_FIXED : 0);
+   enum agx_va_flags flags =
+      (sparse_alias ? AGX_VA_SPARSE_ALIAS : 0) |
+      (fixed_addr ? AGX_VA_FIXED : 0);
    if (dev->dev.replay_heap_initialized)
       flags |= AGX_VA_CAPTURE_REPLAY;
    return agx_va_alloc(&dev->dev, size_B, AIL_PAGESIZE, flags, fixed_addr);
@@ -1982,7 +1987,9 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
    const bool sparse_resident =
       create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
    const bool capture_replay =
-      create_flags & VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+      create_flags &
+      (VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT |
+       VK_IMAGE_CREATE_DESCRIPTOR_HEAP_CAPTURE_REPLAY_BIT_EXT);
    assert(sparse_bound || !sparse_resident);
 
    if (sparse_bound) {
@@ -1990,7 +1997,8 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       size_t size = align64(plane->layout.size_B, HK_SPARSE_ALIGN_B);
       plane->va = capture_replay
                      ? hk_image_replay_va(dev, size,
-                                          replay ? replay->plane_va[p] : 0)
+                                          replay ? replay->plane_va[p] : 0,
+                                          true)
                      : agx_va_alloc(&dev->dev, size, AIL_PAGESIZE,
                                     AGX_VA_SPARSE_ALIAS, 0);
       if (!plane->va) {
@@ -2055,9 +2063,11 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       plane->sparse_map_addr = plane->sparse_map->va->addr;
 
       if (capture_replay) {
-         const uint64_t size_B = plane->sparse_map->size;
+         const uint64_t size_B =
+            align64(plane->layout.sparse_table_size_B, AIL_PAGESIZE);
          const uint64_t fixed_addr = replay ? replay->sparse_map_va[p] : 0;
-         plane->sparse_map_va = hk_image_replay_va(dev, size_B, fixed_addr);
+         plane->sparse_map_va =
+            hk_image_replay_va(dev, size_B, fixed_addr, false);
          if (!plane->sparse_map_va)
             return vk_errorf(dev,
                              fixed_addr ? VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS
@@ -2065,9 +2075,12 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
                              "Sparse map capture/replay VA allocation failed");
          if (agx_bo_bind(&dev->dev, plane->sparse_map,
                          plane->sparse_map_va->addr, size_B, 0,
-                         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE))
+                         DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE)) {
+            agx_va_free(&dev->dev, plane->sparse_map_va, false);
+            plane->sparse_map_va = NULL;
             return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
                              "Sparse map capture/replay bind failed");
+         }
          plane->sparse_map_addr = plane->sparse_map_va->addr;
       }
    }
@@ -2109,6 +2122,7 @@ hk_image_finish(struct hk_device *dev, struct hk_image *image,
    }
    hk_sync_note_image_destroy(dev, image);
    hk_ax03_image_finish(dev, image);
+   simple_mtx_destroy(&image->heap_views_lock);
 
    vk_image_finish(&image->vk);
 }
@@ -2174,14 +2188,38 @@ hk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
          ? vk_find_struct_const(pCreateInfo->pNext,
                                 OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT)
          : NULL;
-   struct hk_image_capture replay;
-   if (replay_info)
+   const VkOpaqueCaptureDataCreateInfoEXT *heap_replay_info =
+      (!replay_info &&
+       (pCreateInfo->flags &
+        VK_IMAGE_CREATE_DESCRIPTOR_HEAP_CAPTURE_REPLAY_BIT_EXT))
+         ? vk_find_struct_const(pCreateInfo->pNext,
+                                OPAQUE_CAPTURE_DATA_CREATE_INFO_EXT)
+         : NULL;
+   struct hk_image_capture replay = {0};
+   bool has_replay = false;
+   if (replay_info) {
+      if (!replay_info->opaqueCaptureDescriptorData) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
       memcpy(&replay, replay_info->opaqueCaptureDescriptorData, sizeof(replay));
+      has_replay = true;
+   } else if (heap_replay_info && heap_replay_info->pData &&
+              heap_replay_info->pData->address) {
+      if (heap_replay_info->pData->size < sizeof(replay)) {
+         hk_image_finish(dev, image, pAllocator);
+         vk_free2(&dev->vk.alloc, pAllocator, image);
+         return vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+      }
+      memcpy(&replay, heap_replay_info->pData->address, sizeof(replay));
+      has_replay = true;
+   }
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
       result = hk_image_plane_alloc_vma(dev, &image->planes[plane],
                                         image->vk.create_flags,
-                                        replay_info ? &replay : NULL, plane);
+                                        has_replay ? &replay : NULL, plane);
       if (result != VK_SUCCESS) {
          hk_image_finish(dev, image, pAllocator);
          vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -2218,6 +2256,12 @@ hk_DestroyImage(VkDevice device, VkImage _image,
       return;
 
    hk_device_quiesce_lost_submissions(dev);
+
+   while (image->heap_views) {
+      struct hk_image_view *v = image->heap_views;
+      image->heap_views = v->heap_next;
+      hk_DestroyImageView(device, hk_image_view_to_handle(v), NULL);
+   }
 
    hk_image_finish(dev, image, pAllocator);
    vk_free2(&dev->vk.alloc, pAllocator, image);
@@ -3177,5 +3221,30 @@ hk_GetImageOpaqueCaptureDescriptorDataEXT(
          plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
    }
    memcpy(pData, &capture, sizeof(capture));
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_GetImageOpaqueCaptureDataEXT(VkDevice device, uint32_t imageCount,
+                                const VkImage *pImages,
+                                VkHostAddressRangeEXT *pDatas)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   for (uint32_t i = 0; i < imageCount; ++i) {
+      if (!pDatas[i].address ||
+          pDatas[i].size < sizeof(struct hk_image_capture))
+         return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+   }
+   for (uint32_t i = 0; i < imageCount; ++i) {
+      VK_FROM_HANDLE(hk_image, image, pImages[i]);
+      struct hk_image_capture capture = {0};
+      for (unsigned p = 0; p < image->plane_count; ++p) {
+         const struct hk_image_plane *plane = &image->planes[p];
+         capture.plane_va[p] = plane->va ? plane->va->addr : 0;
+         capture.sparse_map_va[p] =
+            plane->sparse_map_va ? plane->sparse_map_va->addr : 0;
+      }
+      memcpy(pDatas[i].address, &capture, sizeof(capture));
+   }
    return VK_SUCCESS;
 }

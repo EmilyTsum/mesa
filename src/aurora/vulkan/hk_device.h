@@ -153,8 +153,19 @@ struct hk_compute_kick;
 /* Largest slot: poly_heap::size is a 32-bit byte count. */
 #define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
 
+struct hk_custom_border_entry {
+   VkClearColorValue color;
+   bool used;
+};
+
 struct hk_device {
    struct vk_device vk;
+   simple_mtx_t heap_samplers_lock;
+   struct hash_table *heap_samplers_ht;
+   struct hk_sampler *heap_samplers;
+   simple_mtx_t custom_border_lock;
+   struct hk_custom_border_entry *custom_border_colors;
+   uint32_t custom_border_color_count;
    struct agx_device dev;
    /* Same-queue binary semaphore waits ordered on the GPU. */
    struct hk_gpu_waits gpu_waits;

@@ -1884,6 +1884,16 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
 
    hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
+   if (unlikely(cmd->used_rt)) {
+      struct hk_push_descriptor_set *push[HK_MAX_SETS];
+      memcpy(push, cmd->rt.descriptors.push, sizeof(push));
+      hk_descriptor_state_reset(&cmd->rt.descriptors, true);
+      memcpy(cmd->rt.descriptors.push, push, sizeof(push));
+      for (unsigned i = 0; i < HK_MAX_SETS; i++) {
+         if (cmd->rt.descriptors.push[i])
+            hk_push_descriptor_set_reset_upload(cmd->rt.descriptors.push[i]);
+      }
+   }
 }
 
 static VkResult
@@ -3007,7 +3017,8 @@ hk_dependency_needs_cache_flush_impl(const struct hk_cmd_buffer *cmd,
 
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       const VkMemoryBarrier2 *b = &info->pMemoryBarriers[i];
-      if (b->pNext != NULL)
+      if (b->pNext != NULL ||
+          (b->dstAccessMask & VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT))
          return true;
       const VkPipelineStageFlags2 src_stages =
          vk_expand_src_stage_flags2(b->srcStageMask) & ~strip_stages;
@@ -3021,6 +3032,7 @@ hk_dependency_needs_cache_flush_impl(const struct hk_cmd_buffer *cmd,
    for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
       const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
       if (b->pNext != NULL ||
+          (b->dstAccessMask & VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT) ||
           b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_EXTERNAL ||
           b->srcQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
@@ -3812,8 +3824,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const uint32_t ssbo_barrier_flags =
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0);
+   const bool heap_desc_active =
+      dev->vk.enabled_extensions.EXT_descriptor_heap &&
+      (cmd->state.cs.descriptors.buffer_active &
+       (BITFIELD_BIT(0) | BITFIELD_BIT(1))) != 0;
    const bool pure_ssbo_weak =
       agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+      !heap_desc_active &&
       !alias_scope && !HK_PERF(dev, FULLCDMBARRIER) && !gfx_open &&
       !cmd->state.cs.cdm_stream_has_images &&
       !cmd->copy_pending.batch.count &&
@@ -4366,12 +4383,19 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
                       struct hk_descriptor_state *desc, uint32_t offset,
                       uint32_t size, const void *values, bool is_cs)
 {
+   static_assert(HK_MAX_PUSH_SIZE == 64 * sizeof(uint32_t),
+                 "push dword mask must cover the entire push range");
+   if (unlikely(size == 0 || offset >= HK_MAX_PUSH_SIZE ||
+                size > HK_MAX_PUSH_SIZE - offset))
+      return;
+
    const uint32_t first_dw = offset >> 2;
    const uint32_t dw_count = size >> 2;
-   if (likely(first_dw < 64 && dw_count > 0)) {
-      const uint32_t clamped = MIN2(dw_count, 64 - first_dw);
+   if (likely(size > 0)) {
+      const uint32_t end_dw = DIV_ROUND_UP(offset + size, 4);
+      const uint32_t mark_count = end_dw - first_dw;
       const uint64_t mask =
-         clamped == 64 ? UINT64_MAX : ((UINT64_C(1) << clamped) - 1);
+         mark_count >= 64 ? UINT64_MAX : ((UINT64_C(1) << mark_count) - 1);
       desc->push_written_dwords |= mask << first_dw;
    }
 
@@ -4385,10 +4409,6 @@ hk_push_constants_raw(struct hk_cmd_buffer *cmd,
     * an identical push changes nothing; keep the root and every preparation
     * keyed to the current descriptor generation. Specialize the common small
     * sizes (4, 8, 16 B) to avoid PLT memcmp/memcpy calls in draw loops. */
-   static_assert(HK_MAX_PUSH_SIZE == 64 * sizeof(uint32_t),
-                 "push dword mask must cover the entire push range");
-   if (unlikely(offset >= HK_MAX_PUSH_SIZE || size > HK_MAX_PUSH_SIZE - offset))
-      return;
 
    uint8_t *dst = desc->root.push + offset;
    uint64_t changed_dwords = 0;
@@ -4575,7 +4595,7 @@ hk_bind_buffer_set(struct hk_descriptor_state *desc,
 
    /* Descriptor-buffer layouts have no dynamic buffers. */
    desc->root.set_dynamic_buffer_start[s] =
-      pipeline_layout->dynamic_descriptor_offset[s];
+      pipeline_layout ? pipeline_layout->dynamic_descriptor_offset[s] : 0;
 }
 
 static bool
@@ -13881,4 +13901,101 @@ hk_take_deferred_clears(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
    for (unsigned i = 0; i < dropped_vdm_count; ++i)
       hk_drop_deferred_clear_vdm(cmd, dropped_vdm[i]);
    return copy;
+}
+
+/* The two heap bases occupy the first two root slots on heap pipelines.
+ * min*ReservedRange properties are 0, so reservedRangeOffset/Size are unused.
+ */
+static void
+hk_bind_heap(struct hk_cmd_buffer *cmd, const VkBindHeapInfoEXT *info,
+             unsigned slot)
+{
+   if (unlikely(!info))
+      return;
+   const uint32_t size = MIN2(info->heapRange.size, UINT32_MAX);
+   const uint64_t addr = size ? info->heapRange.address : 0;
+   const uint32_t bit = BITFIELD_BIT(slot);
+
+   struct hk_descriptor_state *states[] = {
+      &cmd->state.gfx.descriptors, &cmd->state.cs.descriptors,
+      &cmd->rt.descriptors,
+   };
+   bool gfx_changed = false;
+   bool cs_changed = false;
+   bool rt_changed = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(states); ++i) {
+      struct hk_descriptor_state *desc = states[i];
+      if (size == 0) {
+         if (!(desc->buffer_active & bit) &&
+             !(desc->push_active & bit) &&
+             !(desc->embedded_samplers_mask & bit) &&
+             desc->sets[slot] == NULL &&
+             desc->root.sets[slot] == 0 &&
+             desc->set_sizes[slot] == 0 &&
+             desc->root.set_dynamic_buffer_start[slot] == 0)
+            continue;
+      } else if ((desc->buffer_active & bit) &&
+                 !(desc->push_active & bit) &&
+                 !(desc->embedded_samplers_mask & bit) &&
+                 desc->sets[slot] == NULL &&
+                 desc->root.sets[slot] == addr &&
+                 desc->set_sizes[slot] == size &&
+                 desc->root.set_dynamic_buffer_start[slot] == 0) {
+         continue;
+      }
+      if (i == 0) {
+         hk_fs2cs_flush_pending(cmd);
+         gfx_changed = true;
+      } else if (i == 1) {
+         cs_changed = true;
+      } else {
+         rt_changed = true;
+      }
+      hk_bind_buffer_set(desc, NULL, slot, addr, size);
+      if (size == 0)
+         desc->buffer_active &= ~bit;
+      hk_root_mark_sets_dirty(desc);
+      desc->generation++;
+      desc->non_push_generation++;
+      desc->non_dynbuf_generation++;
+   }
+   if (gfx_changed) {
+      hk_cmd_mark_gfx_used(cmd);
+      hk_m5_pass_merge_note_set_bind(cmd);
+   }
+   if (cs_changed)
+      cmd->used_cs = true;
+   if (rt_changed)
+      cmd->used_rt = true;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindResourceHeapEXT(VkCommandBuffer buffer, const VkBindHeapInfoEXT *info)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, buffer);
+   hk_bind_heap(cmd, info, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdBindSamplerHeapEXT(VkCommandBuffer buffer, const VkBindHeapInfoEXT *info)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, buffer);
+   hk_bind_heap(cmd, info, 1);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+hk_CmdPushDataEXT(VkCommandBuffer buffer, const VkPushDataInfoEXT *info)
+{
+   if (unlikely(!info || !info->data.address || info->data.size == 0 ||
+                info->offset >= HK_MAX_PUSH_SIZE ||
+                info->data.size > HK_MAX_PUSH_SIZE - info->offset))
+      return;
+   hk_CmdPushConstants(buffer, VK_NULL_HANDLE,
+                       VK_SHADER_STAGE_ALL_GRAPHICS |
+                       VK_SHADER_STAGE_TASK_BIT_EXT |
+                       VK_SHADER_STAGE_MESH_BIT_EXT |
+                       VK_SHADER_STAGE_COMPUTE_BIT |
+                       HK_RT_SHADER_STAGES,
+                       info->offset, (uint32_t)info->data.size,
+                       info->data.address);
 }

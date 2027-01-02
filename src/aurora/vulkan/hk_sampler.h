@@ -22,6 +22,7 @@
 
 struct hk_sampler {
    struct vk_sampler vk;
+   struct hk_sampler *heap_next;
    VkClearColorValue custom_border;
    bool has_border;
    /* The recorded border is VkBorderColor integer data. A float-typed
@@ -36,6 +37,7 @@ struct hk_sampler {
    struct hk_rc_sampler *rgba4_clamp_1_unbiased;
 
    /* Shader-visible immutable sampling state for explicit reconstruction. */
+   bool has_ycbcr;
    struct vk_ycbcr_conversion_state ycbcr;
    VkFilter min_filter, mag_filter;
    float mip_lod_bias;
@@ -71,3 +73,12 @@ struct hk_sampler_capture {
    uint16_t hw[2];
    uint16_t unbiased[2];
 };
+
+VkResult hk_create_sampler(struct hk_device *dev, const VkSamplerCreateInfo *info,
+                           const struct vk_sampler_state *state,
+                           const VkAllocationCallbacks *alloc, VkSampler *out);
+VkResult hk_sampler_create_from_state(struct hk_device *dev,
+                                      const struct vk_sampler_state *state,
+                                      struct hk_sampler **out);
+void hk_sampler_destroy_internal(struct hk_device *dev,
+                                 struct hk_sampler *sampler);

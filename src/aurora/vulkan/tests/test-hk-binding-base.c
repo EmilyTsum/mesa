@@ -1050,9 +1050,9 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
 
       struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
       CHECK(hk_nir_lower_descriptors_ex(
-         b.shader, &vk_robustness_disabled, 1, layouts, false, false, false,
-         false, 0, false, false, false, false, false, false, false,
-         cases[i].soft_fault, false, false));
+         b.shader, &vk_robustness_disabled, 1, layouts, 0, NULL, false, false,
+         false, false, 0, false, false, false, false, false, false, false,
+         cases[i].soft_fault, false, false, 0));
 
       unsigned tagged_descs = 0;
       nir_foreach_block(blk, b.impl) {
