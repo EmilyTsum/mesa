@@ -2372,9 +2372,8 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
  * metadata, so the modifier does not change and peers keep reading the image
  * through it.
  *
- * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
- * colour. M5 does it for shared colour images only: a private one is still
- * reallocated. G18G has no in-place decompression in Gallium.
+ * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 and M5
+ * only colour. G18G has no in-place decompression in Gallium.
  */
 static inline bool
 agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
@@ -2391,8 +2390,8 @@ agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 
    return agx_gallium_shared_color_decompress_supported(chip) &&
           !util_format_is_depth_or_stencil(rsrc->layout.format) &&
-          (agx_chip_gen9_color_compression(chip) ||
-           agx_resource_is_shared(rsrc));
+          !(rsrc->base.b.target == PIPE_TEXTURE_3D &&
+            rsrc->layout.levels != 1);
 }
 
 static inline bool

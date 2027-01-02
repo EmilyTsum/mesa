@@ -2087,6 +2087,485 @@ check_fresh_small_full_upload_in_place(struct pipe_screen *screen,
    agx_bo_cache_evict_all(dev);
 }
 
+/* On Gen9 and M5 (agx_gallium_shared_color_decompress_supported()), a writable
+ * shader-image bind on a private compressed colour texture in a multi-context
+ * share group must keep rsrc->bo in place so another context's unsubmitted
+ * upload stays reachable in its writer table (issue #3528), while a
+ * single-context bind still reallocates uncompressed.
+ */
+static void
+check_cross_context_image_decompress(struct pipe_screen *screen,
+                                     struct agx_device *dev)
+{
+   struct pipe_context *a = screen->context_create(screen, NULL, 0);
+   CHECK(a != NULL);
+   struct agx_context *ctx_a = agx_context(a);
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = 512,
+      .height0 = 512,
+      .depth0 = 1,
+      .array_size = 1,
+      .nr_samples = 1,
+      .nr_storage_samples = 1,
+      .usage = PIPE_USAGE_DEFAULT,
+      .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+   };
+   const struct pipe_box box = {.width = 16, .height = 16, .depth = 1};
+   uint8_t tile[16 * 16 * 4];
+   memset(tile, 0x5a, sizeof(tile));
+
+   /* 1. Single-context contrast: a private compressed texture bound as a
+    *    writable image with num_contexts == 1 still reallocates uncompressed.
+    */
+   {
+      CHECK(p_atomic_read(&screen->num_contexts) == 1);
+      struct pipe_resource *res = screen->resource_create(screen, &templ);
+      CHECK(res != NULL);
+      struct agx_resource *rsrc = agx_resource(res);
+      CHECK(rsrc->layout.compressed);
+      struct agx_bo *orig_bo = rsrc->bo;
+
+      const struct pipe_image_view image = {
+         .resource = res,
+         .format = templ.format,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      a->set_shader_images(a, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      CHECK(!rsrc->layout.compressed);
+      CHECK(rsrc->layout.writeable_image);
+      CHECK(rsrc->bo != orig_bo);
+      a->set_shader_images(a, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+      a->flush(a, NULL, 0);
+      pipe_resource_reference(&res, NULL);
+   }
+
+   /* 2. Context A uploads without flushing; Context B (created after A's
+    *    upload) binds the texture as a writable shader image. rsrc->bo must
+    *    stay intact so A's pending writer stays keyed by rsrc->bo->handle.
+    */
+   {
+      struct pipe_resource *res = screen->resource_create(screen, &templ);
+      CHECK(res != NULL);
+      struct agx_resource *rsrc = agx_resource(res);
+      CHECK(rsrc->layout.compressed);
+      struct agx_bo *orig_bo = rsrc->bo;
+
+      a->texture_subdata(a, res, 0, PIPE_MAP_WRITE, &box, tile, 16 * 4, 0);
+      CHECK(agx_writer_get(ctx_a, orig_bo->handle) != NULL);
+
+      struct pipe_context *b = screen->context_create(screen, NULL, 0);
+      CHECK(b != NULL);
+      CHECK(p_atomic_read(&screen->num_contexts) == 2);
+
+      const struct pipe_image_view image = {
+         .resource = res,
+         .format = templ.format,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+      CHECK(rsrc->bo == orig_bo);
+      CHECK(agx_resource_decompresses_in_place(rsrc));
+      CHECK(agx_writer_get(ctx_a, rsrc->bo->handle) != NULL);
+      b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+      b->flush(b, NULL, 0);
+      a->flush(a, NULL, 0);
+
+      /* Rendering to the same texture through an incompatible channel-class
+       * view after cross_context_image is set must decompress in place without
+       * dropping the batch or swapping rsrc->bo.
+       */
+      const struct pipe_framebuffer_state fb = {
+         .width = 512,
+         .height = 512,
+         .layers = 1,
+         .samples = 1,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = res, .format = PIPE_FORMAT_R32_UINT},
+      };
+      const union pipe_color_union clear = {.ui = {0x12345678u}};
+      a->set_framebuffer_state(a, &fb);
+      a->clear(a, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &clear, 0, 0);
+      struct agx_batch *batch = agx_writer_get(ctx_a, orig_bo->handle);
+      CHECK(batch != NULL);
+      CHECK(!batch->native_rejected);
+      CHECK(batch->feedback & PIPE_CLEAR_COLOR0);
+      CHECK(rsrc->bo == orig_bo);
+      const struct pipe_framebuffer_state no_fb = {0};
+      a->set_framebuffer_state(a, &no_fb);
+      a->flush(a, NULL, 0);
+
+      b->destroy(b);
+      pipe_resource_reference(&res, NULL);
+   }
+
+   /* 3. M5 multi-shape coverage (mipmapped 2D, 16-byte RGBA32F, 2D array,
+    *    single-level 3D, and 4x MSAA RGBA8_UNORM rendered as RGBA8_UINT where
+    *    the compressed MSAA PBE cannot encode UINT and must decompress in
+    *    place instead of rejecting the batch).
+    */
+   if (agx_chip_g17_m5(dev->chip)) {
+      struct pipe_context *b = screen->context_create(screen, NULL, 0);
+      CHECK(b != NULL);
+
+      const struct pipe_resource shapes[] = {
+         {
+            .target = PIPE_TEXTURE_2D,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = 256, .height0 = 256, .depth0 = 1, .array_size = 1,
+            .last_level = 3, .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         },
+         {
+            .target = PIPE_TEXTURE_2D,
+            .format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+            .width0 = 128, .height0 = 128, .depth0 = 1, .array_size = 1,
+            .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         },
+         {
+            .target = PIPE_TEXTURE_2D_ARRAY,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = 128, .height0 = 128, .depth0 = 1, .array_size = 2,
+            .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         },
+         {
+            .target = PIPE_TEXTURE_3D,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = 64, .height0 = 64, .depth0 = 2, .array_size = 1,
+            .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         },
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(shapes); ++i) {
+         struct pipe_resource *res = screen->resource_create(screen, &shapes[i]);
+         CHECK(res != NULL);
+         struct agx_resource *rsrc = agx_resource(res);
+         CHECK(rsrc->layout.compressed);
+         struct agx_bo *orig_bo = rsrc->bo;
+         const unsigned target_level = shapes[i].last_level ? 2 : 0;
+         const unsigned target_layer =
+            shapes[i].target == PIPE_TEXTURE_2D ? 0 : 1;
+
+         const struct pipe_image_view image = {
+            .resource = res,
+            .format = shapes[i].format,
+            .access = PIPE_IMAGE_ACCESS_WRITE,
+            .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+            .u.tex.level = target_level,
+            .u.tex.first_layer = target_layer,
+            .u.tex.last_layer = target_layer,
+         };
+         b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 1, 0, &image);
+         CHECK(rsrc->bo == orig_bo);
+         CHECK(agx_resource_decompresses_in_place(rsrc));
+
+         /* Verify nonzero mip/layer in-place decompression dispatches cleanly
+          * via libagx_agx3_decompress without rejecting the batch. */
+         CHECK(ail_is_level_logically_compressed(&rsrc->layout, target_level));
+         struct agx_batch *dbatch = agx_get_compute_batch(agx_context(b));
+         CHECK(dbatch != NULL);
+         struct pipe_surface dsurf = {
+            .texture = res,
+            .format = shapes[i].format,
+            .level = target_level,
+            .first_layer = target_layer,
+            .last_layer = target_layer,
+         };
+         agx_decompress_inplace(dbatch, &dsurf,
+                                "M5 cross-context multi-shape test");
+         CHECK(!dbatch->native_rejected);
+         CHECK(dbatch->cdm.bo != NULL);
+         b->flush(b, NULL, 0);
+
+         b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+         pipe_resource_reference(&res, NULL);
+      }
+
+      /* Multi-level 3D textures are rejected by the Gen9/M5 in-place colour
+       * decompress kernel; agx_resource_decompresses_in_place() must return
+       * false so they are never routed into agx_native_descriptor_reject_batch.
+       */
+      {
+         const struct pipe_resource tex3d_mip_templ = {
+            .target = PIPE_TEXTURE_3D,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = 64, .height0 = 64, .depth0 = 4, .array_size = 1,
+            .last_level = 2, .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         };
+         struct pipe_resource *tex3d_mip =
+            screen->resource_create(screen, &tex3d_mip_templ);
+         CHECK(tex3d_mip != NULL);
+         struct agx_resource *r3d = agx_resource(tex3d_mip);
+         CHECK(!agx_resource_decompresses_in_place(r3d));
+         /* Even if a synthetic compressed multi-level 3D layout were marked
+          * cross_context_image, agx_resource_decompresses_in_place() must
+          * refuse it. */
+         struct agx_resource synth = *r3d;
+         synth.layout.compressed = true;
+         synth.layout.tiling = AIL_TILING_GPU;
+         synth.layout.levels = 3;
+         p_atomic_set(&synth.cross_context_image, 1);
+         CHECK(!agx_resource_decompresses_in_place(&synth));
+         pipe_resource_reference(&tex3d_mip, NULL);
+      }
+
+      /* Feedback-loop draw targeting an uncompressed mip tail (and a
+       * compressed mip level) of a cross_context_image-pinned 256x256 RGBA8
+       * mipmapped texture on M5: sampling level 4 while rendering to level 5
+       * (8x8, below the 16x16 compression threshold) must NOT reject the
+       * batch; rendering to compressed level 4 must decompress in place.
+       */
+      {
+         const struct pipe_resource mip_templ = {
+            .target = PIPE_TEXTURE_2D,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .width0 = 256, .height0 = 256, .depth0 = 1, .array_size = 1,
+            .last_level = 8, .nr_samples = 1, .nr_storage_samples = 1,
+            .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+         };
+         struct pipe_resource *mip = screen->resource_create(screen, &mip_templ);
+         CHECK(mip != NULL);
+         struct agx_resource *mr = agx_resource(mip);
+         CHECK(mr->layout.compressed);
+         CHECK(ail_is_level_logically_compressed(&mr->layout, 4));
+         CHECK(!ail_is_level_logically_compressed(&mr->layout, 5));
+         struct agx_bo *mip_bo = mr->bo;
+
+         const struct pipe_image_view mip_img = {
+            .resource = mip,
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .access = PIPE_IMAGE_ACCESS_WRITE,
+            .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+         };
+         b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 1, 0, &mip_img);
+         CHECK(mr->bo == mip_bo);
+         CHECK(agx_resource_decompresses_in_place(mr));
+         b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+
+         const float verts[3][8] = {
+            {-1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+            { 3.0f, -1.0f, 0.0f, 1.0f, 2.0f, 0.0f, 0.0f, 1.0f},
+            {-1.0f,  3.0f, 0.0f, 1.0f, 0.0f, 2.0f, 0.0f, 1.0f},
+         };
+         struct pipe_resource *vbo = pipe_buffer_create(
+            screen, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_DEFAULT, sizeof(verts));
+         CHECK(vbo != NULL);
+         pipe_buffer_write(a, vbo, 0, sizeof(verts), verts);
+         struct pipe_vertex_buffer vb = {.buffer.resource = vbo};
+         a->set_vertex_buffers(a, 1, &vb);
+
+         struct pipe_vertex_element ve[2] = {
+            {.src_format = PIPE_FORMAT_R32G32B32A32_FLOAT, .src_stride = 32},
+            {.src_offset = 16, .src_format = PIPE_FORMAT_R32G32B32A32_FLOAT,
+             .src_stride = 32},
+         };
+         void *velems = a->create_vertex_elements_state(a, 2, ve);
+         CHECK(velems != NULL);
+         a->bind_vertex_elements_state(a, velems);
+
+         const enum tgsi_semantic sems[] = {TGSI_SEMANTIC_POSITION,
+                                            TGSI_SEMANTIC_GENERIC};
+         const unsigned idxs[] = {0, 0};
+         void *vs = util_make_vertex_passthrough_shader(a, 2, sems, idxs, false);
+         void *fs = util_make_fragment_tex_shader(
+            a, TGSI_TEXTURE_2D, TGSI_RETURN_TYPE_FLOAT, TGSI_RETURN_TYPE_FLOAT,
+            false, false);
+         CHECK(vs != NULL && fs != NULL);
+         a->bind_vs_state(a, vs);
+         a->bind_fs_state(a, fs);
+
+         struct pipe_blend_state blend = {0};
+         blend.rt[0].colormask = PIPE_MASK_RGBA;
+         void *blend_st = a->create_blend_state(a, &blend);
+         CHECK(blend_st != NULL);
+         a->bind_blend_state(a, blend_st);
+
+         struct pipe_depth_stencil_alpha_state zsa = {0};
+         void *zsa_st = a->create_depth_stencil_alpha_state(a, &zsa);
+         CHECK(zsa_st != NULL);
+         a->bind_depth_stencil_alpha_state(a, zsa_st);
+
+         struct pipe_rasterizer_state rast = {
+            .half_pixel_center = 1,
+            .bottom_edge_rule = 1,
+            .depth_clip_near = 1,
+            .depth_clip_far = 1,
+         };
+         void *rast_st = a->create_rasterizer_state(a, &rast);
+         CHECK(rast_st != NULL);
+         a->bind_rasterizer_state(a, rast_st);
+         a->set_sample_mask(a, ~0u);
+
+         struct pipe_sampler_state samp = {0};
+         void *samp_st = a->create_sampler_state(a, &samp);
+         CHECK(samp_st != NULL);
+         a->bind_sampler_states(a, MESA_SHADER_FRAGMENT, 0, 1, &samp_st);
+
+         /* Case A: sample compressed level 4, draw to uncompressed level 5 (8x8). */
+         struct pipe_sampler_view sv_tmpl = {
+            .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+            .target = PIPE_TEXTURE_2D,
+            .u.tex = {.first_level = 4, .last_level = 4},
+            .swizzle_r = PIPE_SWIZZLE_X,
+            .swizzle_g = PIPE_SWIZZLE_Y,
+            .swizzle_b = PIPE_SWIZZLE_Z,
+            .swizzle_a = PIPE_SWIZZLE_W,
+         };
+         struct pipe_sampler_view *sv4 =
+            a->create_sampler_view(a, mip, &sv_tmpl);
+         CHECK(sv4 != NULL);
+         a->set_sampler_views(a, MESA_SHADER_FRAGMENT, 0, 1, 0, &sv4);
+
+         struct pipe_viewport_state vp5 = {
+            .scale = {4.0f, 4.0f, 0.5f},
+            .translate = {4.0f, 4.0f, 0.5f},
+         };
+         a->set_viewport_states(a, 0, 1, &vp5);
+         const struct pipe_framebuffer_state fb5 = {
+            .width = 8, .height = 8, .layers = 1, .samples = 1,
+            .nr_cbufs = 1,
+            .cbufs[0] = {.texture = mip, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                         .level = 5},
+         };
+         a->set_framebuffer_state(a, &fb5);
+
+         struct pipe_draw_info info = {
+            .mode = MESA_PRIM_TRIANGLES,
+            .instance_count = 1,
+         };
+         struct pipe_draw_start_count_bias range = {.count = 3};
+         a->draw_vbo(a, &info, 0, NULL, &range, 1);
+
+         struct agx_batch *fb_batch = agx_writer_get(ctx_a, mip_bo->handle);
+         CHECK(fb_batch != NULL);
+         CHECK(!fb_batch->native_rejected);
+         CHECK(fb_batch->feedback & PIPE_CLEAR_COLOR0);
+         CHECK(fb_batch->cdm.bo == NULL);
+         CHECK(mr->bo == mip_bo);
+         agx_build_bg_eot(fb_batch, true, false);
+         CHECK(!fb_batch->native_rejected);
+         a->flush(a, NULL, 0);
+
+         /* Case B: sample level 3, draw to compressed level 4 (16x16). */
+         sv_tmpl.u.tex.first_level = 3;
+         sv_tmpl.u.tex.last_level = 3;
+         struct pipe_sampler_view *sv3 =
+            a->create_sampler_view(a, mip, &sv_tmpl);
+         CHECK(sv3 != NULL);
+         a->set_sampler_views(a, MESA_SHADER_FRAGMENT, 0, 1, 0, &sv3);
+
+         struct pipe_viewport_state vp4 = {
+            .scale = {8.0f, 8.0f, 0.5f},
+            .translate = {8.0f, 8.0f, 0.5f},
+         };
+         a->set_viewport_states(a, 0, 1, &vp4);
+         const struct pipe_framebuffer_state fb4 = {
+            .width = 16, .height = 16, .layers = 1, .samples = 1,
+            .nr_cbufs = 1,
+            .cbufs[0] = {.texture = mip, .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+                         .level = 4},
+         };
+         a->set_framebuffer_state(a, &fb4);
+         a->draw_vbo(a, &info, 0, NULL, &range, 1);
+
+         fb_batch = agx_writer_get(ctx_a, mip_bo->handle);
+         CHECK(fb_batch != NULL);
+         CHECK(!fb_batch->native_rejected);
+         CHECK(fb_batch->feedback & PIPE_CLEAR_COLOR0);
+         CHECK(fb_batch->cdm.bo != NULL);
+         CHECK(mr->bo == mip_bo);
+         agx_build_bg_eot(fb_batch, true, false);
+         CHECK(!fb_batch->native_rejected);
+
+         const struct pipe_framebuffer_state no_fb = {0};
+         a->set_framebuffer_state(a, &no_fb);
+         a->set_sampler_views(a, MESA_SHADER_FRAGMENT, 0, 0, 1, NULL);
+         a->bind_sampler_states(a, MESA_SHADER_FRAGMENT, 0, 0, NULL);
+         a->set_vertex_buffers(a, 0, NULL);
+         a->bind_vs_state(a, NULL);
+         a->bind_fs_state(a, NULL);
+         a->bind_blend_state(a, NULL);
+         a->bind_depth_stencil_alpha_state(a, NULL);
+         a->bind_rasterizer_state(a, NULL);
+         a->bind_vertex_elements_state(a, NULL);
+         a->flush(a, NULL, 0);
+
+         pipe_sampler_view_reference(&sv4, NULL);
+         pipe_sampler_view_reference(&sv3, NULL);
+         a->delete_sampler_state(a, samp_st);
+         a->delete_rasterizer_state(a, rast_st);
+         a->delete_depth_stencil_alpha_state(a, zsa_st);
+         a->delete_blend_state(a, blend_st);
+         a->delete_fs_state(a, fs);
+         a->delete_vs_state(a, vs);
+         a->delete_vertex_elements_state(a, velems);
+         pipe_resource_reference(&vbo, NULL);
+         pipe_resource_reference(&mip, NULL);
+      }
+
+      /* 4x MSAA RGBA8_UNORM pinned by cross_context_image, then rendered as
+       * RGBA8_UINT (same channel class, but unsupported by compressed Gen10
+       * MSAA PBE). Must decompress in place and keep the batch valid.
+       */
+      const struct pipe_resource msaa_templ = {
+         .target = PIPE_TEXTURE_2D,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .width0 = 64, .height0 = 64, .depth0 = 1, .array_size = 1,
+         .nr_samples = 4, .nr_storage_samples = 4,
+         .bind = PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET,
+      };
+      struct pipe_resource *msaa = screen->resource_create(screen, &msaa_templ);
+      CHECK(msaa != NULL);
+      struct agx_resource *mrsrc = agx_resource(msaa);
+      CHECK(mrsrc->layout.compressed);
+      struct agx_bo *mbo = mrsrc->bo;
+
+      const struct pipe_image_view mimg = {
+         .resource = msaa,
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+         .access = PIPE_IMAGE_ACCESS_WRITE,
+         .shader_access = PIPE_IMAGE_ACCESS_WRITE,
+      };
+      b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 1, 0, &mimg);
+      CHECK(mrsrc->bo == mbo);
+      CHECK(agx_resource_decompresses_in_place(mrsrc));
+      b->set_shader_images(b, MESA_SHADER_COMPUTE, 0, 0, 1, NULL);
+
+      const struct pipe_framebuffer_state mfb = {
+         .width = 64, .height = 64, .layers = 1, .samples = 4,
+         .nr_cbufs = 1,
+         .cbufs[0] = {.texture = msaa, .format = PIPE_FORMAT_R8G8B8A8_UINT},
+      };
+      const union pipe_color_union clear = {.ui = {1, 2, 3, 4}};
+      a->set_framebuffer_state(a, &mfb);
+      a->clear(a, PIPE_CLEAR_COLOR0, 0xf, 0, NULL, &clear, 0, 0);
+      struct agx_batch *mbatch = agx_writer_get(ctx_a, mbo->handle);
+      CHECK(mbatch != NULL);
+      CHECK(!mbatch->native_rejected);
+      CHECK(mbatch->feedback & PIPE_CLEAR_COLOR0);
+      CHECK(mrsrc->bo == mbo);
+      agx_build_bg_eot(mbatch, true, false);
+      CHECK(!mbatch->native_rejected);
+      const struct pipe_framebuffer_state no_fb = {0};
+      a->set_framebuffer_state(a, &no_fb);
+      a->flush(a, NULL, 0);
+
+      b->flush(b, NULL, 0);
+      b->destroy(b);
+      pipe_resource_reference(&msaa, NULL);
+   }
+
+   a->destroy(a);
+   agx_bo_cache_evict_all(dev);
+}
+
 int
 main(void)
 {
@@ -2126,6 +2605,9 @@ main(void)
    }
 
    check_fresh_small_full_upload_in_place(screen, dev);
+
+   if (agx_gallium_shared_color_decompress_supported(dev->chip))
+      check_cross_context_image_decompress(screen, dev);
 
    screen->destroy(screen);
    driDestroyOptionCache(&options);
