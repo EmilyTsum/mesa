@@ -206,6 +206,63 @@ gl_nir_inline_functions(const struct pipe_caps *caps, nir_shader *shader)
 }
 
 static void
+gl_nir_propagate_invariance(nir_shader *shader)
+{
+   bool has_invariant_out = false;
+   nir_foreach_shader_out_variable(var, shader) {
+      if (var->data.invariant) {
+         has_invariant_out = true;
+         break;
+      }
+   }
+
+   if (!has_invariant_out)
+      return;
+
+   /* GLSL IR propagates invariance through assignments, but cannot follow
+    * return values, out parameters across inlined calls, or per-member
+    * invariant outputs in named interface blocks.  Lower function-local temps
+    * to SSA first so nir_propagate_invariant() traces branch/loop phi
+    * conditions accurately without over-tainting unrelated fields of local
+    * variables.
+    */
+   NIR_PASS(_, shader, nir_lower_vars_to_ssa);
+
+   bool progress = false;
+   NIR_PASS(progress, shader, nir_propagate_invariant, false);
+   if (!progress)
+      return;
+
+   /* Match glsl_to_nir direct-assignment semantics: exact arithmetic for
+    * invariant outputs also preserves NaN and Inf so algebraic rules keyed on
+    * nnan/ninf (such as a * 0.0 -> 0.0) cannot diverge between direct
+    * assignments and inlined helper calls.
+    */
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (!nir_alu_instr_is_exact(alu))
+                  continue;
+               alu->fp_math_ctrl |= nir_op_valid_fp_math_ctrl(
+                  alu->op, nir_fp_preserve_nan | nir_fp_preserve_inf);
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+               if (!nir_intrinsic_has_fp_math_ctrl(intrin))
+                  continue;
+               unsigned ctrl = nir_intrinsic_fp_math_ctrl(intrin);
+               if (!(ctrl & nir_fp_exact))
+                  continue;
+               nir_intrinsic_set_fp_math_ctrl(
+                  intrin, ctrl | nir_fp_preserve_nan | nir_fp_preserve_inf);
+            }
+         }
+      }
+   }
+}
+
+static void
 array_length_to_const(nir_shader *shader)
 {
    nir_foreach_function_impl(impl, shader) {
@@ -1447,6 +1504,9 @@ preprocess_shader(const struct pipe_screen *screen,
 
    /* before buffers and vars_to_ssa */
    NIR_PASS(_, nir, gl_nir_lower_images, &screen->caps, true);
+
+   if (!shader_program->data->spirv)
+      gl_nir_propagate_invariance(nir);
 
    NIR_PASS(_, nir, nir_opt_constant_folding);
 }
