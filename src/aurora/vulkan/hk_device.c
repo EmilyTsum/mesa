@@ -1806,6 +1806,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    dev->vk.command_dispatch_table = &dev->cmd_dispatch;
    dev->vk.sync_bind_sparse = true;
    dev->may_alias_memory = hk_device_may_alias_memory(dev, instance);
+   dev->disallow_minmax_emulation =
+      !dev->vk.enabled_features.samplerFilterMinmax &&
+      !dev->vk.enabled_extensions.EXT_sampler_filter_minmax;
    simple_mtx_init(&dev->host_alias.lock, mtx_plain);
    simple_mtx_init(&dev->host_alias.cmd_lock, mtx_plain);
    simple_mtx_init(&dev->image_va_binds_lock, mtx_plain);

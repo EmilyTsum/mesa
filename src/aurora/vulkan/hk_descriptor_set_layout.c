@@ -91,6 +91,26 @@ hk_binding_is_cs_image(VkShaderStageFlags stage_flags, VkDescriptorType type)
       stage_flags, VK_SHADER_STAGE_COMPUTE_BIT, type);
 }
 
+static bool
+hk_binding_can_hold_sampler(VkDescriptorType type,
+                            const VkMutableDescriptorTypeListEXT *type_list)
+{
+   if (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+       type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return true;
+   if (type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+      return false;
+   if (!type_list)
+      return true;
+   for (uint32_t i = 0; i < type_list->descriptorTypeCount; i++) {
+      const VkDescriptorType t = type_list->pDescriptorTypes[i];
+      if (t == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          t == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+         return true;
+   }
+   return false;
+}
+
 /* Converted immutable samplers reserve one native record per image plane. */
 static unsigned
 binding_plane_count(const VkDescriptorSetLayoutBinding *binding)
@@ -557,6 +577,7 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    layout->has_update_after_bind =
       (pCreateInfo->flags &
        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+   layout->uab_sampler_classified = true;
 
    for (uint32_t j = 0; j < pCreateInfo->bindingCount; j++) {
       const VkDescriptorSetLayoutBinding *binding = &pCreateInfo->pBindings[j];
@@ -706,10 +727,17 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                   desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
                } else {
                   desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+                  if (layout->binding[b].flags & late_binding_flags)
+                     layout->has_uab_border_samplers = true;
                }
             }
             *samplers++ = s;
          }
+      } else if ((layout->binding[b].flags & late_binding_flags) &&
+                 hk_binding_can_hold_sampler(binding->descriptorType,
+                                             type_list)) {
+         layout->has_uab_minmax_samplers = true;
+         layout->has_uab_border_samplers = true;
       }
       const unsigned planes = binding_plane_count(binding);
       if (stride > 0 && planes > UINT16_MAX / stride) {
@@ -1159,6 +1187,7 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
    layout->has_update_after_bind =
       (info.flags &
        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+   layout->uab_sampler_classified = true;
    layout->non_variable_descriptor_buffer_size = non_variable_size;
    layout->max_buffer_size = max_buffer_size;
    layout->binding_count = binding_count;
@@ -1234,6 +1263,10 @@ hk_descriptor_set_layout_deserialize(struct hk_device *dev,
             if (binding->flags &
                 VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)
                layout->has_uab_cs_img_update_unused = true;
+         }
+         if (hk_binding_can_hold_sampler(binding->type, NULL)) {
+            layout->has_uab_minmax_samplers = true;
+            layout->has_uab_border_samplers = true;
          }
       }
       if (info.flags &

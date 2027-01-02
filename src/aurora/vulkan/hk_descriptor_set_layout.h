@@ -87,6 +87,15 @@ struct hk_descriptor_set_layout {
     * elements concurrently while a submission referencing the set executes). */
    bool has_uab_cs_img_update_unused;
 
+   /* Precomputed at layout creation/deserialization: whether any binding that
+    * permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING can change a
+    * sampler's MIN/MAX reduction mode or border-emulation requirement after
+    * bind. Zero-initialized test fixtures leave uab_sampler_classified false
+    * and fall back conservatively to has_update_after_bind. */
+   bool uab_sampler_classified;
+   bool has_uab_minmax_samplers;
+   bool has_uab_border_samplers;
+
    /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
     * binding without layout or binding flags is visible to compute shaders and
     * needs CPU backing provenance (hk_descriptor_set::storage_backings). */
@@ -140,6 +149,26 @@ hk_descriptor_set_layout_allows_update_after_bind(
    const struct hk_descriptor_set_layout *layout)
 {
    return !layout || layout->has_update_after_bind;
+}
+
+static inline bool
+hk_descriptor_set_layout_allows_uab_minmax_samplers(
+   const struct hk_descriptor_set_layout *layout)
+{
+   if (!layout)
+      return true;
+   return layout->uab_sampler_classified ? layout->has_uab_minmax_samplers
+                                         : layout->has_update_after_bind;
+}
+
+static inline bool
+hk_descriptor_set_layout_allows_uab_border_samplers(
+   const struct hk_descriptor_set_layout *layout)
+{
+   if (!layout)
+      return true;
+   return layout->uab_sampler_classified ? layout->has_uab_border_samplers
+                                         : layout->has_update_after_bind;
 }
 
 static inline uint16_t
