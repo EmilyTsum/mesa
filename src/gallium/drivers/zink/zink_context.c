@@ -2239,7 +2239,7 @@ create_image_surface(struct zink_context *ctx, const struct pipe_image_view *vie
    struct zink_resource *res = zink_resource(pres);
    struct pipe_surface tmpl = {0};
    bool tex2d_from_buf = view->access & PIPE_IMAGE_ACCESS_TEX2D_FROM_BUFFER;
-   enum pipe_texture_target target = tex2d_from_buf ? PIPE_TEXTURE_2D : res->base.b.target;
+   enum pipe_texture_target target = tex2d_from_buf ? PIPE_TEXTURE_2D : zink_image_view_target(view);
    unsigned depth = 1, z = 0;
    tmpl.format = view->format;
    if (tex2d_from_buf) {
@@ -2256,27 +2256,14 @@ create_image_surface(struct zink_context *ctx, const struct pipe_image_view *vie
       z = tmpl.first_layer;
    }
    tmpl.texture = pres;
-   switch (target) {
-   case PIPE_TEXTURE_3D:
-      if (depth < u_minify(res->base.b.depth0, view->u.tex.level)) {
-         assert(depth == 1);
-         target = PIPE_TEXTURE_2D;
-         if (!screen->info.have_EXT_image_2d_view_of_3d ||
-             !screen->info.view2d_feats.image2DViewOf3D) {
-            static bool warned = false;
-            warn_missing_feature(warned, "image2DViewOf3D");
-         }
-      } else {
-         assert(tmpl.first_layer == 0);
-         tmpl.last_layer = 0;
-      }
-      break;
-   case PIPE_TEXTURE_2D_ARRAY:
-   case PIPE_TEXTURE_1D_ARRAY:
-      if (depth < res->base.b.array_size && depth == 1)
-         target = target == PIPE_TEXTURE_2D_ARRAY ? PIPE_TEXTURE_2D : PIPE_TEXTURE_1D;
-      break;
-   default: break;
+   if (target == PIPE_TEXTURE_3D) {
+      assert(depth == u_minify(res->base.b.depth0, tmpl.level));
+      tmpl.last_layer = 0;
+   } else if (res->base.b.target == PIPE_TEXTURE_3D &&
+              (!screen->info.have_EXT_image_2d_view_of_3d ||
+               !screen->info.view2d_feats.image2DViewOf3D)) {
+      static bool warned = false;
+      warn_missing_feature(warned, "image2DViewOf3D");
    }
    VkImageViewCreateInfo ivci = create_ivci(screen, res, &tmpl, target);
    struct zink_surface *surface = zink_get_surface(ctx, &tmpl, &ivci);
@@ -2360,7 +2347,8 @@ zink_set_shader_images(struct pipe_context *pctx,
                   /* no memcmp, these are bitfields */
                   changed = a->base.u.tex.first_layer != b->u.tex.first_layer ||
                             a->base.u.tex.last_layer != b->u.tex.last_layer ||
-                            a->base.u.tex.level != b->u.tex.level;
+                            a->base.u.tex.level != b->u.tex.level ||
+                            a->base.u.tex.single_layer_view != b->u.tex.single_layer_view;
                }
             }
          }
