@@ -26379,6 +26379,44 @@ hk_g17p_emit_primary_face_ppp_update(struct hk_cmd_buffer *cmd,
 static bool hk_g17p_draw_state_offset(struct hk_cmd_buffer *cmd,
                                       struct hk_cs *cs, uint32_t *offset);
 
+/* Whether the root table and the fragment program that the last draw left still
+ * hold with the viewports of the coming one, so that only the viewport records
+ * have to follow. */
+static ALWAYS_INLINE bool
+hk_viewports_keep_root(struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct vk_dynamic_graphics_state *dyn =
+      &cmd->vk.dynamic_graphics_state;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   if (agx_chip_agx3bc_path(dev->dev.chip) &&
+       dev->vk.enabled_features.meshShader) {
+      const float height = dyn->vp.viewports[0].height;
+      const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
+      if (unlikely(memcmp(&desc->root.line_y_bias, &bias, sizeof(bias)) != 0))
+         return false;
+   }
+   float clamp[2];
+   hk_fs_depth_clamp_range(dyn, clamp);
+   if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
+      return false;
+   /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap() if
+    * the viewports do not fit. Likewise if the last ones did not: the root
+    * table can still name a table for them, and the twin is still bound. */
+   if (unlikely(desc->root.draw.viewport_remap || gfx->viewport_misfit ||
+                !hk_viewports_fit(&dyn->vp)))
+      return false;
+   /* Leave it to hk_flush_viewport_cuts() if one of them ends between the
+    * samples of a pixel, or did. That can also need another fragment
+    * program. */
+   if (unlikely(gfx->fast_link_fs.viewport_cuts ||
+                hk_viewport_cuts(cmd, NULL)))
+      return false;
+   return true;
+}
+
 /* Emit standalone 8-byte VDM PPP State Update records for the HAL200 viewport
  * payload (when emit_vp_payload is true) and (when the clipped scissor or
  * depth-bias records moved) the 8-byte draw-state selector record, leaving the
@@ -26398,7 +26436,6 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    const struct vk_dynamic_graphics_state *dyn =
       &cmd->vk.dynamic_graphics_state;
-   const struct hk_descriptor_state *desc = &gfx->descriptors;
 
    if (unlikely(!cs->g17p_bind_tail.valid || !gfx->g17p_bind_tail_memo.valid ||
                 cs->g17p_bind_tail.state_compact !=
@@ -26413,31 +26450,8 @@ hk_g17p_emit_viewport_ppp_update(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(cs->g17p_bind_tail.viewport_count != viewport_count))
       return false;
 
-   if (check_vp_root) {
-      if (agx_chip_agx3bc_path(dev->dev.chip) &&
-          dev->vk.enabled_features.meshShader) {
-         const float height = dyn->vp.viewports[0].height;
-         const float bias = height != 0.0f ? 1.0f / (32.0f * height) : 0.0f;
-         if (unlikely(memcmp(&desc->root.line_y_bias, &bias, sizeof(bias)) != 0))
-            return false;
-      }
-      float clamp[2];
-      hk_fs_depth_clamp_range(dyn, clamp);
-      if (unlikely(memcmp(desc->root.fs_depth_clamp, clamp, sizeof(clamp)) != 0))
-         return false;
-      /* Leave it to hk_flush_viewport_twin() and hk_flush_viewport_remap() if
-       * the viewports do not fit. Likewise if the last ones did not: the root
-       * table can still name a table for them, and the twin is still bound. */
-      if (unlikely(desc->root.draw.viewport_remap || gfx->viewport_misfit ||
-                   !hk_viewports_fit(&dyn->vp)))
-         return false;
-      /* Leave it to hk_flush_viewport_cuts() if one of them ends between the
-       * samples of a pixel, or did. That can also need another fragment
-       * program. */
-      if (unlikely(gfx->fast_link_fs.viewport_cuts ||
-                   hk_viewport_cuts(cmd, NULL)))
-         return false;
-   }
+   if (check_vp_root && unlikely(!hk_viewports_keep_root(cmd)))
+      return false;
 
    struct agx_hal200_draw_state vp_state;
    vp_state.viewport_count = viewport_count;
@@ -27403,6 +27417,7 @@ hk_m5_emit_ppp_fragment_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
    }
+   memcpy(cs->m5_ppp_emitted_vdm[idx], start, AGX_PPP_STATE_LENGTH);
    if (unlikely(dev->frame_anatomy))
       cs->anatomy_ppp += (*out - start) / AGX_PPP_STATE_LENGTH;
 
@@ -27505,6 +27520,15 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return false;
          }
       }
+      if (changed == BITFIELD_MASK(AGX_PPP_HAL300_GRAPHICS_RECORDS)) {
+         memcpy(cs->m5_ppp_emitted_vdm, start, sizeof(cs->m5_ppp_emitted_vdm));
+      } else {
+         const uint8_t *words = start;
+         u_foreach_bit(i, changed) {
+            memcpy(cs->m5_ppp_emitted_vdm[i], words, AGX_PPP_STATE_LENGTH);
+            words += AGX_PPP_STATE_LENGTH;
+         }
+      }
       if (unlikely(dev->frame_anatomy))
          cs->anatomy_ppp += (*out - start) / AGX_PPP_STATE_LENGTH;
    }
@@ -27514,6 +27538,61 @@ hk_m5_emit_ppp_fields(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       cs->m5_ppp_emitted_state = *state;
    cs->m5_ppp_emitted_valid = true;
    return true;
+}
+
+/* Emit the viewport records and, behind them, the graphics core that the stream
+ * had latched before (see hk_flush_vp_state()). If nothing in the core changes
+ * with the viewports, its records are still there to point at. */
+static bool
+hk_m5_emit_vp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out,
+                    bool keep_core)
+{
+   assert(cs->m5_ppp_emitted_valid);
+   hk_flush_vp_state(cmd, cs, out);
+   if (unlikely(vk_command_buffer_has_error(&cmd->vk)))
+      return false;
+
+   if (keep_core) {
+      memcpy(*out, cs->m5_ppp_emitted_vdm, sizeof(cs->m5_ppp_emitted_vdm));
+      *out += sizeof(cs->m5_ppp_emitted_vdm);
+      cs->m5_ppp_emitted_valid = true;
+      if (unlikely(hk_cmd_buffer_device(cmd)->frame_anatomy))
+         cs->anatomy_ppp += AGX_PPP_HAL300_GRAPHICS_RECORDS;
+   }
+   return true;
+}
+
+/* HAL300 publishes full float32 viewport transforms. Validate against the
+ * device's API domain rather than the render target dimensions. */
+static bool
+hk_m5_viewports_bounded(const struct hk_device *dev,
+                        const struct vk_dynamic_graphics_state *dyn)
+{
+   const struct vk_properties *limits = &dev->vk.physical->properties;
+   const float max_viewport_height = limits->maxViewportDimensions[1];
+   bool bounded = dyn->vp.viewport_count > 0 &&
+                  dyn->vp.viewport_count <= limits->maxViewports &&
+                  dyn->vp.scissor_count == dyn->vp.viewport_count;
+   for (unsigned i = 0; bounded && i < dyn->vp.viewport_count; ++i) {
+      const VkViewport *v = &dyn->vp.viewports[i];
+      bounded &=
+         v->width > 0 && v->width <= limits->maxViewportDimensions[0] &&
+         /* Vulkan 1.1 permits zero height. Keep the degenerate transform:
+          * resize-time Zink draws still execute pre-raster shader work. */
+         v->height >= -max_viewport_height &&
+         v->height <= max_viewport_height &&
+         v->x >= limits->viewportBoundsRange[0] &&
+         v->x <= limits->viewportBoundsRange[1] &&
+         v->x + v->width >= limits->viewportBoundsRange[0] &&
+         v->x + v->width <= limits->viewportBoundsRange[1] &&
+         v->y >= limits->viewportBoundsRange[0] &&
+         v->y <= limits->viewportBoundsRange[1] &&
+         v->y + v->height >= limits->viewportBoundsRange[0] &&
+         v->y + v->height <= limits->viewportBoundsRange[1] &&
+         v->minDepth >= 0 && v->minDepth <= 1 &&
+         v->maxDepth >= 0 && v->maxDepth <= 1;
+   }
+   return bounded;
 }
 
 static ATTRIBUTE_COLD ATTRIBUTE_NOINLINE void
@@ -27905,37 +27984,11 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
          !gfx->descriptors.root.draw.force_never_in_shader;
 
       bool bounded_viewport = true;
-      bool bounded_depth_range = true;
       if (!discard &&
           !(cs->m5_ppp_emitted_valid && !cs->m5_ppp_emitted.rasterizer_discard &&
             !IS_DIRTY(VP_VIEWPORTS) && !IS_DIRTY(VP_VIEWPORT_COUNT) &&
             !IS_DIRTY(VP_SCISSOR_COUNT))) {
-         const struct vk_properties *limits = &dev->vk.physical->properties;
-         const float max_viewport_height = limits->maxViewportDimensions[1];
-         /* HAL300 publishes full float32 viewport transforms. Validate against
-          * the device's API domain rather than the render target dimensions. */
-         bounded_viewport = dyn->vp.viewport_count > 0 &&
-            dyn->vp.viewport_count <= limits->maxViewports &&
-            dyn->vp.scissor_count == dyn->vp.viewport_count;
-         for (unsigned i = 0; bounded_viewport && i < dyn->vp.viewport_count; ++i) {
-            const VkViewport *v = &dyn->vp.viewports[i];
-            bounded_viewport &=
-               v->width > 0 && v->width <= limits->maxViewportDimensions[0] &&
-               /* Vulkan 1.1 permits zero height. Keep the degenerate transform:
-                * resize-time Zink draws still execute pre-raster shader work. */
-               v->height >= -max_viewport_height &&
-               v->height <= max_viewport_height &&
-               v->x >= limits->viewportBoundsRange[0] &&
-               v->x <= limits->viewportBoundsRange[1] &&
-               v->x + v->width >= limits->viewportBoundsRange[0] &&
-               v->x + v->width <= limits->viewportBoundsRange[1] &&
-               v->y >= limits->viewportBoundsRange[0] &&
-               v->y <= limits->viewportBoundsRange[1] &&
-               v->y + v->height >= limits->viewportBoundsRange[0] &&
-               v->y + v->height <= limits->viewportBoundsRange[1];
-            bounded_depth_range &= v->minDepth >= 0 && v->minDepth <= 1 &&
-                                   v->maxDepth >= 0 && v->maxDepth <= 1;
-         }
+         bounded_viewport = hk_m5_viewports_bounded(dev, dyn);
       }
 
       if (unlikely(!hw_vs || !fs || !linked ||
@@ -27962,7 +28015,7 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
              (!has_zs_attachment || plain_ms_zs))) ||
           fragment_pass > AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH ||
           (!discard && (hk_draw_needs_depth_bounds_test(render, dyn) ||
-          !bounded_viewport || !bounded_depth_range)))) {
+          !bounded_viewport)))) {
          hk_m5_ppp_profile_error(cmd, hw_vs, fs, linked, vertex_layout, psiz,
                                  bounded_viewport, color_varying, depth_format);
          return;
@@ -32070,6 +32123,10 @@ hk_dyn_only_m5_direct_fast_dirty(const struct vk_dynamic_graphics_state *dyn)
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_RS_DEPTH_BIAS_ENABLE);
       if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS))
          w &= ~BITSET_BIT(MESA_VK_DYNAMIC_CB_BLEND_CONSTANTS);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_VIEWPORTS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      if (i == BITSET_BITWORD(MESA_VK_DYNAMIC_VP_SCISSORS))
+         w &= ~BITSET_BIT(MESA_VK_DYNAMIC_VP_SCISSORS);
       if (w)
          return false;
    }
@@ -38304,7 +38361,7 @@ hk_agx3_fast_fs_program(const struct hk_cs *cs,
 static void
 hk_agx3_fast_restore_fs_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                                 const struct hk_agx3_direct_draw_fast *fast,
-                                uint64_t program)
+                                uint64_t program, const uint8_t *m5_vdm)
 {
    if (fast->is_native_agx3) {
       cs->g17p_bind_tail.fs_program = program;
@@ -38314,6 +38371,8 @@ hk_agx3_fast_restore_fs_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          program);
       assert(ok && "the record held this program before");
       cs->m5_ppp_emitted.fragment_program = program;
+      memcpy(cs->m5_ppp_emitted_vdm[AGX_PPP_HAL300_PROGRAM_RECORD], m5_vdm,
+             AGX_PPP_STATE_LENGTH);
    }
 }
 
@@ -39862,7 +39921,13 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
     * changes, so that a decline below only has this record to take back. */
    uint8_t *out = *out_p;
    const uint64_t prev_fs_program = hk_agx3_fast_fs_program(cs, fast);
+   uint8_t prev_m5_fs_vdm[AGX_PPP_STATE_LENGTH] = {0};
    if (unlikely(fs_reads_dirty)) {
+      /* Only HAL300 keeps these words, the others never write them. */
+      if (!fast->is_native_agx3)
+         memcpy(prev_m5_fs_vdm,
+                cs->m5_ppp_emitted_vdm[AGX_PPP_HAL300_PROGRAM_RECORD],
+                sizeof(prev_m5_fs_vdm));
       const enum hk_agx3_bypass_result fs_res =
          hk_agx3_fast_direct_draw_bypass_fs(cmd, cs, fast, dirty_mask,
                                             prev_fs_program, &out);
@@ -40320,7 +40385,8 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
 decline:
    if (hk_agx3_fast_fs_program(cs, fast) != prev_fs_program)
-      hk_agx3_fast_restore_fs_program(cmd, cs, fast, prev_fs_program);
+      hk_agx3_fast_restore_fs_program(cmd, cs, fast, prev_fs_program,
+                                      prev_m5_fs_vdm);
    return declined;
 }
 
@@ -40575,6 +40641,7 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
    bool note_depth_use = false;
    bool commit_dbias_is_int = false;
    bool dbias_is_int_val = false;
+   bool m5_vp_changed = false;
    bool m5_ppp_changed = false;
    struct agx_ppp_hal300_graphics_fields m5_ppp_fields = {0};
    if (unlikely(dyn_moved || blend_dirty_allowed)) {
@@ -40721,6 +40788,19 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
                     sizeof(dyn->cb.blend_constants)) != 0)
             return false;
 
+         const bool viewports_dirty =
+            dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+         if (viewports_dirty && unlikely(!hk_m5_viewports_bounded(dev, dyn) ||
+                                         !hk_viewports_keep_root(cmd)))
+            return false;
+         m5_vp_changed =
+            viewports_dirty ||
+            (dyn_moved && BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS));
+         /* With rasterizer discard the app may leave the viewports out or
+          * invalid, and hk_flush_ppp_state() did not check them. */
+         if (m5_vp_changed && unlikely(cs->m5_ppp_emitted.rasterizer_discard))
+            return false;
+
          if (indexed && dyn_moved &&
              (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_ENABLE) ||
               BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX))) {
@@ -40795,9 +40875,11 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
    static_assert(AGX_VDM_PPP_STATE_CORE_LENGTH >= AGX_PPP_STATE_LENGTH,
                  "PPP record emission size bound");
+   /* A new viewport or scissor adds two records (hk_emit_hal300_vp_state()). */
    const size_t m5_ppp_bytes =
-      unlikely(m5_ppp_changed)
-         ? AGX_PPP_HAL300_GRAPHICS_RECORDS * AGX_VDM_PPP_STATE_CORE_LENGTH
+      unlikely(m5_vp_changed || m5_ppp_changed)
+         ? (AGX_PPP_HAL300_GRAPHICS_RECORDS + (m5_vp_changed ? 2 : 0)) *
+              AGX_VDM_PPP_STATE_CORE_LENGTH
          : 0;
    size_t extra_vdm_bytes = m5_ppp_bytes;
    if (unlikely(desc_rebind_allowed || any_bypass)) {
@@ -40993,6 +41075,9 @@ hk_agx3_fast_direct_draw_begin_slow(struct hk_cmd_buffer *cmd, bool indexed,
       }
    }
 
+   if (unlikely(m5_vp_changed) &&
+       unlikely(!hk_m5_emit_vp_state(cmd, cs, &out, !m5_ppp_changed)))
+      return false;
    if (unlikely(m5_ppp_changed)) {
       m5_ppp_fields.fragment_program = cs->m5_ppp_emitted.fragment_program;
       if (unlikely(!hk_m5_emit_ppp_fields(cmd, cs, &out, &m5_ppp_fields)))

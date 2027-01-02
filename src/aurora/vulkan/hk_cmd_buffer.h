@@ -5455,6 +5455,9 @@ struct hk_cs {
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
    struct agx_ppp_hal300_graphics_fields m5_ppp_emitted;
    struct agx_ppp_hal300_graphics_core m5_ppp_emitted_state;
+   /* The stream words that select those records. */
+   uint8_t m5_ppp_emitted_vdm[AGX_PPP_HAL300_GRAPHICS_RECORDS]
+                             [AGX_PPP_STATE_LENGTH];
 
    /* The last render resource key or full mesh record, guarded by
     * m5_render_resources_last_size above. */

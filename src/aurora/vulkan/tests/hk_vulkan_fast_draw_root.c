@@ -22,7 +22,8 @@
  * The other half checks that the cached path is taken: a command buffer that
  * does nothing but draw with new push constants must not go through
  * hk_draw_impl() for each of them, nor upload the root for each unless the
- * fragment shader reads push constants by index.
+ * fragment shader reads push constants by index. The same goes for draws that
+ * also change the scissor or the viewport.
  *
  * usage: hk-vulkan-fast-draw-root [first seed] [seeds]
  */
@@ -473,10 +474,10 @@ stream_vs_program(const struct hk_cs *cs)
    return ((uint64_t)((w[2] >> 22) & 0x3ff) << 38) | ((uint64_t)w[3] << 6);
 }
 
-/* Whether the record of a PPP state update at `at` holds the program. */
-static bool
-record_sets_fs(const struct hk_cmd_buffer *cmd, const uint8_t *at,
-               uint64_t program)
+/* The record of a PPP state update at `at`, or NULL if there is none. */
+static const uint8_t *
+find_record(const struct hk_cmd_buffer *cmd, const uint8_t *at,
+            unsigned *num_words)
 {
    uint32_t w[2];
    memcpy(w, at, sizeof(w));
@@ -500,6 +501,19 @@ record_sets_fs(const struct hk_cmd_buffer *cmd, const uint8_t *at,
    if (!record)
       record = host(cmd, pointer + AGX_M5_DRIVER_BASE);
    if (!record || !words || words > 128)
+      return NULL;
+   *num_words = words;
+   return record;
+}
+
+/* Whether the record of a PPP state update at `at` holds the program. */
+static bool
+record_sets_fs(const struct hk_cmd_buffer *cmd, const uint8_t *at,
+               uint64_t program)
+{
+   unsigned words;
+   const uint8_t *record = find_record(cmd, at, &words);
+   if (!record)
       return false;
 
    /* The address is in 64-byte units. */
@@ -524,6 +538,31 @@ stream_sets_fs(const struct hk_cmd_buffer *cmd, const uint8_t *from,
          return true;
    }
    return false;
+}
+
+/* The program in the last HAL300 program record that the words recorded since
+ * `from` select, or 0 if they select none. */
+static uint64_t
+stream_last_m5_fs(const struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
+                  const uint8_t *from, const uint8_t *to)
+{
+   const struct agx_ppp_hal300_graphics_core *core = &cs->m5_ppp_emitted_state;
+   const uint8_t *like =
+      core->bytes + core->offsets[AGX_PPP_HAL300_PROGRAM_RECORD];
+   const unsigned length = core->lengths[AGX_PPP_HAL300_PROGRAM_RECORD];
+   uint64_t last = 0;
+   for (const uint8_t *p = from; p + 8 <= to; p += 4) {
+      unsigned words;
+      const uint8_t *record = find_record(cmd, p, &words);
+      /* The first word says which state the record holds. */
+      if (record && 4 * words == length && !memcmp(record, like, 4)) {
+         uint32_t w[2];
+         memcpy(w, record + AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET,
+                sizeof(w));
+         last = ((uint64_t)(w[0] >> 22) << 38) | ((uint64_t)w[1] << 6);
+      }
+   }
+   return last;
 }
 
 static void
@@ -615,6 +654,12 @@ draw(struct state *s, bool indexed, bool is_indirect, uint32_t first_instance)
       if (fs_program != s->fs_program &&
           !stream_sets_fs(cmd, before, after, fs_program))
          fail(s, "fragment", "program not in the stream", 0, 0, fs_program);
+      /* With the same program, a draw can still select its record again. */
+      const uint64_t last =
+         native ? 0 : stream_last_m5_fs(cmd, cs, before, after);
+      if (last && last != fs_program)
+         fail(s, "fragment", "another program in the stream", 0, last,
+              fs_program);
    }
    s->cs = cs;
    s->vs_program = vs_program;
@@ -679,6 +724,13 @@ set_viewport(struct state *s, unsigned size)
    vkCmdSetViewport(s->handle, 0, 1, &vp);
 }
 
+static void
+set_scissor(struct state *s, unsigned size)
+{
+   const VkRect2D scissor = {{0, 0}, {size, size}};
+   vkCmdSetScissor(s->handle, 0, 1, &scissor);
+}
+
 /* Bind everything a draw needs, as after vkCmdExecuteCommands(). */
 static void
 bind_all(struct state *s)
@@ -690,8 +742,7 @@ bind_all(struct state *s)
    bind_vertex_buffer(s);
    vkCmdBindIndexBuffer(s->handle, ibo, 0, VK_INDEX_TYPE_UINT16);
    set_viewport(s, SIZE);
-   const VkRect2D scissor = {{0, 0}, {SIZE, SIZE}};
-   vkCmdSetScissor(s->handle, 0, 1, &scissor);
+   set_scissor(s, SIZE);
    vkCmdSetCullMode(s->handle, VK_CULL_MODE_NONE);
    vkCmdSetStencilReference(s->handle, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
    vkCmdSetBlendConstants(s->handle, (const float[4]){0, 0, 0, 0});
@@ -817,7 +868,10 @@ random_draws(struct state *s, unsigned draws)
             break;
          }
          case 18:
-            set_viewport(s, SIZE - rnd(3));
+            if (rnd(2))
+               set_viewport(s, SIZE - rnd(3));
+            else
+               set_scissor(s, SIZE - rnd(3));
             break;
          case 19:
             vkCmdSetCullMode(s->handle, rnd(3));
@@ -1043,10 +1097,11 @@ struct counts {
    uint64_t root_uploads, root_bytes;
 };
 
-/* A command buffer of draws that differ in push constants only, from
- * push constant `first` on. */
+/* A command buffer of draws that differ in push constants, from push constant
+ * `first` on, and in the scissor and viewport if asked for. */
 static struct counts
-count_push_draws(unsigned pipeline, unsigned first, unsigned draws)
+count_push_draws(unsigned pipeline, unsigned first, bool scissor, bool viewport,
+                 unsigned draws)
 {
    VkCommandBuffer cb = alloc_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
    begin_primary(cb);
@@ -1060,6 +1115,10 @@ count_push_draws(unsigned pipeline, unsigned first, unsigned draws)
       if (first <= TABLE_PUSH && TABLE_PUSH < first + 2)
          value[TABLE_PUSH - first] = i % TABLE_SIZE;
       push_range(&s, first, 2, value);
+      if (scissor)
+         set_scissor(&s, 1 + i % SIZE);
+      if (viewport)
+         set_viewport(&s, 1 + i % SIZE);
       draw(&s, true, false, 0);
    }
    vkCmdEndRendering(cb);
@@ -1113,7 +1172,7 @@ test_counts(void)
    static const struct {
       const char *name;
       unsigned pipeline, first;
-      bool uploads_root, cprog_may;
+      bool uploads_root, cprog_may, scissor, viewport;
    } cases[] = {
       {"push constants of the vertex shader", 11, 0, false},
       {"push constants of both shaders, vertex shader's change", 12, 0, false},
@@ -1127,11 +1186,16 @@ test_counts(void)
        .cprog_may = true},
       {"push constant that selects a buffer of the vertex shader", 21, 3,
        .cprog_may = true},
+      {"push constants of both shaders, and the scissor", 12, 6,
+       .scissor = true},
+      {"push constants of both shaders, and the viewport", 12, 6,
+       .viewport = true},
    };
    unsigned failures = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       const struct counts c =
-         count_push_draws(cases[i].pipeline, cases[i].first, draws);
+         count_push_draws(cases[i].pipeline, cases[i].first, cases[i].scissor,
+                          cases[i].viewport, draws);
       const bool uploads_root = cases[i].uploads_root ||
                                 (cases[i].cprog_may && c.cprog_root);
       const bool ok = c.full_draws <= few &&

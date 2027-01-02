@@ -23,6 +23,7 @@
 
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_helpers.h"
+#include "aurora/lib/agx_ppp_hal300_depth_bias_scissor_core.h"
 #include "aurora/lib/agx_ppp_hal300_graphics_core.h"
 #include "aurora/lib/agx_uvs.h"
 #include "aurora/lib/agx_vdm_state_core.h"
@@ -1055,8 +1056,8 @@ test_m5_fast_direct_draw_dyn_state(void)
    CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
    CHECK(fast->restart_enable == false);
 
-   /* 7. Unsupported dynamic state (e.g. VP_VIEWPORTS) declines cleanly. */
-   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+   /* 7. Unsupported dynamic state (e.g. RS_LINE_WIDTH) declines cleanly. */
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_LINE_WIDTH);
    dyn->generation++;
    before = f->cs.current;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
@@ -1110,6 +1111,111 @@ test_m5_fast_direct_draw_dyn_state(void)
    f->cmd.state.m5_g17p_storage_merged = false;
    f->cmd.state.gfx.shaders_use_storage_images = false;
    CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+
+   /* 10. Viewports and scissors stay on the fast path. The stream gets the two
+    *     viewport records and, behind them, the whole graphics core again. */
+   const unsigned vp_bytes = 2 * AGX_PPP_STATE_LENGTH;
+   const unsigned core_bytes =
+      AGX_PPP_HAL300_GRAPHICS_RECORDS * AGX_PPP_STATE_LENGTH;
+   uint8_t core[AGX_PPP_HAL300_GRAPHICS_RECORDS * AGX_PPP_STATE_LENGTH];
+   struct vk_properties *limits = &f->pdev.vk.properties;
+   limits->maxViewports = 16;
+   limits->maxViewportDimensions[0] = limits->maxViewportDimensions[1] = 16384;
+   limits->viewportBoundsRange[0] = -32768.0f;
+   limits->viewportBoundsRange[1] = 32767.0f;
+   gfx->render.cr.width = gfx->render.cr.height = 256;
+   gfx->descriptors.root.fs_depth_clamp[0] = 0.0f;
+   gfx->descriptors.root.fs_depth_clamp[1] = 1.0f;
+   dyn->vp.viewport_count = dyn->vp.scissor_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0, 0, 256, 256, 0, 1};
+   dyn->vp.scissors[0] = (VkRect2D){{32, 48}, {64, 16}};
+
+   /* With a new cull mode, the core is packed again. */
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_SCISSORS);
+   BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dyn->generation++;
+   before = f->cs.current;
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+   CHECK(f->cs.m5_ppp_emitted_valid);
+   CHECK(f->cs.m5_ppp_emitted.cull_mode == VK_CULL_MODE_NONE);
+   const ptrdiff_t vp_draw_bytes = (uint8_t *)f->cs.current - before;
+   CHECK(vp_draw_bytes > vp_bytes + core_bytes);
+   memcpy(core, before + vp_bytes, core_bytes);
+
+   /* Without one, the stream selects the same records again. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const bool viewport = i == 1;
+      if (viewport)
+         dyn->vp.viewports[0] = (VkViewport){16, 32, 128, 64, 0, 1};
+      else
+         dyn->vp.scissors[0] = (VkRect2D){{8, 40}, {100, 20}};
+      BITSET_SET(dyn->dirty, viewport ? MESA_VK_DYNAMIC_VP_VIEWPORTS
+                                      : MESA_VK_DYNAMIC_VP_SCISSORS);
+      dyn->generation++;
+      before = f->cs.current;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+      CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+      CHECK(!vk_dynamic_graphics_state_any_dirty(dyn));
+      CHECK(f->cs.m5_ppp_emitted_valid);
+      CHECK((uint8_t *)f->cs.current - before == vp_draw_bytes);
+      CHECK(memcmp(before + vp_bytes, core, core_bytes) == 0);
+
+      const struct agx_ppp_hal300_scissor_record_fields want = {
+         .min_x = viewport ? 16 : 8,
+         .max_x = 108,
+         .min_y = 40,
+         .max_y = 60,
+         .min_z_raw = fui(0.0f),
+         .max_z_raw = fui(1.0f),
+      };
+      struct agx_ppp_hal300_scissor_record record;
+      CHECK(agx_ppp_hal300_scissor_record_pack(AGX_CHIP_G17S, &want, &record));
+      CHECK(f->cs.scissor.size >= record.length);
+      CHECK(memcmp((uint8_t *)f->cs.scissor.data + f->cs.scissor.size -
+                      record.length, record.bytes, record.length) == 0);
+   }
+
+   /* Viewports that need a new root table, or that the hardware does not take,
+    * are left to the general path. */
+   for (unsigned i = 0; i < 2; ++i) {
+      gfx->descriptors.root.fs_depth_clamp[1] = i == 0 ? 0.5f : 1.0f;
+      dyn->vp.viewports[0].width = i == 0 ? 64 : 0;
+      BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      dyn->generation++;
+      before = f->cs.current;
+      const unsigned scissor_size = f->cs.scissor.size;
+      CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+      CHECK(f->cs.current == before);
+      CHECK(f->cs.scissor.size == scissor_size);
+      CHECK(f->cs.m5_ppp_emitted_valid);
+      CHECK(BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_VP_VIEWPORTS));
+      vk_dynamic_graphics_state_clear_dirty(dyn);
+      fast->dyn_generation = dyn->generation;
+   }
+
+   /* So are all viewports and scissors with rasterizer discard: the last draw
+    * may not have had a valid viewport, and nothing checked it. */
+   f->cs.m5_ppp_emitted.rasterizer_discard = true;
+   for (unsigned i = 0; i < 2; ++i) {
+      dyn->vp.viewports[0].width = i == 0 ? 0 : 64;
+      BITSET_SET(dyn->dirty, i == 0 ? MESA_VK_DYNAMIC_VP_SCISSORS
+                                    : MESA_VK_DYNAMIC_VP_VIEWPORTS);
+      dyn->generation++;
+      before = f->cs.current;
+      const unsigned scissor_size = f->cs.scissor.size;
+      CHECK(!hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+      CHECK(f->cs.current == before);
+      CHECK(f->cs.scissor.size == scissor_size);
+      CHECK(f->cs.m5_ppp_emitted_valid);
+      vk_dynamic_graphics_state_clear_dirty(dyn);
+      fast->dyn_generation = dyn->generation;
+   }
+   /* Draws that change neither stay on the fast path. */
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(&f->cmd, 3, 1, 0, 0, 0));
+   f->cs.m5_ppp_emitted.rasterizer_discard = false;
 
    free(vs_api);
    free(fs_api);
