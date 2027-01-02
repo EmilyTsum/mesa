@@ -33,6 +33,7 @@
 #include "hk_agx3b_meta_copy_core.h"
 #include "hk_image_layout_core.h"
 #include "hk_physical_device.h"
+#include "hk_sparse.h"
 #include "hk_sync.h"
 #include "hk_video.h"
 
@@ -1285,16 +1286,16 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-   /* Multiplane formats are not supported with sparse residency. This has no
-    * known use cases and is forbidden in other APIs.
-    *
-    * Neither is depth/stencil: this is a hardware limitation on G13. Hardware
-    * support is added with G14, but that's not implemented yet. We could
-    * emulate on G13 but it'd be fiddly. Fortunately, vkd3d-proton doesn't need
-    * sparse depth, as RADV has the same limitation!
+   /* Multiplane formats (YCbCr and split depth/stencil) are not supported with
+    * sparse residency. Single-plane depth/stencil formats (D16, D32, S8) use
+    * unmapped unbound pages under soft faults so ZLS reads zero and drops
+    * stores without aliasing the shared scratch page.
     */
    if ((ycbcr_info ||
-        vk_format_is_depth_or_stencil(pImageFormatInfo->format)) &&
+        hk_split_depth_stencil(pImageFormatInfo->format) ||
+        (vk_format_is_depth_or_stencil(pImageFormatInfo->format) &&
+         (!hk_sparse_depth_stencil_supported(&pdev->dev) ||
+          pImageFormatInfo->type != VK_IMAGE_TYPE_2D))) &&
        (pImageFormatInfo->flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT)) {
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
@@ -1654,26 +1655,21 @@ hk_fill_sparse_image_fmt_props(enum pipe_format format, unsigned samples,
                                VkImageAspectFlags aspects, bool sliced_3d)
 {
    /* Apple tile sizes are exactly 16KiB. The Vulkan standard block sizes are
-    * sized to be exactly 64KiB. Fortunately, they correspond directly to the
-    * Apple sizes (except for MSAA 2x), just doubled in each dimensions. Our
-    * sparse binding code gangs together 4 hardware tiles into an API tile. We
-    * just need to derive the correct size here.
+    * sized to be exactly 64KiB (4 hardware tiles). Gang 1x4 hardware tiles for
+    * 2:1 2x/8x MSAA tiles so they match Vulkan's 1:2 standard multisample
+    * block shapes, and 2x2 for all other formats.
     */
    unsigned blocksize_B = util_format_get_blocksize(format) * samples;
    struct ail_tile ail_size = ail_get_max_tile_size(blocksize_B);
+   struct ail_tile gang = hk_sparse_gang_tiles(ail_size, samples);
 
    VkExtent3D granularity = {
-      ail_size.width_el * 2 * util_format_get_blockwidth(format),
-      ail_size.height_el * 2 * util_format_get_blockheight(format),
+      ail_size.width_el * gang.width_el * util_format_get_blockwidth(format),
+      ail_size.height_el * gang.height_el * util_format_get_blockheight(format),
       1,
    };
 
-   /* For 2x MSAA, 8/32/128-bit formats produce a 2:1 (wider-than-tall) tile
-    * while Vulkan's standard 2x MSAA block shapes are 1:2 (taller-than-wide);
-    * 16/64-bit 2x MSAA and all 4x MSAA formats match the standard table.
-    */
-   const bool nonstandard =
-      sliced_3d || (samples == 2 && ail_size.width_el != ail_size.height_el);
+   const bool nonstandard = sliced_3d;
 
    return (VkSparseImageFormatProperties){
       .aspectMask = aspects,
@@ -2004,9 +2000,7 @@ hk_image_init_layout(struct hk_device *dev, struct hk_image *image,
    }
 
    if (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT) {
-      /* Sparse multiplane is not supported. Sparse depth/stencil not supported
-       * on G13 so we're fine there too.
-       */
+      /* Sparse multiplane (YCbCr and split depth/stencil) is not supported. */
       assert(image->plane_count == 1);
    }
 
@@ -2310,7 +2304,8 @@ hk_image_replay_va(struct hk_device *dev, uint64_t size_B, uint64_t fixed_addr)
 }
 
 static VkResult
-hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
+hk_image_plane_alloc_vma(struct hk_device *dev, const struct hk_image *image,
+                         struct hk_image_plane *plane,
                          VkImageCreateFlags create_flags,
                          const struct hk_image_capture *replay, unsigned p)
 {
@@ -2319,6 +2314,7 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       create_flags & VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
    const bool capture_replay =
       create_flags & VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   const bool unmapped_sparse = hk_image_sparse_unmapped(&dev->dev, image);
    assert(sparse_bound || !sparse_resident);
 
    if (sparse_bound) {
@@ -2339,33 +2335,36 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
       }
       plane->addr = plane->va->addr;
 
-      /* Bind scratch pages to discard writes, including from lowered software
-       * texture atomics. Reads will use the hardware texture unit sparse
-       * handling to properly handle residency queries.
-       *
-       * In the future we could optimize this out using the PBE sparse support
-       * but that needs more reverse-engineering.
-       */
-      VkResult result = hk_reserve_sparse_scratch(dev, size);
-      if (result != VK_SUCCESS) {
-         agx_va_free(&dev->dev, plane->va, true);
-         plane->va = NULL;
-         plane->addr = 0;
-         return result;
-      }
       const bool single_va_sparse =
          hk_image_flags_single_va_sparse(dev, create_flags);
-      plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
-      result = single_va_sparse
-                  ? hk_bind_scratch_primary(dev, plane->va, 0, size)
-                  : hk_bind_scratch(dev, plane->va, 0, size);
-      if (result != VK_SUCCESS) {
-         hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
-         plane->sparse_scratch_B = 0;
-         agx_va_free(&dev->dev, plane->va, true);
-         plane->va = NULL;
-         plane->addr = 0;
-         return result;
+
+      if (!unmapped_sparse) {
+         /* Bind scratch pages to discard writes, including from lowered
+          * software texture atomics. Reads will use the hardware texture unit
+          * sparse handling to properly handle residency queries.
+          *
+          * In the future we could optimize this out using the PBE sparse
+          * support but that needs more reverse-engineering.
+          */
+         VkResult result = hk_reserve_sparse_scratch(dev, size);
+         if (result != VK_SUCCESS) {
+            agx_va_free(&dev->dev, plane->va, true);
+            plane->va = NULL;
+            plane->addr = 0;
+            return result;
+         }
+         plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
+         result = single_va_sparse
+                     ? hk_bind_scratch_primary(dev, plane->va, 0, size)
+                     : hk_bind_scratch(dev, plane->va, 0, size);
+         if (result != VK_SUCCESS) {
+            hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
+            plane->sparse_scratch_B = 0;
+            agx_va_free(&dev->dev, plane->va, true);
+            plane->va = NULL;
+            plane->addr = 0;
+            return result;
+         }
       }
       /* Bound memory is reached through this plane's own address as well
        * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the tracking or
@@ -2582,7 +2581,7 @@ hk_image_finish_init(struct hk_device *dev, struct hk_image *image,
       memcpy(&replay, replay_info->opaqueCaptureDescriptorData, sizeof(replay));
 
    for (uint8_t plane = 0; plane < image->plane_count; plane++) {
-      result = hk_image_plane_alloc_vma(dev, &image->planes[plane],
+      result = hk_image_plane_alloc_vma(dev, image, &image->planes[plane],
                                         image->vk.create_flags,
                                         replay_info ? &replay : NULL, plane);
       if (result != VK_SUCCESS)

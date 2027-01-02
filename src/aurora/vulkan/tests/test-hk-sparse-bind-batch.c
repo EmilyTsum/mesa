@@ -1217,6 +1217,193 @@ check_cross_resource_va_monotonic_and_ro_split(void)
    fini_rec_device(&dev);
 }
 
+static void
+check_msaa_1x4_and_depth_unbind(void)
+{
+   struct hk_instance instance;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   struct agx_bo fill = {.uapi_handle = 0xf111};
+   struct agx_bo zero = {.uapi_handle = 0x2e00};
+   init_rec_device(&instance, &pdev, &dev, &fill, &zero);
+
+   struct agx_aurora_v2_state sksm = {
+      .info.sched_tier = DRM_AURORA_TIER_SKSM_HAL200,
+   };
+   dev.dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   dev.dev.aurora_v2 = &sksm;
+
+   struct agx_bo backing_bo = {
+      .dev = &dev.dev,
+      .uapi_handle = 200,
+      .size = 64 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory mem = {.bo = &backing_bo};
+   vk_object_base_init(&dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+
+   /* 1. 2x MSAA 32-bit image: 64x32 hw tiles ganged 1x4 into a 64x128 standard
+    *    block. Binding (64, 0) extent (64, 128) in a 128x128 image must map
+    *    hardware tiles (1,0), (1,1), (1,2), (1,3) to mem_offset + 0/16K/32K/48K. */
+   struct hk_image ms_img;
+   struct agx_va ms_va;
+   struct agx_bo ms_map_bo;
+   uint32_t *ms_sstt = NULL;
+   memset(&ms_img, 0, sizeof(ms_img));
+   vk_object_base_init(&dev.vk, &ms_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   ms_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   ms_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   ms_img.vk.samples = VK_SAMPLE_COUNT_2_BIT;
+   ms_img.plane_count = 1;
+   ms_img.vk.create_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+   ms_img.planes[0].layout = (struct ail_layout){
+      .width_px = 128,
+      .height_px = 128,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 2,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&ms_img.planes[0].layout);
+   ms_va = (struct agx_va){
+      .addr = UINT64_C(0x4000000),
+      .size_B = ms_img.planes[0].layout.size_B,
+   };
+   ms_img.planes[0].va = &ms_va;
+   ms_sstt = calloc(1, ms_img.planes[0].layout.sparse_table_size_B);
+   assert(ms_sstt != NULL);
+   ms_map_bo = (struct agx_bo){
+      .dev = &dev.dev,
+      ._map = ms_sstt,
+      .size = ms_img.planes[0].layout.sparse_table_size_B,
+   };
+   ms_img.planes[0].sparse_map = &ms_map_bo;
+
+   VkSparseImageMemoryBind ms_bind = {
+      .subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0},
+      .offset = {64, 0, 0},
+      .extent = {64, 128, 1},
+      .memory = hk_device_memory_to_handle(&mem),
+      .memoryOffset = 4 * AIL_PAGESIZE,
+   };
+   VkSparseImageMemoryBindInfo ms_info = {
+      .image = hk_image_to_handle(&ms_img),
+      .bindCount = 1,
+      .pBinds = &ms_bind,
+   };
+   struct vk_queue_submit ms_submit = {
+      .image_bind_count = 1,
+      .image_binds = &ms_info,
+   };
+   rec_reset();
+   assert(hk_queue_submit_bind_sparse_memory(&dev, &ms_submit) == VK_SUCCESS);
+   assert(rec.calls == 1);
+   assert(rec.last_count == 4);
+   for (unsigned row = 0; row < 4; ++row) {
+      /* 2 hw tiles per row (width 128 / 64), column 1 -> page (row * 2 + 1). */
+      const uint64_t expected_va = ms_va.addr + (row * 2 + 1) * AIL_PAGESIZE;
+      assert(rec.last_ops[row].addr == expected_va);
+      assert(rec.last_ops[row].range == AIL_PAGESIZE);
+      assert(rec.last_ops[row].handle == backing_bo.uapi_handle);
+      assert(rec.last_ops[row].offset == (4 + row) * AIL_PAGESIZE);
+   }
+   free(ms_sstt);
+   vk_object_base_finish(&ms_img.vk.base);
+
+   /* 2. Sparse D32_SFLOAT depth image on soft-fault drm/aurora SKSM: bind sets
+    *    SSTT enabled, unbind emits DRM_ASAHI_BIND_UNBIND and clears SSTT. */
+   struct hk_image d_img;
+   struct agx_va d_va;
+   struct agx_bo d_map_bo;
+   uint32_t *d_sstt = NULL;
+   memset(&d_img, 0, sizeof(d_img));
+   vk_object_base_init(&dev.vk, &d_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   d_img.vk.format = VK_FORMAT_D32_SFLOAT;
+   d_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   d_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   d_img.plane_count = 1;
+   d_img.vk.create_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+   d_img.planes[0].layout = (struct ail_layout){
+      .width_px = 128,
+      .height_px = 128,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .sparse_residency = true,
+      .tiling = AIL_TILING_GPU,
+      .format = PIPE_FORMAT_Z32_FLOAT,
+   };
+   ail_make_miptree(&d_img.planes[0].layout);
+   d_va = (struct agx_va){
+      .addr = UINT64_C(0x5000000),
+      .size_B = d_img.planes[0].layout.size_B,
+   };
+   d_img.planes[0].va = &d_va;
+   d_sstt = calloc(1, d_img.planes[0].layout.sparse_table_size_B);
+   assert(d_sstt != NULL);
+   d_map_bo = (struct agx_bo){
+      .dev = &dev.dev,
+      ._map = d_sstt,
+      .size = d_img.planes[0].layout.sparse_table_size_B,
+   };
+   d_img.planes[0].sparse_map = &d_map_bo;
+
+   VkSparseImageMemoryBind d_bind = {
+      .subresource = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT, .mipLevel = 0},
+      .offset = {0, 0, 0},
+      .extent = {128, 128, 1},
+      .memory = hk_device_memory_to_handle(&mem),
+      .memoryOffset = 0,
+   };
+   VkSparseImageMemoryBindInfo d_info = {
+      .image = hk_image_to_handle(&d_img),
+      .bindCount = 1,
+      .pBinds = &d_bind,
+   };
+   struct vk_queue_submit d_submit = {
+      .image_bind_count = 1,
+      .image_binds = &d_info,
+   };
+
+   rec_reset();
+   assert(hk_queue_submit_bind_sparse_memory(&dev, &d_submit) == VK_SUCCESS);
+   assert(rec.calls == 1);
+   assert(rec.last_count == 1);
+   assert(rec.last_ops[0].handle == backing_bo.uapi_handle);
+   assert(rec.last_ops[0].range == 4 * AIL_PAGESIZE);
+   for (unsigned p = 0; p < 4; ++p) {
+      const uint64_t idx =
+         ail_page_to_sparse_index_el(&d_img.planes[0].layout, 0, p);
+      agx_unpack(stderr, d_sstt + idx, SPARSE_BLOCK, block);
+      assert(block.enabled);
+   }
+
+   d_bind.memory = VK_NULL_HANDLE;
+   rec_reset();
+   assert(hk_queue_submit_bind_sparse_memory(&dev, &d_submit) == VK_SUCCESS);
+   assert(rec.calls == 1);
+   assert(rec.last_count == 1);
+   assert(rec.last_ops[0].flags == DRM_ASAHI_BIND_UNBIND);
+   assert(rec.last_ops[0].handle == 0);
+   assert(rec.last_ops[0].range == 4 * AIL_PAGESIZE);
+   for (unsigned p = 0; p < 4; ++p) {
+      const uint64_t idx =
+         ail_page_to_sparse_index_el(&d_img.planes[0].layout, 0, p);
+      agx_unpack(stderr, d_sstt + idx, SPARSE_BLOCK, block);
+      assert(!block.enabled);
+   }
+
+   free(d_sstt);
+   vk_object_base_finish(&d_img.vk.base);
+   simple_mtx_destroy(&mem.shader_reach.lock);
+   vk_object_base_finish(&mem.vk.base);
+   fini_rec_device(&dev);
+}
+
 int
 main(void)
 {
@@ -1242,5 +1429,6 @@ main(void)
    check_duplicate_buffer_and_rollback();
    check_abba_lock_order_concurrent();
    check_cross_resource_va_monotonic_and_ro_split();
+   check_msaa_1x4_and_depth_unbind();
    return 0;
 }

@@ -101,14 +101,19 @@ check_queries(struct hk_physical_device *pdev)
                if (count) {
                   assert(page.properties.imageGranularity.depth == 1);
                   const unsigned bpp = vk_format_get_blocksize(formats[f]);
-                  const bool expected_nonstandard =
-                     type == VK_IMAGE_TYPE_3D ||
-                     (sample == 2 && (bpp == 1 || bpp == 4 || bpp == 16));
+                  const bool expected_nonstandard = type == VK_IMAGE_TYPE_3D;
                   assert(
                      !!(page.properties.flags &
                         VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT) ==
                      expected_nonstandard);
                   const VkExtent3D g = page.properties.imageGranularity;
+                  if (type == VK_IMAGE_TYPE_2D && sample == 2) {
+                     const unsigned expected_w =
+                        bpp == 1 ? 128 : (bpp == 2 ? 128 : (bpp == 4 ? 64 : (bpp == 8 ? 64 : 32)));
+                     const unsigned expected_h =
+                        bpp == 1 ? 256 : (bpp == 2 ? 128 : (bpp == 4 ? 128 : (bpp == 8 ? 64 : 64)));
+                     assert(g.width == expected_w && g.height == expected_h);
+                  }
                   assert((g.width / vk_format_get_blockwidth(formats[f])) *
                             (g.height / vk_format_get_blockheight(formats[f])) *
                             bpp * sample ==
@@ -234,6 +239,109 @@ check_queries(struct hk_physical_device *pdev)
    assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &info, &props) ==
           VK_SUCCESS);
    assert(props.imageFormatProperties.sampleCounts == VK_SAMPLE_COUNT_1_BIT);
+
+   /* Single-plane depth/stencil sparse residency requires soft faults +
+    * drm/aurora SKSM; split depth+stencil and 3D remain unsupported. */
+   struct agx_aurora_v2_state sksm = {
+      .info.sched_tier = DRM_AURORA_TIER_SKSM_HAL200,
+   };
+   const uint64_t saved_features = pdev->dev.params.features;
+   struct agx_aurora_v2_state *saved_aurora = pdev->dev.aurora_v2;
+   pdev->dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   pdev->dev.aurora_v2 = &sksm;
+
+   const struct {
+      VkFormat format;
+      VkImageAspectFlags aspect;
+      unsigned w1, h1;
+      unsigned w2, h2;
+      unsigned w4, h4;
+   } ds_cases[] = {
+      {VK_FORMAT_S8_UINT, VK_IMAGE_ASPECT_STENCIL_BIT, 256, 256, 128, 256, 128, 128},
+      {VK_FORMAT_D16_UNORM, VK_IMAGE_ASPECT_DEPTH_BIT, 256, 128, 128, 128, 128, 64},
+      {VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, 128, 128, 64, 128, 64, 64},
+   };
+   for (unsigned d = 0; d < ARRAY_SIZE(ds_cases); ++d) {
+      VkPhysicalDeviceImageFormatInfo2 dinfo = {
+         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+         .format = ds_cases[d].format,
+         .type = VK_IMAGE_TYPE_2D,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         .flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT,
+      };
+      VkImageFormatProperties2 dprops = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      };
+      assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &dinfo,
+                                                        &dprops) == VK_SUCCESS);
+      assert(dprops.imageFormatProperties.sampleCounts ==
+             (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT |
+              VK_SAMPLE_COUNT_4_BIT));
+
+      const unsigned samples[3] = {1, 2, 4};
+      const unsigned ew[3] = {ds_cases[d].w1, ds_cases[d].w2, ds_cases[d].w4};
+      const unsigned eh[3] = {ds_cases[d].h1, ds_cases[d].h2, ds_cases[d].h4};
+      for (unsigned si = 0; si < 3; ++si) {
+         VkPhysicalDeviceSparseImageFormatInfo2 ds_sparse = {
+            .sType =
+               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2,
+            .format = ds_cases[d].format,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .samples = samples[si],
+            .usage = dinfo.usage,
+         };
+         VkSparseImageFormatProperties2 page = {
+            .sType = VK_STRUCTURE_TYPE_SPARSE_IMAGE_FORMAT_PROPERTIES_2,
+         };
+         count = 1;
+         hk_GetPhysicalDeviceSparseImageFormatProperties2(handle, &ds_sparse,
+                                                          &count, &page);
+         assert(count == 1);
+         assert(page.properties.aspectMask == ds_cases[d].aspect);
+         assert(page.properties.flags ==
+                VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT);
+         assert(page.properties.imageGranularity.width == ew[si]);
+         assert(page.properties.imageGranularity.height == eh[si]);
+         assert(page.properties.imageGranularity.depth == 1);
+      }
+
+      /* 3D depth/stencil sparse residency stays rejected. */
+      dinfo.type = VK_IMAGE_TYPE_3D;
+      assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &dinfo,
+                                                        &dprops) ==
+             VK_ERROR_FORMAT_NOT_SUPPORTED);
+   }
+
+   /* Split depth+stencil remains rejected for sparse residency. */
+   VkPhysicalDeviceImageFormatInfo2 split_ds = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_SAMPLED_BIT,
+      .flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+               VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT,
+   };
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &split_ds,
+                                                     &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   /* Classic tier (non-SKSM) keeps sparse depth/stencil disabled. */
+   sksm.info.sched_tier = DRM_AURORA_TIER_CLASSIC;
+   split_ds.format = VK_FORMAT_D32_SFLOAT;
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(handle, &split_ds,
+                                                     &props) ==
+          VK_ERROR_FORMAT_NOT_SUPPORTED);
+
+   pdev->dev.params.features = saved_features;
+   pdev->dev.aurora_v2 = saved_aurora;
 }
 
 static void
@@ -385,17 +493,13 @@ check_tiles_and_tails(enum agx_chip chip)
                                               &count, &req);
          assert(count == 1);
          const VkSparseImageMemoryRequirements *r = &req.memoryRequirements;
-         const bool expected_nonstandard =
-            samples == 2 && (bpp == 1 || bpp == 4 || bpp == 16);
+         const struct ail_tile gang = hk_sparse_gang_tiles(tile, samples);
          assert(r->formatProperties.flags ==
-                (VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT |
-                 (expected_nonstandard
-                     ? VK_SPARSE_IMAGE_FORMAT_NONSTANDARD_BLOCK_SIZE_BIT
-                     : 0)));
+                VK_SPARSE_IMAGE_FORMAT_SINGLE_MIPTAIL_BIT);
          assert(r->formatProperties.imageGranularity.width ==
-                tile.width_el * 2);
+                tile.width_el * gang.width_el);
          assert(r->formatProperties.imageGranularity.height ==
-                tile.height_el * 2);
+                tile.height_el * gang.height_el);
          assert(r->formatProperties.imageGranularity.depth == 1);
          assert(r->imageMipTailFirstLod == 1);
          assert(r->imageMipTailSize == 0);
@@ -429,6 +533,8 @@ main(void)
       assert(pdev->vk.properties.image2DViewOf3DSparse);
       pdev->vk.properties.maxImageDimension3D = 2048;
       pdev->vk.properties.framebufferColorSampleCounts = 1 | 2 | 4;
+      pdev->vk.properties.framebufferDepthSampleCounts = 1 | 2 | 4;
+      pdev->vk.properties.framebufferStencilSampleCounts = 1 | 2 | 4;
       pdev->vk.properties.storageImageSampleCounts = 1;
       check_queries(pdev);
       check_tiles_and_tails(chips[i]);

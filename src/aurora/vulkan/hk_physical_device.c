@@ -1652,13 +1652,16 @@ hk_get_device_properties(const struct agx_device *dev,
       .sparseResidencyAlignedMipSize = false,
       .sparseResidencyStandard2DBlockShape = true,
 
-      /* We can implement the standard block size for MSAA 4x but maybe not MSAA
-       * 2x?
+      /* Standard 64 KiB MSAA blocks are 2x2 hardware tiles for 4x MSAA and
+       * 16/64-bit 2x MSAA, and 1x4 hardware tiles for 8/32/128-bit 2x MSAA.
        */
-      .sparseResidencyStandard2DMultisampleBlockShape = false,
+      .sparseResidencyStandard2DMultisampleBlockShape = true,
 
-      /* As far as I can tell, there is no way to implement this on G13. This
-       * is a shame because D3D12 requires it for FL12.2.
+      /* Apple GPUs store 3D images as arrays of 2D slices with 16 KiB 2D
+       * hardware tiles (e.g. 64x64x1 at 32-bit, 128x128x1 at 8-bit). Vulkan's
+       * standard 3D block shapes (32x32x16 at 32-bit, 64x32x32 at 8-bit) are
+       * smaller in X/Y than one 16 KiB page, so adjacent 3D blocks share a
+       * page and SSTT entry and cannot be bound independently.
        */
       .sparseResidencyStandard3DBlockShape = false,
 
