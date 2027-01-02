@@ -825,3 +825,44 @@ TEST(BitfieldU2F, NoOpAndHighShiftLazyRangeTable)
       ralloc_free(b.shader);
    }
 }
+
+TEST(BitfieldU2F, Agx2FoldU16LayerCompiles)
+{
+   /* Verify AGX2 (G13G/G14G) runs agx_nir_fold_u16_layer on user compute
+    * shaders during full compilation. */
+   const enum agx_chip chips[] = { AGX_CHIP_G13G, AGX_CHIP_G14G };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
+      SCOPED_TRACE(chips[ci]);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx2_fold_u16_layer");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      nir_def *x = agx_test_load_preamble(&b, 2, 32, 0);
+      nir_def *out = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *idx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *zero = nir_imm_float(&b, 0.0f);
+      nir_def *inner =
+         nir_bcsel(&b, nir_flt(&b, nir_channel(&b, x, 0), zero),
+                   nir_imm_float(&b, 3.0f), nir_imm_float(&b, 5.0f));
+      nir_def *face =
+         nir_bcsel(&b, nir_flt(&b, nir_channel(&b, x, 1), zero),
+                   nir_imm_float(&b, 1.0f), inner);
+      nir_def *layer = nir_f2u32(&b, face);
+      nir_store_agx(&b, layer, out, idx, .format = PIPE_FORMAT_R32_UINT);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chips[ci]);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.stats.spills, 0u);
+      EXPECT_EQ(count(b.shader, nir_op_f2u32), 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

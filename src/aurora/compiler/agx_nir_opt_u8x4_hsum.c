@@ -410,7 +410,7 @@ flush_pair_sum_to_acc(nir_builder *b, nir_def *acc, nir_def *pair_sum,
  * and adding to the 16/32-bit accumulator. Exact modulo 2^B for all inputs.
  */
 bool
-agx_nir_opt_u8x4_hsum(nir_shader *shader)
+agx_nir_opt_u8x4_hsum_ex(nir_shader *shader, bool allow_packed_loads)
 {
    bool progress = false;
 
@@ -501,6 +501,8 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
                if (e->chan_mask != 0xf || e->count != 4)
                   continue;
                if (e->kind == U8X4_SRC_PACKED_LOAD) {
+                  if (!allow_packed_loads)
+                     continue;
                   unsigned total_uses = 0;
                   nir_foreach_use(u, e->src.def)
                      total_uses++;
@@ -624,4 +626,10 @@ agx_nir_opt_u8x4_hsum(nir_shader *shader)
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_u8x4_hsum(nir_shader *shader)
+{
+   return agx_nir_opt_u8x4_hsum_ex(shader, true);
 }
