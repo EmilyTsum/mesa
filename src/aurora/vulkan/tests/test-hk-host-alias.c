@@ -8,6 +8,7 @@
 #include "hk_host_alias.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -156,14 +157,44 @@ test_self(void)
       close(tfd);
    }
 
-   /* /dev/zero private mapping must classify as OTHER. */
+   /* /dev/zero private mapping: pre-7.4 kernels keep /dev/zero as vm_file
+    * (OTHER), while Linux 7.4+ mmap_zero_prepare() marks MAP_PRIVATE
+    * mappings anonymous via vma_desc_set_anonymous() (00:00 0, PRIVATE_ANON).
+    * Verify fd/text/PROCMAP_QUERY parity and that the classification matches
+    * whichever representation the running kernel produces, plus shared
+    * /dev/zero which always classifies as OTHER. */
    int zfd = open("/dev/zero", O_RDONLY | O_CLOEXEC);
    if (zfd >= 0) {
       uint8_t *zmap = mmap(NULL, size, PROT_READ, MAP_PRIVATE, zfd, 0);
       if (zmap != MAP_FAILED) {
+         FILE *maps_file = fopen("/proc/self/maps", "re");
+         assert(maps_file);
+         char *line = NULL;
+         size_t capacity = 0;
+         uintptr_t lo, hi;
+         unsigned major, minor;
+         unsigned long long inode;
+         for (;;) {
+            assert(getline(&line, &capacity, maps_file) >= 0);
+            assert(sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %*s %*s %x:%x %llu",
+                          &lo, &hi, &major, &minor, &inode) == 5);
+            if (lo <= (uintptr_t)zmap && (uintptr_t)zmap < hi)
+               break;
+         }
+         assert(hi >= (uintptr_t)zmap + size);
+         const bool anonymous = major == 0 && minor == 0 && inode == 0;
+         assert(anonymous || strstr(line, "/dev/zero"));
+         free(line);
+         fclose(maps_file);
          assert_fd_parity((uintptr_t)zmap, (uintptr_t)zmap + size,
-                          HK_HOST_MAP_OTHER);
+                          anonymous ? HK_HOST_MAP_PRIVATE_ANON : HK_HOST_MAP_OTHER);
          munmap(zmap, size);
+      }
+      uint8_t *zmap_shr = mmap(NULL, size, PROT_READ, MAP_SHARED, zfd, 0);
+      if (zmap_shr != MAP_FAILED) {
+         assert_fd_parity((uintptr_t)zmap_shr, (uintptr_t)zmap_shr + size,
+                          HK_HOST_MAP_OTHER);
+         munmap(zmap_shr, size);
       }
       close(zfd);
    }
