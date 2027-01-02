@@ -221,6 +221,47 @@ main(void)
    assert(waitpid(pid, &status, 0) == pid);
    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 
+   /* Verify idTechLauncher.exe reports AMD's vendor ID (0x1002) while the game
+    * executable itself keeps Apple's default (0x106b), and an explicit
+    * force_vk_vendor environment override still wins over the driconf rule. */
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE",
+                    "idTechLauncher.exe", 1) == 0);
+      test_memory_types(NULL, NULL, false, 0x1002, 0x1002);
+      test_memory_types("idTechLauncher", NULL, false, 0x1002, 0x1002);
+      _exit(0);
+   }
+   status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE",
+                    "DOOMTheDarkAges.exe", 1) == 0);
+      test_memory_types("DOOMTheDarkAges", NULL, false, 0, 0x106b);
+      _exit(0);
+   }
+   status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   pid = fork();
+   assert(pid >= 0);
+   if (pid == 0) {
+      assert(setenv("MESA_DRICONF_EXECUTABLE_OVERRIDE",
+                    "idTechLauncher.exe", 1) == 0);
+      assert(setenv("force_vk_vendor", "0x106b", 1) == 0);
+      test_memory_types("idTechLauncher", NULL, false, 0x106b, 0x106b);
+      _exit(0);
+   }
+   status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
    /* Verify force_vk_vendor still overrides the default Apple PCI vendor ID,
     * including restoring VK_VENDOR_ID_MESA (0x10005 = 65541). */
    pid = fork();
