@@ -7871,9 +7871,9 @@ agx3_fill_slot_load_order(enum agx_isa_encoding enc, const agx_instr *I,
  * converts byte offsets to scalar-element indices, matching Apple's grounded
  * ldtg/sttg register-index convention. */
 static bool
-agx3_translate_local(enum agx_isa_encoding enc, const agx_instr *I,
-                     bool is_store, uint8_t slot, uint16_t wait_mask,
-                     struct agx3_local_desc *d)
+agx3_translate_local(enum agx_isa_encoding enc, bool emit_agx3d,
+                     const agx_instr *I, bool is_store, uint8_t slot,
+                     uint16_t wait_mask, struct agx3_local_desc *d)
 {
    memset(d, 0, sizeof(*d));
 
@@ -7908,13 +7908,14 @@ agx3_translate_local(enum agx_isa_encoding enc, const agx_instr *I,
    if (base.size != AGX_SIZE_16 || base.memory || base.abs || base.neg)
       return false;
    const unsigned max_imm_base =
-      enc == AGX_ISA_ENCODING_AGX3B ? 32767u : 255u;
+      enc == AGX_ISA_ENCODING_AGX3B ? 32767u : (emit_agx3d ? 2047u : 255u);
    if (base.type == AGX_INDEX_IMMEDIATE && base.value <= max_imm_base) {
-      /* An immediate base is a constant byte offset folded off the address
-       * by agx_nir_opt_shared_byte_offsets_limit(): it travels in the
-       * instruction's immediate byte-offset field (f71, 16-bit on AGX3B's
-       * fixed 14-byte ldtg/sttg form; capped at 255 on AGX3C to stay on the
-       * compact 8/10-byte forms) and the workgroup-relative base stays zero.
+      /* An immediate base is a constant byte offset folded off the address:
+       * it travels in the instruction's immediate byte-offset field (f71,
+       * 16-bit on AGX3B's fixed 14-byte ldtg/sttg form; signed 12-bit
+       * (0..2047) on AGX3D's compact 10-byte form 2; capped at 255 on AGX3C
+       * to stay on the compact 8/10-byte forms) and the workgroup-relative
+       * base stays zero.
        */
       d->base_kind = AGX3_LOCAL_BASE_IMMEDIATE;
       d->byte_offset = base.value;
@@ -25106,7 +25107,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             struct agx3_local_desc d;
             uint8_t bytes[AGX3_LOCAL_TPS_MAX_LENGTH];
             uint8_t len = 0;
-            if (!agx3_translate_local(enc, I, is_store, slot, wait, &d))
+            if (!agx3_translate_local(enc, ctx->key->dev.emit_agx3d, I,
+                                      is_store, slot, wait, &d))
                AGX3_REFUSE_WHY(I, "local: translate declined (operand shape)");
             const bool ok =
                is_store ? agx3_local_encode_store(enc, &d, bytes, &len)
