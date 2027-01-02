@@ -41,13 +41,21 @@ agx_resource_buffer_bytes(const struct agx_resource *rsrc)
    if (!va_addr || va_addr >= AGX_UNIFORMS_VA_LIMIT)
       return 0;
 
-   uint64_t limit_B = MIN2((uint64_t)rsrc->layout.size_B, rsrc->bo->va->size_B);
-   limit_B = MIN2(limit_B, (uint64_t)rsrc->bo->size);
-   limit_B = MIN2(limit_B, AGX_UNIFORMS_VA_LIMIT - va_addr);
-   if (limit_B <= rsrc->layout.level_offsets_B[0])
+   uint64_t base_off = 0;
+   if (__builtin_add_overflow(rsrc->bo_offset, rsrc->layout.level_offsets_B[0],
+                              &base_off))
       return 0;
 
-   return limit_B - rsrc->layout.level_offsets_B[0];
+   uint64_t bo_limit = MIN2((uint64_t)rsrc->bo->size, rsrc->bo->va->size_B);
+   bo_limit = MIN2(bo_limit, AGX_UNIFORMS_VA_LIMIT - va_addr);
+   if (bo_limit <= base_off)
+      return 0;
+
+   const uint64_t layout_bytes =
+      rsrc->layout.size_B > rsrc->layout.level_offsets_B[0]
+         ? rsrc->layout.size_B - rsrc->layout.level_offsets_B[0]
+         : 0;
+   return MIN2(layout_bytes, bo_limit - base_off);
 }
 
 static uint32_t

@@ -132,9 +132,11 @@ agx_resource_debug(struct agx_resource *res, const char *msg)
       (long long)res->layout.linear_stride_B,
       (long long)res->layout.layer_stride_B,
       (long long)res->layout.compression_layer_stride_B,
-      (long long)res->bo->va->addr, (long long)res->layout.size_B,
+      (long long)(res->bo->va->addr + res->bo_offset),
+      (long long)res->layout.size_B,
       res->layout.metadata_offset_B
-         ? ((long long)res->bo->va->addr + res->layout.metadata_offset_B)
+         ? ((long long)(res->bo->va->addr + res->bo_offset) +
+            res->layout.metadata_offset_B)
          : 0,
       (long long)res->layout.metadata_offset_B, res->bo->label,
       res->bo->flags & AGX_BO_SHARED ? "SH " : "",
@@ -144,6 +146,21 @@ agx_resource_debug(struct agx_resource *res, const char *msg)
       res->bo->flags & AGX_BO_SHAREABLE ? "SA " : "",
       res->bo->flags & AGX_BO_READONLY ? "RO " : "", res->bo->prime_fd, ino,
       res->base.b.bind, res->bo->handle, res->bo->uapi_handle, res);
+}
+
+static void
+agx_resource_set_stencil(struct pipe_resource *prsrc,
+                         struct pipe_resource *stencil)
+{
+   struct agx_resource *rsrc = agx_resource(prsrc);
+   rsrc->separate_stencil = agx_resource(stencil);
+   agx_resource_bump_desc_generation(rsrc);
+}
+
+static struct pipe_resource *
+agx_resource_get_stencil(struct pipe_resource *prsrc)
+{
+   return (struct pipe_resource *)agx_resource(prsrc)->separate_stencil;
 }
 
 static void
@@ -590,7 +607,7 @@ agx_resource_get_handle(struct pipe_screen *pscreen, struct pipe_context *ctx,
 
    handle->stride = ail_get_wsi_stride_B(&rsrc->layout, 0);
    handle->size = rsrc->layout.size_B;
-   handle->offset = rsrc->layout.level_offsets_B[0];
+   handle->offset = rsrc->bo_offset + rsrc->layout.level_offsets_B[0];
    handle->format = rsrc->layout.format;
    handle->modifier = rsrc->modifier;
 
@@ -632,8 +649,9 @@ agx_resource_get_param(struct pipe_screen *pscreen, struct pipe_context *pctx,
                   : ail_get_wsi_stride_B(&rsrc->layout, level);
       return true;
    case PIPE_RESOURCE_PARAM_OFFSET:
-      *value = rsrc->interchange.enabled ? rsrc->interchange.src_offset_B
-                                         : rsrc->layout.level_offsets_B[level];
+      *value = rsrc->interchange.enabled
+                  ? rsrc->interchange.src_offset_B
+                  : rsrc->bo_offset + rsrc->layout.level_offsets_B[level];
       return true;
    case PIPE_RESOURCE_PARAM_MODIFIER:
       *value = rsrc->modifier;
@@ -1254,9 +1272,11 @@ agx_init_gen9_compressed_metadata(const struct agx_device *dev,
 }
 
 static struct pipe_resource *
-agx_resource_create_with_modifiers(struct pipe_screen *screen,
-                                   const struct pipe_resource *templ,
-                                   const uint64_t *modifiers, int count)
+agx_resource_create_with_modifiers_opt_bo(struct pipe_screen *screen,
+                                          const struct pipe_resource *templ,
+                                          const uint64_t *modifiers, int count,
+                                          struct agx_bo *bo_attach,
+                                          uint64_t offset)
 {
    struct agx_device *dev = agx_device(screen);
    struct agx_resource *nresource;
@@ -1271,6 +1291,8 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    nresource->base.b = *templ;
    nresource->base.b.screen = screen;
+   if (bo_attach)
+      nresource->base.b.bind |= PIPE_BIND_SHARED;
 
    if (modifiers) {
       nresource->modifier =
@@ -1281,7 +1303,7 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    /* There may not be a matching modifier, bail if so */
    if (nresource->modifier == DRM_FORMAT_MOD_INVALID) {
-      free(nresource);
+      FREE(nresource);
       return NULL;
    }
 
@@ -1312,6 +1334,16 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    agx_resource_setup(dev, nresource);
 
+   if (bo_attach) {
+      /* Match Borealis Vulkan (hk_image.c) and agx_resource_from_handle():
+       * an imported BO cannot be reallocated uncompressed later, and setting
+       * writeable_image = !compressed ensures matching ail_layout geometry
+       * (including layered/3D textures).
+       */
+      nresource->layout.writeable_image = !nresource->layout.compressed;
+      nresource->bo_offset = offset;
+   }
+
    pipe_reference_init(&nresource->base.b.reference, 1);
 
    ail_make_miptree(&nresource->layout);
@@ -1329,81 +1361,122 @@ agx_resource_create_with_modifiers(struct pipe_screen *screen,
 
    /* Fail Piglit's obnoxious allocations */
    if (nresource->layout.size_B >= (1ull << 32)) {
-      free(nresource);
-      return NULL;
-   }
-
-   /* Guess a label based on the bind */
-   unsigned bind = templ->bind;
-
-   const char *label = (bind & PIPE_BIND_INDEX_BUFFER)     ? "Index buffer"
-                       : (bind & PIPE_BIND_SCANOUT)        ? "Scanout"
-                       : (bind & PIPE_BIND_DISPLAY_TARGET) ? "Display target"
-                       : (bind & PIPE_BIND_SHARED)         ? "Shared resource"
-                       : (bind & PIPE_BIND_RENDER_TARGET)  ? "Render target"
-                       : (bind & PIPE_BIND_DEPTH_STENCIL)
-                          ? "Depth/stencil buffer"
-                       : (bind & PIPE_BIND_SAMPLER_VIEW)    ? "Texture"
-                       : (bind & PIPE_BIND_VERTEX_BUFFER)   ? "Vertex buffer"
-                       : (bind & PIPE_BIND_CONSTANT_BUFFER) ? "Constant buffer"
-                       : (bind & PIPE_BIND_GLOBAL)          ? "Global memory"
-                       : (bind & PIPE_BIND_SHADER_BUFFER)   ? "Shader buffer"
-                       : (bind & PIPE_BIND_SHADER_IMAGE)    ? "Shader image"
-                                                            : "Other resource";
-
-   uint32_t create_flags = 0;
-
-   /* Default to write-combine resources, but use writeback if that is expected
-    * to be beneficial. OpenCL/compute global buffers (PIPE_BIND_GLOBAL) are
-    * routinely read back and mapped by the host (clEnqueueReadBuffer,
-    * clEnqueueMapBuffer), where uncached write-combine reads stall to ~50 MB/s.
-    * Writes to writeback BOs are cleaned and invalidated with
-    * agx_bo_sync_for_device() on transfer unmap/flush to avoid GPU L2 snoop
-    * stalls.
-    */
-   if (nresource->base.b.usage == PIPE_USAGE_STAGING ||
-       (nresource->base.b.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) ||
-       (bind & PIPE_BIND_GLOBAL)) {
-
-      create_flags |= AGX_BO_WRITEBACK;
-   }
-
-   /* Allow disabling write-combine to debug performance issues */
-   if (dev->debug & AGX_DBG_NOWC) {
-      create_flags |= AGX_BO_WRITEBACK;
-   }
-
-   /* Create buffers that might be shared with the SHAREABLE flag */
-   if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
-      create_flags |= AGX_BO_SHAREABLE;
-
-   /* Gen9 uncompressed metadata reads untouched tiles from the body buffer;
-    * zero recycled cached BOs so stale compressed bytes cannot leak through,
-    * while fresh kernel BOs remain zeroed without extra CPU work. */
-   if (agx_needs_gen9_compressed_meta_init(dev, &nresource->layout))
-      create_flags |= AGX_BO_ZERO_ON_REUSE;
-
-   nresource->bo =
-      agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
-
-   if (!nresource->bo) {
       FREE(nresource);
       return NULL;
    }
 
-   agx_init_gen9_compressed_metadata(dev, &nresource->layout, nresource->bo);
+   /* Guess a label based on the bind */
+   unsigned bind = nresource->base.b.bind;
+
+   if (!bo_attach) {
+      const char *label = (bind & PIPE_BIND_INDEX_BUFFER)     ? "Index buffer"
+                          : (bind & PIPE_BIND_SCANOUT)        ? "Scanout"
+                          : (bind & PIPE_BIND_DISPLAY_TARGET) ? "Display target"
+                          : (bind & PIPE_BIND_SHARED)         ? "Shared resource"
+                          : (bind & PIPE_BIND_RENDER_TARGET)  ? "Render target"
+                          : (bind & PIPE_BIND_DEPTH_STENCIL)
+                             ? "Depth/stencil buffer"
+                          : (bind & PIPE_BIND_SAMPLER_VIEW)    ? "Texture"
+                          : (bind & PIPE_BIND_VERTEX_BUFFER)   ? "Vertex buffer"
+                          : (bind & PIPE_BIND_CONSTANT_BUFFER) ? "Constant buffer"
+                          : (bind & PIPE_BIND_GLOBAL)          ? "Global memory"
+                          : (bind & PIPE_BIND_SHADER_BUFFER)   ? "Shader buffer"
+                          : (bind & PIPE_BIND_SHADER_IMAGE)    ? "Shader image"
+                                                               : "Other resource";
+
+      uint32_t create_flags = 0;
+
+      /* Default to write-combine resources, but use writeback if that is expected
+       * to be beneficial. OpenCL/compute global buffers (PIPE_BIND_GLOBAL) are
+       * routinely read back and mapped by the host (clEnqueueReadBuffer,
+       * clEnqueueMapBuffer), where uncached write-combine reads stall to ~50 MB/s.
+       * Writes to writeback BOs are cleaned and invalidated with
+       * agx_bo_sync_for_device() on transfer unmap/flush to avoid GPU L2 snoop
+       * stalls.
+       */
+      if (nresource->base.b.usage == PIPE_USAGE_STAGING ||
+          (nresource->base.b.flags & PIPE_RESOURCE_FLAG_MAP_COHERENT) ||
+          (bind & PIPE_BIND_GLOBAL)) {
+
+         create_flags |= AGX_BO_WRITEBACK;
+      }
+
+      /* Allow disabling write-combine to debug performance issues */
+      if (dev->debug & AGX_DBG_NOWC) {
+         create_flags |= AGX_BO_WRITEBACK;
+      }
+
+      /* Create buffers that might be shared with the SHAREABLE flag */
+      if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
+         create_flags |= AGX_BO_SHAREABLE;
+
+      /* Gen9 uncompressed metadata reads untouched tiles from the body buffer;
+       * zero recycled cached BOs so stale compressed bytes cannot leak through,
+       * while fresh kernel BOs remain zeroed without extra CPU work. */
+      if (agx_needs_gen9_compressed_meta_init(dev, &nresource->layout))
+         create_flags |= AGX_BO_ZERO_ON_REUSE;
+
+      nresource->bo =
+         agx_bo_create(dev, nresource->layout.size_B, 0, create_flags, label);
+
+      if (!nresource->bo) {
+         FREE(nresource);
+         return NULL;
+      }
+
+      agx_init_gen9_compressed_metadata(dev, &nresource->layout, nresource->bo);
+   } else {
+      /* Validate offset alignment and BO bounds before attaching. Never zero
+       * or reinitialize metadata on an imported BO: it may already hold
+       * producer contents.
+       */
+      if (templ->target != PIPE_BUFFER) {
+         const uint64_t align_B =
+            nresource->layout.tiling == AIL_TILING_LINEAR ? 16u : AIL_CACHELINE;
+         if ((offset & (align_B - 1)) != 0) {
+            FREE(nresource);
+            return NULL;
+         }
+      }
+
+      uint64_t end_B = 0;
+      if (!bo_attach->va || (bo_attach->flags & AGX_BO_READONLY) ||
+          __builtin_add_overflow(offset, nresource->layout.size_B, &end_B) ||
+          end_B > bo_attach->size || end_B > bo_attach->va->size_B) {
+         FREE(nresource);
+         return NULL;
+      }
+
+      nresource->bo = bo_attach;
+      agx_bo_reference(nresource->bo);
+   }
 
    threaded_resource_init(&nresource->base.b, false);
-   if (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED))
+   if (bo_attach ||
+       (bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SHARED)))
       nresource->base.is_shared = true;
 
    if (templ->target == PIPE_BUFFER) {
       assert(nresource->layout.tiling == AIL_TILING_LINEAR);
       util_range_init(&nresource->valid_buffer_range);
+      if (bo_attach)
+         agx_valid_buffer_range_set_full(nresource);
    }
 
-   agx_resource_debug(nresource, "New: ");
+   if (bo_attach)
+      BITSET_SET_RANGE(nresource->data_valid, 0, templ->last_level);
+
+   agx_resource_debug(nresource, bo_attach ? "Import (memobj): " : "New: ");
    return &nresource->base.b;
+}
+
+static struct pipe_resource *
+agx_resource_create_with_modifiers(struct pipe_screen *screen,
+                                   const struct pipe_resource *templ,
+                                   const uint64_t *modifiers, int count)
+{
+   return agx_resource_create_with_modifiers_opt_bo(screen, templ, modifiers,
+                                                    count, NULL, 0);
 }
 
 static struct pipe_resource *
@@ -1493,6 +1566,145 @@ agx_resource_destroy(struct pipe_screen *screen, struct pipe_resource *prsrc)
    FREE(rsrc);
 }
 
+static struct pipe_resource *
+agx_resource_from_memobj(struct pipe_screen *pscreen,
+                         const struct pipe_resource *tmpl,
+                         struct pipe_memory_object *pmemobj, uint64_t offset)
+{
+   if (!pmemobj || !tmpl)
+      return NULL;
+
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+   if (!memobj->bo)
+      return NULL;
+
+   /* We shouldn't get a scanout buffer here. */
+   assert(!(tmpl->bind & PIPE_BIND_SCANOUT));
+
+   /* Combined depth+stencil is split by agx_resource_from_memobj_wrapper();
+    * Z24 formats are Gallium-emulated and have no Borealis external layout.
+    */
+   if (util_format_is_depth_and_stencil(tmpl->format) ||
+       tmpl->format == PIPE_FORMAT_Z24X8_UNORM ||
+       tmpl->format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+      return NULL;
+
+   /* Borealis Vulkan (hk_can_compress_create_info()) keeps every
+    * VK_IMAGE_TILING_OPTIMAL shared image uncompressed across all generations,
+    * sharing compressed layouts only through explicit DRM format modifiers.
+    * Always import opaque-fd resources uncompressed so Gallium agrees with
+    * Borealis regardless of usage flags, mutability, or suballocation size.
+    */
+   static const uint64_t modifiers[] = {
+      DRM_FORMAT_MOD_APPLE_GPU_TILED,
+      DRM_FORMAT_MOD_LINEAR,
+   };
+
+   return agx_resource_create_with_modifiers_opt_bo(
+      pscreen, tmpl, modifiers, ARRAY_SIZE(modifiers), memobj->bo, offset);
+}
+
+/* Handle combined depth/stencil with memory objects, splitting into separate
+ * depth and stencil resources matching Borealis Vulkan's plane layout.
+ */
+static struct pipe_resource *
+agx_resource_from_memobj_wrapper(struct pipe_screen *pscreen,
+                                 const struct pipe_resource *templ,
+                                 struct pipe_memory_object *pmemobj,
+                                 uint64_t offset)
+{
+   if (!pmemobj || !templ)
+      return NULL;
+
+   enum pipe_format format = templ->format;
+   if (format == PIPE_FORMAT_Z24X8_UNORM ||
+       format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+      return NULL;
+
+   /* Normal case, no special handling. */
+   if (!util_format_is_depth_and_stencil(format))
+      return agx_resource_from_memobj(pscreen, templ, pmemobj, offset);
+
+   /* Combined depth+stencil: split into separate depth and stencil planes. */
+   struct pipe_resource t = *templ;
+   t.format = util_format_get_depth_only(format);
+   struct pipe_resource *prsc =
+      agx_resource_from_memobj(pscreen, &t, pmemobj, offset);
+   if (!prsc)
+      return NULL;
+
+   /* Restore the external combined format on the parent resource. */
+   prsc->format = format;
+
+   /* Stencil plane follows depth plane aligned to HK_IMAGE_PLANE_ALIGN_B
+    * (AIL_CACHELINE = 128 bytes) for non-sparse external images.
+    */
+   struct agx_resource *rsc = agx_resource(prsc);
+   if (rsc->layout.size_B > UINT64_MAX - (AIL_CACHELINE - 1)) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
+   uint64_t aligned_depth_B = align64(rsc->layout.size_B, AIL_CACHELINE);
+   uint64_t s_offset = 0;
+   if (__builtin_add_overflow(offset, aligned_depth_B, &s_offset)) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
+   t.format = PIPE_FORMAT_S8_UINT;
+   struct pipe_resource *stencil =
+      agx_resource_from_memobj(pscreen, &t, pmemobj, s_offset);
+   if (!stencil) {
+      agx_resource_destroy(pscreen, prsc);
+      return NULL;
+   }
+
+   agx_resource_set_stencil(prsc, stencil);
+   return prsc;
+}
+
+static struct pipe_memory_object *
+agx_memobj_create_from_handle(struct pipe_screen *pscreen,
+                              struct winsys_handle *whandle, bool dedicated)
+{
+   if (!whandle || whandle->type != WINSYS_HANDLE_TYPE_FD ||
+       whandle->modifier != DRM_FORMAT_MOD_INVALID)
+      return NULL;
+
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_memory_object *memobj = CALLOC_STRUCT(agx_memory_object);
+   if (!memobj)
+      return NULL;
+
+   struct agx_bo *bo = agx_bo_import(dev, whandle->handle);
+   if (!bo) {
+      FREE(memobj);
+      return NULL;
+   }
+
+   memobj->b.dedicated = dedicated;
+   memobj->bo = bo;
+
+   return &memobj->b;
+}
+
+static void
+agx_memobj_destroy(struct pipe_screen *pscreen,
+                   struct pipe_memory_object *pmemobj)
+{
+   if (!pmemobj)
+      return;
+
+   struct agx_device *dev = agx_device(pscreen);
+   struct agx_memory_object *memobj = agx_memory_object(pmemobj);
+
+   if (memobj->bo)
+      agx_bo_unreference(dev, memobj->bo);
+
+   FREE(memobj);
+}
+
 void
 agx_batch_track_image(struct agx_batch *batch, mesa_shader_stage stage,
                       const struct pipe_image_view *image, bool needs_pbe)
@@ -1543,8 +1755,10 @@ agx_transfer_flush_region(struct pipe_context *pipe,
    if (!trans->staging.rsrc && (transfer->usage & PIPE_MAP_WRITE) &&
        prsrc->target == PIPE_BUFFER && transfer->box.x >= 0 && box->x >= 0 &&
        box->width > 0) {
-      agx_sync_bo_clamped(agx_resource(prsrc)->bo,
-                          (size_t)transfer->box.x + (size_t)box->x,
+      struct agx_resource *rsrc = agx_resource(prsrc);
+      agx_sync_bo_clamped(rsrc->bo,
+                          rsrc->bo_offset + rsrc->layout.level_offsets_B[0] +
+                             (size_t)transfer->box.x + (size_t)box->x,
                           (size_t)box->width);
    }
 }
@@ -2586,7 +2800,7 @@ agx_transfer_map(struct pipe_context *pctx, struct pipe_resource *resource,
       }
 
       uint64_t offset =
-         rsrc->layout.level_offsets_B[0] +
+         rsrc->bo_offset + rsrc->layout.level_offsets_B[0] +
          ail_get_linear_pixel_B(&rsrc->layout, level, box->x, box->y, box->z);
 
       return ((uint8_t *)agx_bo_map(rsrc->bo)) + offset;
@@ -2646,8 +2860,9 @@ agx_texture_subdata(struct pipe_context *pctx, struct pipe_resource *prsrc,
       const size_t level_size = ail_get_level_size_B(&rsrc->layout, level);
       for (unsigned z = 0; z < box->depth; ++z) {
          agx_sync_bo_clamped(rsrc->bo,
-                             ail_get_layer_level_B(&rsrc->layout,
-                                                   box->z + z, level),
+                             rsrc->bo_offset +
+                                ail_get_layer_level_B(&rsrc->layout,
+                                                      box->z + z, level),
                              level_size);
       }
    }
@@ -2702,9 +2917,10 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
             ail_get_level_size_B(&rsrc->layout, transfer->level);
          for (unsigned z = 0; z < transfer->box.depth; ++z) {
             agx_sync_bo_clamped(rsrc->bo,
-                                ail_get_layer_level_B(&rsrc->layout,
-                                                      transfer->box.z + z,
-                                                      transfer->level),
+                                rsrc->bo_offset +
+                                   ail_get_layer_level_B(&rsrc->layout,
+                                                         transfer->box.z + z,
+                                                         transfer->level),
                                 level_size);
          }
       }
@@ -2712,13 +2928,16 @@ agx_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *transfer)
               !(usage & PIPE_MAP_FLUSH_EXPLICIT)) {
       if (prsrc->target == PIPE_BUFFER) {
          if (transfer->box.x >= 0 && transfer->box.width > 0) {
-            agx_sync_bo_clamped(rsrc->bo, (size_t)transfer->box.x,
+            agx_sync_bo_clamped(rsrc->bo,
+                                rsrc->bo_offset +
+                                   rsrc->layout.level_offsets_B[0] +
+                                   (size_t)transfer->box.x,
                                 (size_t)transfer->box.width);
          }
       } else if (transfer->box.depth > 0 && transfer->box.height > 0 &&
                  transfer->box.width > 0) {
          const uint64_t offset =
-            rsrc->layout.level_offsets_B[0] +
+            rsrc->bo_offset + rsrc->layout.level_offsets_B[0] +
             ail_get_linear_pixel_B(&rsrc->layout, transfer->level,
                                    transfer->box.x, transfer->box.y,
                                    transfer->box.z);
@@ -5351,6 +5570,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->indep_blend_enable = true;
    caps->indep_blend_func = true;
    caps->uma = true;
+   caps->memobj = true;
    caps->texture_float_linear = true;
    caps->texture_half_float_linear = true;
    caps->texture_mirror_clamp_to_edge = true;
@@ -5747,21 +5967,6 @@ agx_destroy_screen(struct pipe_screen *pscreen)
    ralloc_free(screen);
 }
 
-static void
-agx_resource_set_stencil(struct pipe_resource *prsrc,
-                         struct pipe_resource *stencil)
-{
-   struct agx_resource *rsrc = agx_resource(prsrc);
-   rsrc->separate_stencil = agx_resource(stencil);
-   agx_resource_bump_desc_generation(rsrc);
-}
-
-static struct pipe_resource *
-agx_resource_get_stencil(struct pipe_resource *prsrc)
-{
-   return (struct pipe_resource *)agx_resource(prsrc)->separate_stencil;
-}
-
 static enum pipe_format
 agx_resource_get_internal_format(struct pipe_resource *prsrc)
 {
@@ -5933,6 +6138,11 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->is_parallel_shader_compilation_finished =
       agx_is_parallel_shader_compilation_finished;
    screen->get_cl_cts_version = agx_get_cl_cts_version;
+
+   /* GL_EXT_memory_object */
+   screen->memobj_create_from_handle = agx_memobj_create_from_handle;
+   screen->memobj_destroy = agx_memobj_destroy;
+   screen->resource_from_memobj = agx_resource_from_memobj_wrapper;
 
    const enum agx_isa_encoding encoding =
       agx_chip_isa_encoding(agx_screen->dev.chip);

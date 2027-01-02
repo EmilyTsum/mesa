@@ -7665,13 +7665,21 @@ agx_populate_velem_coalesce_keys(const struct agx_context *ctx,
       if (!va_addr || va_addr >= va_limit)
          continue;
 
-      uint64_t limit_B = MIN2((uint64_t)rsrc->layout.size_B, rsrc->bo->va->size_B);
-      limit_B = MIN2(limit_B, (uint64_t)rsrc->bo->size);
-      limit_B = MIN2(limit_B, va_limit - va_addr);
-      if (limit_B <= rsrc->layout.level_offsets_B[0])
+      uint64_t base_off = 0;
+      if (__builtin_add_overflow(rsrc->bo_offset,
+                                 rsrc->layout.level_offsets_B[0], &base_off))
          continue;
 
-      const uint64_t total_B = limit_B - rsrc->layout.level_offsets_B[0];
+      uint64_t bo_limit = MIN2((uint64_t)rsrc->bo->size, rsrc->bo->va->size_B);
+      bo_limit = MIN2(bo_limit, va_limit - va_addr);
+      if (bo_limit <= base_off)
+         continue;
+
+      const uint64_t layout_bytes =
+         rsrc->layout.size_B > rsrc->layout.level_offsets_B[0]
+            ? rsrc->layout.size_B - rsrc->layout.level_offsets_B[0]
+            : 0;
+      const uint64_t total_B = MIN2(layout_bytes, bo_limit - base_off);
       if ((uint64_t)vb->buffer_offset >= total_B)
          continue;
 
@@ -8141,7 +8149,8 @@ agx_fs_inline_uniforms(struct agx_context *ctx,
    /* Upload memory is always CPU-mapped */
    struct agx_resource *rsrc = agx_resource(cb->buffer);
    const uint8_t *map = (const uint8_t *)agx_bo_map(rsrc->bo) +
-                        rsrc->layout.level_offsets_B[0] + cb->buffer_offset;
+                        rsrc->bo_offset + rsrc->layout.level_offsets_B[0] +
+                        cb->buffer_offset;
    uint32_t values[MAX_INLINABLE_UNIFORMS];
    for (unsigned i = 0; i < n; ++i) {
       unsigned offset_B = so->info.inlinable_uniform_dw_offsets[i] * 4;
@@ -19473,7 +19482,7 @@ agx_index_buffer_direct_ptr(struct agx_batch *batch,
           ((base + offset) & 3)) {
          struct agx_resource *rsrc = agx_resource(info->index.resource);
          const uint8_t *cpu = (const uint8_t *)agx_bo_map(rsrc->bo) +
-                              rsrc->layout.level_offsets_B[0];
+                              rsrc->bo_offset + rsrc->layout.level_offsets_B[0];
 
          *extent = ALIGN_POT(max_extent, 4);
          return agx_pool_upload_aligned(&batch->pool, cpu + offset,
