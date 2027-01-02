@@ -1301,10 +1301,10 @@ static_assert(HK_AGX3_GEN1_AABB_RECORD_B == HK_AGX3_AS_SLOT_B,
 static_assert(HK_AGX3_GEN1_IMAGE_ALIGN == 16384, "GEN1 image alignment");
 static_assert(HK_AGX3_GEN1_NODE_GROUP_LANES == 8 * HK_AGX3_NODE_JOBS_PER_GROUP,
               "GEN1 encoder workgroup");
-static_assert(HK_AGX3_REFIT_GRID_BYTES == AGX3_G17P_INDIRECT_GEOMETRY_SIZE &&
-              HK_AGX3_REFIT_GRID_COUNT * HK_AGX3_REFIT_GRID_BYTES == 18 * 24 &&
+static_assert(HK_AGX3_REFIT_GRID_BYTES == sizeof(VkDispatchIndirectCommand) &&
+              HK_AGX3_REFIT_GRID_COUNT * HK_AGX3_REFIT_GRID_BYTES == 18 * 12 &&
               HK_AGX3_REFIT_ENCODE_GROUP_SIZE == HK_AGX3_GEN1_NODE_GROUP_LANES,
-              "GEN1 refit launch geometries, sized in hk_agx3_as_layout.h");
+              "GEN1 refit indirect dispatch arguments, sized in hk_agx3_as_layout.h");
 static_assert(sizeof(struct hk_agx3_refit_state) == 32 &&
               sizeof(struct hk_agx3_refit_state) <= HK_AGX3_GEN1_PLAN_TAIL_B,
               "GEN1 refit state fits the plan state it replaces");
@@ -2884,7 +2884,7 @@ hk_agx3_refit_phase(VkCommandBuffer commandBuffer,
       const uint64_t scratch = state->build_info->scratchData.deviceAddress;
       const uint64_t encode = ALIGN_POT(scratch + state->scratch.header_offset +
                                         sizeof(struct vk_ir_header), UINT64_C(8));
-      hk_cmd_dispatch_indirect_local_addr(
+      hk_cmd_dispatch_indirect_addr(
          commandBuffer,
          hk_agx3_refit_grid_addr(&layout, encode,
                                  phase == HK_AGX3_REFIT_INNER
@@ -3813,7 +3813,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                };
                vk_common_CmdPushConstants(commandBuffer, direct_layout,
                   VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-               hk_cmd_dispatch_indirect_local_addr(
+               hk_cmd_dispatch_indirect_addr(
                   commandBuffer,
                   direct_grid_gpu[m] + (uint64_t)s * HK_AGX3_REFIT_GRID_BYTES);
             }
@@ -3863,7 +3863,7 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
                commandBuffer,
                hk_agx3_refit_direct_leaf_invocations(state->leaf_node_count), 1, 1);
          else
-            hk_cmd_dispatch_indirect_local_addr(
+            hk_cmd_dispatch_indirect_addr(
                commandBuffer,
                hk_agx3_refit_grid_addr(&layout, encode, HK_AGX3_REFIT_GRID_ENCODE));
       }

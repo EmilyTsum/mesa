@@ -1048,10 +1048,8 @@ run_batch_refit(struct context *ctx, struct gen1_as *ases, uint32_t count,
       const uint32_t start = s * group_limit;
       const uint32_t expect_groups =
          expected_total > start ? MIN2(expected_total - start, group_limit) : 0u;
-      assert(g[0] == expect_groups * HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+      assert(g[0] == expect_groups);
       assert(g[1] == 1u && g[2] == 1u);
-      assert(g[3] == HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
-      assert(g[4] == 1u && g[5] == 1u);
       if (expect_groups) {
          const struct hk_agx3_refit_direct_batch_args push = {
             .tasks = va(ctx, tasks),

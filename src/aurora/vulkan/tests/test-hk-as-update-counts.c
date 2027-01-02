@@ -968,11 +968,8 @@ gen1_update(struct context *ctx, const struct input *in, const struct as *src,
       };
       dispatch(ctx, GEN1_REFIT_DIRECT_GRID, &grid_args, sizeof(grid_args), 1);
       submit(ctx);
-      assert(grid[0] % HK_AGX3_REFIT_ENCODE_GROUP_SIZE == 0 &&
-             grid[1] == 1 && grid[2] == 1 &&
-             grid[3] == HK_AGX3_REFIT_ENCODE_GROUP_SIZE &&
-             grid[4] == 1 && grid[5] == 1);
-      const uint32_t exact_groups = grid[0] / HK_AGX3_REFIT_ENCODE_GROUP_SIZE;
+      assert(grid[1] == 1 && grid[2] == 1);
+      const uint32_t exact_groups = grid[0];
       assert(exact_groups >= 1 && exact_groups <= groups);
       assert(*group_end == exact_groups);
       const struct hk_agx3_refit_direct_batch_args args = {

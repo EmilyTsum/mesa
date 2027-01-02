@@ -1019,8 +1019,8 @@ test_gen1_refit_grids(struct context *ctx)
       struct as as = create_gen1_refit(ctx, 2);
       struct hk_agx3_refit_state *refit = reserve(ctx, sizeof(*refit));
       uint32_t *counters = reserve(ctx, 64);
-      uint32_t (*grids)[6] = reserve(ctx, (HK_AGX3_REFIT_GRID_COUNT + 1) * sizeof(*grids));
-      static_assert(sizeof(*grids) == HK_AGX3_REFIT_GRID_BYTES, "six words");
+      uint32_t (*grids)[3] = reserve(ctx, (HK_AGX3_REFIT_GRID_COUNT + 1) * sizeof(*grids));
+      static_assert(sizeof(*grids) == HK_AGX3_REFIT_GRID_BYTES, "three words");
       memset(grids, 0xff, (HK_AGX3_REFIT_GRID_COUNT + 1) * sizeof(*grids));
       memset(counters, 0xff, 64);
       const struct hk_agx3_refit_args prepare = {
@@ -1041,24 +1041,21 @@ test_gen1_refit_grids(struct context *ctx)
             "refit state is wrong");
       check(counters[0] == (level ? UINT32_MAX : 0), "arrival counter is %u", counters[0]);
       for (uint32_t g = 0; g <= HK_AGX3_REFIT_GRID_COUNT; ++g) {
-         uint32_t expect[6];
+         uint32_t expect[3];
          memset(expect, 0xff, sizeof(expect));
          if (indirect && g < HK_AGX3_REFIT_GRID_COUNT) {
             /* One workgroup of leaf jobs; propagation only when the inner job
              * is past the levels, its level's launch only when it is not. */
-            const uint32_t local = g == HK_AGX3_REFIT_GRID_ENCODE
-                                      ? HK_AGX3_REFIT_ENCODE_GROUP_SIZE
-                                      : HK_AGX3_REFIT_GROUP_SIZE;
             const bool launch = g == HK_AGX3_REFIT_GRID_ENCODE      ? true
                                 : g == HK_AGX3_REFIT_GRID_PROPAGATE ? !level
                                 : g == HK_AGX3_REFIT_GRID_LEVEL     ? level
                                                                     : false;
-            const uint32_t grid[6] = {launch ? local : 0, 1, 1, local, 1, 1};
+            const uint32_t grid[3] = {launch ? 1u : 0u, 1, 1};
             memcpy(expect, grid, sizeof(expect));
          }
          check(!memcmp(grids[g], expect, sizeof(expect)),
-               "grid %u is {%u, %u, %u, %u, %u, %u}", g, grids[g][0], grids[g][1],
-               grids[g][2], grids[g][3], grids[g][4], grids[g][5]);
+               "grid %u is {%u, %u, %u}", g, grids[g][0], grids[g][1],
+               grids[g][2]);
       }
    }
 }
@@ -1317,7 +1314,7 @@ test_gen1_refit_invalid_metadata(struct context *ctx)
 
       struct hk_agx3_refit_state *refit = reserve(ctx, sizeof(*refit));
       uint32_t *counters = reserve(ctx, 64);
-      uint32_t (*grids)[6] = reserve(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
+      uint32_t (*grids)[3] = reserve(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
       memset(refit, 0xff, sizeof(*refit));
       memset(counters, 0xa5, 64);
       memset(grids, 0xff, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
