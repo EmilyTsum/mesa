@@ -2725,6 +2725,8 @@ test_select_multilayer_z16_shadow_cascades(void)
     * intervening pre-gfx CDM / empty CBs and intra-CB), plus partial
     * consumption, intervening hazards, per-layer post-consume transitions,
     * non-zero base_array_layer, and 64-plane uint64_t bitmask bounds. */
+   /* The command buffers below are static because together they need more
+    * than the usual 8 MiB of stack. init_cmd() clears them before each use. */
    const enum agx_chip chips[] = {AGX_CHIP_G17S, AGX_CHIP_G17D};
    const uint32_t SW = 4096u, SH = 4096u;
    const VkClearDepthStencilValue ds_one = {.depth = 1.0f, .stencil = 0};
@@ -2755,7 +2757,7 @@ test_select_multilayer_z16_shadow_cascades(void)
        *    cb2..cb5: 4 cascades (with intervening pre_gfx CDM in cb2, cb3) +
        *              post-cascade SHADER_READ_ONLY_OPTIMAL barrier at end of cb5. */
       {
-         struct hk_cmd_buffer cbs[6];
+         static struct hk_cmd_buffer cbs[6];
          for (unsigned i = 0; i < 6; ++i)
             init_cmd(&cbs[i], &dev);
 
@@ -2859,7 +2861,7 @@ test_select_multilayer_z16_shadow_cascades(void)
 
       /* 2. Intra-CB: 4-layer clear + 4 cascades in ONE command buffer. */
       {
-         struct hk_cmd_buffer cb;
+         static struct hk_cmd_buffer cb;
          init_cmd(&cb, &dev);
          struct hk_cs cs_clear, cs_casc[4];
          struct hk_image_view views[4];
@@ -2922,7 +2924,7 @@ test_select_multilayer_z16_shadow_cascades(void)
          NEG_COUNT,
       };
       for (unsigned nc = 0; nc < NEG_COUNT; ++nc) {
-         struct hk_cmd_buffer cbs[5];
+         static struct hk_cmd_buffer cbs[5];
          for (unsigned i = 0; i < 5; ++i)
             init_cmd(&cbs[i], &dev);
 
@@ -3014,7 +3016,7 @@ test_select_multilayer_z16_shadow_cascades(void)
                &p4[i]));
          }
 
-         struct hk_cmd_buffer cbs[5];
+         static struct hk_cmd_buffer cbs[5];
          for (unsigned i = 0; i < 5; ++i)
             init_cmd(&cbs[i], &dev);
          struct hk_cs cs_clear, cs_casc[4];
@@ -3101,9 +3103,9 @@ test_select_multilayer_z16_shadow_cascades(void)
                &p64[l]));
          }
 
-         struct hk_cmd_buffer cb;
+         static struct hk_cmd_buffer cb;
          init_cmd(&cb, &dev);
-         struct hk_cs cs_clear, cs_cons[64];
+         static struct hk_cs cs_clear, cs_cons[64];
          struct hk_image_view views[64];
          union test_dead_clear_storage dc_storage;
 
