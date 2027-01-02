@@ -1106,7 +1106,9 @@ check_pending_z_store_across_buffer_ops(VkCommandPool pool)
       CHECK(end_rendering(cb, &waiting) == 0);
 
       const bool droppable = cmd->state.pending_z_store.cs == cs;
-      const bool expect_drop = droppable && op < OP_ALIAS_QUEUED_COPY;
+      const bool expect_drop =
+         droppable && op < OP_ALIAS_QUEUED_COPY &&
+         (op != OP_QUEUED_COPY_TO_CLEAR || agx_chip_agx3_path(dev->dev.chip));
 
       switch (op) {
       case OP_QUEUED_COPY_TO_PASS:
@@ -1262,7 +1264,9 @@ check_pending_z_store_across_buffer_ops(VkCommandPool pool)
    PROC(FreeMemory)(device, src_mem, NULL);
    destroy_target(&z);
    destroy_target(&color);
-   return dropped_count == OP_ALIAS_QUEUED_COPY;
+   const unsigned expected_drops =
+      OP_ALIAS_QUEUED_COPY - (agx_chip_agx3_path(dev->dev.chip) ? 0u : 1u);
+   return dropped_count == expected_drops;
 }
 
 /* Verify zero-draw MSAA resolve-only render pass folding and per-image WAR
@@ -1602,7 +1606,8 @@ check_msaa_resolve_pass_folding(VkCommandPool pool)
       agx_unpack(NULL, &cs1->cr.zls_control, ZLS_CONTROL, zls);
       const bool folded = cs1->cr.eot.main.usc != store_only_usc;
       const bool z_dropped = !zls.z_store;
-      const bool expect_z_drop = agx_chip_agx3bc_path(chip);
+      const bool expect_z_drop =
+         hk_dev_has_zls_precise(&dev->dev) && hk_sync_image_class(cmd);
       if (expect_z_drop)
          CHECK(z_was_droppable);
       const bool ok = folded == expect_fold &&
@@ -2747,9 +2752,9 @@ main(void)
    context = "no narrow pass resolves in the tile";
    CHECK(narrow);
    context = "no depth store is dropped after such a resolve";
-   CHECK(dropped || !agx_chip_agx3bc_path(dev->dev.chip));
+   CHECK(dropped || !hk_dev_has_zls_precise(&dev->dev));
    context = "pending depth store not dropped across disjoint buffer ops";
-   CHECK(z_store_ops_ok || !agx_chip_agx3bc_path(dev->dev.chip));
+   CHECK(z_store_ops_ok || !hk_dev_has_zls_precise(&dev->dev));
    context = "zero-draw MSAA resolve-only pass did not fold on AGX3";
    CHECK(resolve_pass_folded || !agx_chip_agx3_path(dev->dev.chip));
    context = "no passes are merged";

@@ -1044,60 +1044,102 @@ test_stencil_only_zls_precise(void)
       }
    }
 
-   /* 5. Negative control: AGX2 keeps zls_precise off and retains forced s_store. */
+   /* 5. AGX2 (M1/M2) enables zls_precise: STORE_OP_DONT_CARE drops s_store at
+    * EndRendering, and a split multi-stream pass keeps forced s_store on the
+    * earlier stream while installing zls_control_last (s_load=1, s_store=0) on
+    * the final stream. */
    {
-      struct test_fixture f;
-      fixture_init(&f);
-      f.dev.dev.chip = AGX_CHIP_G13G;
-      const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
-      VkRenderingAttachmentInfo s_att = {
-         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-         .imageView = hk_image_view_to_handle(&s_view),
-         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
-         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      const enum agx_chip agx2_chips[] = {
+         AGX_CHIP_G13G,
+         AGX_CHIP_G13X,
+         AGX_CHIP_G14G,
+         AGX_CHIP_G14X,
       };
-      VkRenderingInfo info = {
-         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-         .flags = VK_RENDERING_RESUMING_BIT,
-         .renderArea = {.extent = {128, 128}},
-         .layerCount = 1,
-         .pStencilAttachment = &s_att,
-      };
-      struct hk_rendering_state *render = &f.cmd.state.gfx.render;
-      if (seed_empty_bg_eot_cache(&f, &info))
-         return 1;
+      for (unsigned c = 0; c < ARRAY_SIZE(agx2_chips); ++c) {
+         struct test_fixture f;
+         fixture_init(&f);
+         f.dev.dev.chip = agx2_chips[c];
+         const VkCommandBuffer cb = hk_cmd_buffer_to_handle(&f.cmd);
+         VkRenderingAttachmentInfo s_att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = hk_image_view_to_handle(&s_view),
+            .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         VkRenderingInfo info = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .flags = VK_RENDERING_RESUMING_BIT,
+            .renderArea = {.extent = {128, 128}},
+            .layerCount = 1,
+            .pStencilAttachment = &s_att,
+         };
+         struct hk_rendering_state *render = &f.cmd.state.gfx.render;
+         if (seed_empty_bg_eot_cache(&f, &info))
+            return 1;
 
-      hk_CmdBeginRendering(cb, &info);
-      CHECK(f.cmd.vk.record_result == VK_SUCCESS);
-      CHECK(!render->zls_precise);
-      CHECK(render->pending_zs_store_mask == 0);
+         hk_CmdBeginRendering(cb, &info);
+         CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+         CHECK(render->zls_precise);
+         CHECK(render->pending_zs_store_mask == 0);
 
-      f.cs.cr.zls_control = render->cr.zls_control;
-      f.cs.uploaded_scissor = 1;
-      f.cs.uploaded_zbias = 1;
-      f.cmd.current_cs.gfx = &f.cs;
-      render->zls_first_cs = &f.cs;
-      render->flags = 0;
-      render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
-      render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
+         f.cs.cr.zls_control = render->cr.zls_control;
+         f.cs.uploaded_scissor = 1;
+         f.cs.uploaded_zbias = 1;
+         f.cmd.current_cs.gfx = &f.cs;
+         render->zls_first_cs = &f.cs;
+         render->flags = 0;
+         render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
 
-      hk_CmdEndRendering2KHR(cb, &end);
-      agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, agx2_zls);
-      CHECK(agx2_zls.s_store);
-      fixture_fini(&f);
+         hk_CmdEndRendering2KHR(cb, &end);
+         agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, agx2_zls);
+         CHECK(!agx2_zls.s_load);
+         CHECK(!agx2_zls.s_store);
+         fixture_fini(&f);
+
+         /* Multi-stream split pass on AGX2: final stream reloads stencil from
+          * the earlier stream and drops the final DONT_CARE store. */
+         fixture_init(&f);
+         f.dev.dev.chip = agx2_chips[c];
+         if (seed_empty_bg_eot_cache(&f, &info))
+            return 1;
+
+         hk_CmdBeginRendering(cb, &info);
+         CHECK(f.cmd.vk.record_result == VK_SUCCESS);
+         CHECK(render->zls_precise);
+
+         struct hk_cs first_cs;
+         memset(&first_cs, 0, sizeof(first_cs));
+         first_cs.cr.zls_control = render->cr.zls_control;
+         f.cs.cr.zls_control = render->cr.zls_control_partial;
+         f.cs.uploaded_scissor = 1;
+         f.cs.uploaded_zbias = 1;
+         f.cmd.current_cs.gfx = &f.cs;
+         render->zls_first_cs = &first_cs;
+         render->flags = 0;
+         render->g17p_zls_touched = VK_IMAGE_ASPECT_STENCIL_BIT;
+         render->g17p_zls_written = VK_IMAGE_ASPECT_STENCIL_BIT;
+
+         hk_CmdEndRendering2KHR(cb, &end);
+         agx_unpack(NULL, &first_cs.cr.zls_control, ZLS_CONTROL, first_zls);
+         agx_unpack(NULL, &f.cs.cr.zls_control, ZLS_CONTROL, last_zls);
+         CHECK(first_zls.s_store);
+         CHECK(last_zls.s_load);
+         CHECK(!last_zls.s_store);
+         fixture_fini(&f);
+      }
    }
 
-   /* 6. G18G and G13G enable per-aspect ZLS elision
-    * (separateDepthStencilAttachmentAccess) while keeping zls_precise off
-    * (agx_chip_agx3bc_path is false) so written/cleared DONT_CARE attachments
-    * retain forced stores for partial renders. Verify per-aspect untouched
-    * elision, read-only store elision, and written forced-store retention
-    * through hk_CmdEndRendering2KHR. */
+   /* 6. G18G without DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE enables
+    * per-aspect ZLS elision (separateDepthStencilAttachmentAccess) while
+    * keeping zls_precise off so written/cleared DONT_CARE attachments retain
+    * forced stores for partial renders. Verify per-aspect untouched elision,
+    * read-only store elision, and written forced-store retention through
+    * hk_CmdEndRendering2KHR. */
    {
       const enum agx_chip non_precise_ds_chips[] = {
          AGX_CHIP_G18G,
-         AGX_CHIP_G13G,
       };
       struct {
          VkImageAspectFlags touched;
