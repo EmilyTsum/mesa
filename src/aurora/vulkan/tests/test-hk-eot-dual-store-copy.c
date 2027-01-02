@@ -1375,6 +1375,9 @@ make_copy_info(struct hk_image *src, struct hk_image *dst, uint32_t w,
 static int
 test_try_fold_image_copy(void)
 {
+   /* Too big for the stack: one copy per block needs more than 8 MiB. */
+   static struct fold_fixture f;
+
    /* Happy path across all 4 chip families. */
    static const enum agx_chip chips[] = {
       AGX_CHIP_G13G,
@@ -1383,7 +1386,6 @@ test_try_fold_image_copy(void)
       AGX_CHIP_G18G,
    };
    for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
-      struct fold_fixture f;
       fold_fixture_init(&f, chips[ci]);
       VkImageCopy2 region;
       VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
@@ -1411,7 +1413,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 1: AGX3 WAR read_img_bloom hits dst. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.cs.sync.read_img_bloom = hk_sync_image_bloom(f.dst.planes[0].addr);
       VkImageCopy2 region;
@@ -1422,7 +1423,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 2: AGX3 WAR read_img_bloom == UINT64_MAX. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17G);
       f.cs.sync.read_img_bloom = UINT64_MAX;
       VkImageCopy2 region;
@@ -1433,7 +1433,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 3: AGX2 gfx_reads_images set (non-attachment dst). */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G13G);
       f.cs.gfx_reads_images = true;
       VkImageCopy2 region;
@@ -1446,7 +1445,6 @@ test_try_fold_image_copy(void)
     * / non-attachment poison on sync.read_img_bloom must not block fusion, while
     * actual attachment reads or view-bloom overflow must still refuse. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       f.cs.sync.read_img_bloom = UINT64_MAX;
@@ -1457,7 +1455,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       f.cs.m5_read_img_view_bloom = hk_sync_image_bloom(f.dst.planes[0].addr);
@@ -1467,7 +1464,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17G);
       f.dst.vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
       f.cs.m5_read_img_view_bloom = UINT64_MAX;
@@ -1479,7 +1475,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 4: shader writes memory / HK_SYNC_GFX_MEM. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.cs.sync.kind |= HK_SYNC_GFX_MEM;
       VkImageCopy2 region;
@@ -1490,7 +1485,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 5: VA alias flag or advanced alias_gen. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.has_va_alias = true;
       VkImageCopy2 region;
@@ -1499,7 +1493,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dev.image_va_alias_gen++;
       VkImageCopy2 region;
@@ -1510,7 +1503,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 6: dst aliases src or depth image. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       VkImageCopy2 region;
       VkCopyImageInfo2 info = make_copy_info(&f.src, &f.src, 256, 256, &region);
@@ -1518,7 +1510,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.z_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
       VkImageCopy2 region;
@@ -1530,7 +1521,6 @@ test_try_fold_image_copy(void)
 
    /* Refusal 7: format, extent, offset, linear, ax03 mismatches. */
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.vk.format = VK_FORMAT_B8G8R8A8_UNORM;
       VkImageCopy2 region;
@@ -1539,7 +1529,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       VkImageCopy2 region;
       VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 128, 256, &region);
@@ -1547,7 +1536,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.ax03 = true;
       VkImageCopy2 region;
@@ -1556,7 +1544,6 @@ test_try_fold_image_copy(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init(&f, AGX_CHIP_G17P);
       f.dst.vk.tiling = VK_IMAGE_TILING_LINEAR;
       VkImageCopy2 region;
@@ -1593,6 +1580,9 @@ bg_eot_shader_main_bytes(const struct agx_bg_eot_shader *shader)
 static int
 test_dual_store_eot_r11g11b10_selector(void)
 {
+   /* Too big for the stack: one copy per block needs more than 8 MiB. */
+   static struct fold_fixture f;
+
    /* Native AGX3 dual-store EOT uses the 120-byte 2-target builtin template
     * (agx3_g17p_dual_raw32_eot) with IMGWBLK selector bytes at offsets
     * 92 + 9 = 101 (PBE0 / src) and 104 + 9 = 113 (PBE1 / dst). */
@@ -1616,7 +1606,6 @@ test_dual_store_eot_r11g11b10_selector(void)
       {AGX_CHIP_G15G, 0x8122},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(own_class_chips); ++i) {
-      struct fold_fixture f;
       fold_fixture_init_format(&f, own_class_chips[i].chip,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32);
       f.dev.dev.params.chip_id = own_class_chips[i].chip_id;
@@ -1695,7 +1684,6 @@ test_dual_store_eot_r11g11b10_selector(void)
       {VK_FORMAT_R16G16B16A16_SFLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 0x15},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(g17p_preserved); ++i) {
-      struct fold_fixture f;
       fold_fixture_init_format(&f, AGX_CHIP_G17P, g17p_preserved[i].vk_fmt);
       f.dev.dev.params.chip_id = 0x6041;
 
@@ -1748,7 +1736,6 @@ test_dual_store_eot_r11g11b10_selector(void)
    /* 3. Contrasting non-folded R11G11B10_FLOAT cases on G17P (t6041):
     *    WAR bloom hit and format mismatch must refuse cleanly. */
    {
-      struct fold_fixture f;
       fold_fixture_init_format(&f, AGX_CHIP_G17P,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32);
       f.dev.dev.params.chip_id = 0x6041;
@@ -1761,7 +1748,6 @@ test_dual_store_eot_r11g11b10_selector(void)
       fold_fixture_fini(&f);
    }
    {
-      struct fold_fixture f;
       fold_fixture_init_format(&f, AGX_CHIP_G17P,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32);
       f.dev.dev.params.chip_id = 0x6041;
@@ -1784,7 +1770,7 @@ test_dual_store_eot_r11g11b10_selector(void)
    };
    for (unsigned ci = 0; ci < ARRAY_SIZE(hal300_chips); ++ci) {
       const enum agx_chip chip = hal300_chips[ci];
-      struct fold_fixture f_r11, f_rgba8, f_r32u;
+      static struct fold_fixture f_r11, f_rgba8, f_r32u;
       uint8_t r11_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
       uint8_t rgba8_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
       uint8_t r32u_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
@@ -1863,7 +1849,6 @@ test_dual_store_eot_r11g11b10_selector(void)
     *    (AGX2 / G13G): preserve raw-word PBE (R32_UINT), unmapped key format
     *    (R11G11B10_FLOAT), and 0x35 selector contract. */
    {
-      struct fold_fixture f;
       fold_fixture_init_format(&f, AGX_CHIP_G13G,
                                VK_FORMAT_B10G11R11_UFLOAT_PACK32);
       CHECK(!hk_eot_r11g11b10_own_class(&f.dev.dev));
