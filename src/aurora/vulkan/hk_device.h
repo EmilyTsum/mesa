@@ -154,7 +154,7 @@ struct hk_compute_kick;
 #define HK_GEOMETRY_HEAP_MAX_SIZE_B (2048ull * 1024 * 1024)
 
 struct hk_custom_border_entry {
-   VkClearColorValue color;
+   struct hk_sampler *implicit_owner;
    bool used;
 };
 
@@ -166,6 +166,7 @@ struct hk_device {
    simple_mtx_t custom_border_lock;
    struct hk_custom_border_entry *custom_border_colors;
    uint32_t custom_border_color_count;
+   uint32_t custom_border_first_free;
    struct agx_device dev;
    /* Same-queue binary semaphore waits ordered on the GPU. */
    struct hk_gpu_waits gpu_waits;

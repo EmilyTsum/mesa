@@ -3447,18 +3447,10 @@ hk_WriteSamplerDescriptorsEXT(VkDevice device, uint32_t count,
       vk_sampler_state_init(&key, &infos[i]);
 
       if (dedup) {
-         /* Resolve once for both lookup and creation. An unregistered
-          * index uses the inline color, just like hk_sampler_init_from_state.
+         /* HK embeds the inline color. Registration may happen later,
+          * and different indices with the same color share a descriptor.
           */
-         if (key.border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR) {
-            simple_mtx_lock(&dev->custom_border_lock);
-            if (key.border_color_index < dev->custom_border_color_count &&
-                dev->custom_border_colors[key.border_color_index].used)
-               key.border_color_value =
-                  dev->custom_border_colors[key.border_color_index].color;
-            simple_mtx_unlock(&dev->custom_border_lock);
-            key.border_color_index = MESA_VK_MAX_CUSTOM_BORDER_COLOR;
-         }
+         key.border_color_index = MESA_VK_MAX_CUSTOM_BORDER_COLOR;
 
          simple_mtx_lock(&dev->heap_samplers_lock);
          if (!dev->heap_samplers_ht) {

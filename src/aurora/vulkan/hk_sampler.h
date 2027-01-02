@@ -23,6 +23,8 @@
 struct hk_sampler {
    struct vk_sampler vk;
    struct hk_sampler *heap_next;
+   /* Zero for explicit indices and internal samplers. */
+   uint32_t implicit_border_index_plus_one;
    VkClearColorValue custom_border;
    bool has_border;
    /* The recorded border is VkBorderColor integer data. A float-typed

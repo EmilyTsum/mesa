@@ -3,6 +3,8 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
+#include "util/hash_table.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
@@ -154,6 +156,93 @@ check_nir_lowering(enum agx_chip chip, bool expect_lowered)
    ralloc_free(b.shader);
 }
 
+static void
+check_border_registration(struct hk_device *dev)
+{
+   VkDevice device = hk_device_to_handle(dev);
+   struct hk_physical_device *pdev = hk_device_physical(dev);
+   pdev->vk.properties.maxCustomBorderColorSamplers = 2;
+   p_atomic_set(&pdev->border_emulation, 1);
+   simple_mtx_init(&dev->custom_border_lock, mtx_plain);
+   packed_count = 0;
+
+   const VkSamplerCustomBorderColorCreateInfoEXT color = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .customBorderColor.float32 = {0.5f, 0.0f, 0.0f, 1.0f},
+   };
+   const VkSamplerCustomBorderColorIndexCreateInfoEXT index = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT,
+      .pNext = &color,
+      .index = 1,
+   };
+   VkSamplerCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = &color,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+   };
+   VkSampler implicit, indexed;
+   assert(hk_CreateSampler(device, &info, NULL, &implicit) == VK_SUCCESS);
+   uint32_t slot = 0;
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, true, &slot) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+
+   /* An indexed sampler can precede registration and does not own it. */
+   info.pNext = &index;
+   assert(hk_CreateSampler(device, &info, NULL, &indexed) == VK_SUCCESS);
+   assert(hk_sampler_from_handle(indexed)->custom_border.float32[0] == 0.5f);
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, false, &slot) ==
+          VK_SUCCESS);
+   assert(slot == index.index);
+   hk_DestroySampler(device, indexed, NULL);
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, false, &slot) ==
+          VK_ERROR_TOO_MANY_OBJECTS);
+   hk_DestroySampler(device, implicit, NULL);
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, false, &slot) ==
+          VK_SUCCESS);
+   assert(slot == 0);
+   hk_UnregisterCustomBorderColorEXT(device, slot);
+   hk_UnregisterCustomBorderColorEXT(device, index.index);
+   /* Destroying the old owner must not release a replacement. */
+   packed_count = 0;
+   info.pNext = &color;
+   assert(hk_CreateSampler(device, &info, NULL, &implicit) == VK_SUCCESS);
+   hk_UnregisterCustomBorderColorEXT(device, 0);
+   slot = 0;
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, true, &slot) ==
+          VK_SUCCESS);
+   hk_DestroySampler(device, implicit, NULL);
+   assert(hk_RegisterCustomBorderColorEXT(device, &color, true, &slot) ==
+          VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   hk_UnregisterCustomBorderColorEXT(device, slot);
+
+   /* Heap writes share an inline color across indices without reserving
+    * either slot, even when the application registers the colors later.
+    */
+   simple_mtx_init(&dev->heap_samplers_lock, mtx_plain);
+   packed_count = 0;
+   pdev->vk.properties.samplerDescriptorSize =
+      hk_descriptor_buffer_size(&dev->dev, VK_DESCRIPTOR_TYPE_SAMPLER);
+   info.pNext = &index;
+   const size_t size = pdev->vk.properties.samplerDescriptorSize;
+   const VkHostAddressRangeEXT dst = {.address = malloc(size), .size = size};
+   assert(size && dst.address);
+   assert(hk_WriteSamplerDescriptorsEXT(device, 1, &info, &dst) == VK_SUCCESS);
+   VkSamplerCustomBorderColorIndexCreateInfoEXT other = index;
+   other.index = 0;
+   info.pNext = &other;
+   assert(hk_WriteSamplerDescriptorsEXT(device, 1, &info, &dst) == VK_SUCCESS);
+   assert(dev->heap_samplers && !dev->heap_samplers->heap_next);
+   assert(dev->custom_border_first_free == 0);
+   assert(!dev->custom_border_colors[1].used);
+   free(dst.address);
+   hk_DestroySampler(device, hk_sampler_to_handle(dev->heap_samplers), NULL);
+   _mesa_hash_table_destroy(dev->heap_samplers_ht, NULL);
+   simple_mtx_destroy(&dev->heap_samplers_lock);
+   simple_mtx_destroy(&dev->custom_border_lock);
+   free(dev->custom_border_colors);
+}
+
 int
 main(void)
 {
@@ -161,6 +250,7 @@ main(void)
    static struct hk_physical_device pdev;
    static struct hk_device dev;
    instance.vk.base.client_visible = true;
+   mtx_init(&instance.vk.debug_utils.callbacks_mutex, mtx_plain);
    list_inithead(&instance.vk.debug_utils.callbacks);
    list_inithead(&instance.vk.debug_report.callbacks);
    pdev.vk.instance = &instance.vk;
@@ -198,6 +288,8 @@ main(void)
       check_nir_lowering(gen5_chips[i], false);
    }
 
+   check_border_registration(&dev);
+   mtx_destroy(&instance.vk.debug_utils.callbacks_mutex);
    vk_object_base_finish(&dev.vk.base);
    return 0;
 }

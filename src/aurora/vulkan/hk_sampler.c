@@ -596,20 +596,11 @@ hk_sampler_init_from_state(struct hk_device *dev, struct hk_sampler *sampler,
          }
       }
 
-      /* We also need to record the border.
-       *
-       * If there is a border colour component mapping, we need to swizzle with
-       * it. Otherwise, we can assume there's nothing to do.
+      /* VkSamplerCustomBorderColorIndexCreateInfoEXT allows registration
+       * after creation. The application must supply the same color at use,
+       * so always embed the inline value, even if the index is occupied.
        */
       VkClearColorValue bc = state.border_color_value;
-      if (state.border_color_index != MESA_VK_MAX_CUSTOM_BORDER_COLOR) {
-         simple_mtx_lock(&dev->custom_border_lock);
-         if (state.border_color_index < dev->custom_border_color_count &&
-             dev->custom_border_colors[state.border_color_index].used) {
-            bc = dev->custom_border_colors[state.border_color_index].color;
-         }
-         simple_mtx_unlock(&dev->custom_border_lock);
-      }
 
       /* Descriptor generation 9 applies the image view's component mapping
        * to the border when the descriptor is written or sampled (see
@@ -724,6 +715,14 @@ hk_sampler_destroy_internal(struct hk_device *dev, struct hk_sampler *sampler)
    vk_free(&dev->vk.alloc, sampler);
 }
 
+static VkResult
+hk_register_border(struct hk_device *dev, struct hk_sampler *owner,
+                   bool request_index, uint32_t *index_out);
+
+static void
+hk_unregister_border(struct hk_device *dev, uint32_t index,
+                     struct hk_sampler *owner);
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateSampler(VkDevice device,
                  const VkSamplerCreateInfo *info /* pCreateInfo */,
@@ -736,7 +735,28 @@ hk_CreateSampler(VkDevice device,
    struct vk_sampler_state state;
    vk_sampler_state_init(&state, info);
 
-   return hk_create_sampler(dev, info, &state, pAllocator, pSampler);
+   VkSampler handle;
+   VkResult result = hk_create_sampler(dev, info, &state, pAllocator, &handle);
+   if (result != VK_SUCCESS)
+      return result;
+
+   /* Only application-created sampler objects implicitly register a color.
+    * Heap writes and shader-internal samplers do not own registrations.
+    */
+   if (vk_border_color_is_custom(state.border_color) &&
+       state.border_color_index == MESA_VK_MAX_CUSTOM_BORDER_COLOR) {
+      VK_FROM_HANDLE(hk_sampler, sampler, handle);
+      uint32_t index;
+      result = hk_register_border(dev, sampler, false, &index);
+      if (result != VK_SUCCESS) {
+         hk_DestroySampler(device, handle, pAllocator);
+         return result;
+      }
+      sampler->implicit_border_index_plus_one = index + 1;
+   }
+
+   *pSampler = handle;
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -790,6 +810,10 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
    if (!sampler)
       return;
 
+   if (sampler->implicit_border_index_plus_one)
+      hk_unregister_border(dev, sampler->implicit_border_index_plus_one - 1,
+                           sampler);
+
    hk_sampler_release_heap(dev, sampler);
    vk_sampler_destroy(&dev->vk, pAllocator, &sampler->vk);
 }
@@ -817,43 +841,30 @@ hk_GetSamplerOpaqueCaptureDescriptorDataEXT(
    return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL
-hk_RegisterCustomBorderColorEXT(
-   VkDevice device, const VkSamplerCustomBorderColorCreateInfoEXT *pBorderColor,
-   VkBool32 requestIndex, uint32_t *pIndex)
+static VkResult
+hk_register_border(struct hk_device *dev, struct hk_sampler *owner,
+                   bool request_index, uint32_t *index_out)
 {
-   VK_FROM_HANDLE(hk_device, dev, device);
-   if (!pBorderColor || !pIndex)
-      return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
-
    const uint32_t max_entries =
       hk_device_physical(dev)->vk.properties.maxCustomBorderColorSamplers;
 
    VkResult result = VK_SUCCESS;
    simple_mtx_lock(&dev->custom_border_lock);
 
-   uint32_t idx = UINT32_MAX;
-   if (requestIndex) {
-      if (*pIndex >= max_entries ||
-          (*pIndex < dev->custom_border_color_count &&
-           dev->custom_border_colors[*pIndex].used)) {
-         result = vk_error(dev, VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS);
+   uint32_t idx;
+   if (request_index) {
+      if (*index_out >= max_entries ||
+          (*index_out < dev->custom_border_color_count &&
+           dev->custom_border_colors[*index_out].used)) {
+         result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
          goto out;
       }
-      idx = *pIndex;
+      idx = *index_out;
    } else {
-      for (uint32_t i = 0; i < dev->custom_border_color_count; ++i) {
-         if (!dev->custom_border_colors[i].used) {
-            idx = i;
-            break;
-         }
-      }
-      if (idx == UINT32_MAX) {
-         if (dev->custom_border_color_count >= max_entries) {
-            result = vk_error(dev, VK_ERROR_TOO_MANY_OBJECTS);
-            goto out;
-         }
-         idx = dev->custom_border_color_count;
+      idx = dev->custom_border_first_free;
+      if (idx >= max_entries) {
+         result = VK_ERROR_TOO_MANY_OBJECTS;
+         goto out;
       }
    }
 
@@ -868,13 +879,13 @@ hk_RegisterCustomBorderColorEXT(
       }
       new_count = MIN2(new_count, (size_t)max_entries);
       if (new_count > SIZE_MAX / sizeof(*dev->custom_border_colors)) {
-         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto out;
       }
       struct hk_custom_border_entry *grown = realloc(
          dev->custom_border_colors, new_count * sizeof(*grown));
       if (!grown) {
-         result = vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
          goto out;
       }
       memset(grown + dev->custom_border_color_count, 0,
@@ -883,21 +894,49 @@ hk_RegisterCustomBorderColorEXT(
       dev->custom_border_color_count = (uint32_t)new_count;
    }
 
-   dev->custom_border_colors[idx].color = pBorderColor->customBorderColor;
+   dev->custom_border_colors[idx].implicit_owner = owner;
    dev->custom_border_colors[idx].used = true;
-   *pIndex = idx;
+   while (dev->custom_border_first_free < dev->custom_border_color_count &&
+          dev->custom_border_colors[dev->custom_border_first_free].used)
+      dev->custom_border_first_free++;
+   *index_out = idx;
 
 out:
    simple_mtx_unlock(&dev->custom_border_lock);
-   return result;
+   return result == VK_SUCCESS ? VK_SUCCESS : vk_error(dev, result);
+}
+
+static void
+hk_unregister_border(struct hk_device *dev, uint32_t index,
+                     struct hk_sampler *owner)
+{
+   simple_mtx_lock(&dev->custom_border_lock);
+   /* An explicitly unregistered index may already have been reused by
+    * the time the original implicit owner is destroyed.
+    */
+   if (index < dev->custom_border_color_count &&
+       (!owner || dev->custom_border_colors[index].implicit_owner == owner)) {
+      dev->custom_border_colors[index] = (struct hk_custom_border_entry){0};
+      dev->custom_border_first_free = MIN2(dev->custom_border_first_free, index);
+   }
+   simple_mtx_unlock(&dev->custom_border_lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+hk_RegisterCustomBorderColorEXT(
+   VkDevice device, const VkSamplerCustomBorderColorCreateInfoEXT *pBorderColor,
+   VkBool32 requestIndex, uint32_t *pIndex)
+{
+   VK_FROM_HANDLE(hk_device, dev, device);
+   if (!pBorderColor || !pIndex)
+      return vk_error(dev, VK_ERROR_VALIDATION_FAILED);
+
+   return hk_register_border(dev, NULL, requestIndex, pIndex);
 }
 
 VKAPI_ATTR void VKAPI_CALL
 hk_UnregisterCustomBorderColorEXT(VkDevice device, uint32_t index)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
-   simple_mtx_lock(&dev->custom_border_lock);
-   if (index < dev->custom_border_color_count)
-      dev->custom_border_colors[index].used = false;
-   simple_mtx_unlock(&dev->custom_border_lock);
+   hk_unregister_border(dev, index, NULL);
 }
