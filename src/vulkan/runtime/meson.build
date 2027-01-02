@@ -512,6 +512,7 @@ if with_tests
   if with_vk_queue_wrap_tests
     foreach case : [
       'handoff', 'wait_idle', 'teardown', 'failure', 'threaded_teardown',
+      'sync_file_reset_failure',
       'temporary_submit2', 'temporary_bind_sparse',
       'multibatch_submit2', 'multibatch_bind_sparse',
       'batch_alloc_failure', 'lost_idle', 'lost_idle_unrelated',
