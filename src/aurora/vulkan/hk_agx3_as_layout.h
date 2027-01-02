@@ -49,10 +49,11 @@ hk_agx3_as_layout_init_format_ex(enum hk_agx3_as_format format, uint32_t leaves,
    const uint64_t status = state + hk_agx3_as_plan_tail(format);
    const uint64_t refit_grids = (status + nodes * 4 + 4 + 7) & ~UINT64_C(7);
    /* GEN1's refit launches its encode, propagate and level passes from
-    * 24-byte geometries that prepare writes here. The M5 backend keeps its
-    * independent IR-topology refit and needs no such tail. */
+    * 12-byte VkDispatchIndirectCommand records that prepare writes here.
+    * The M5 backend keeps its independent IR-topology refit and needs no
+    * such tail. */
    const uint64_t end = refit_grids +
-      (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 24 : 0);
+      (format == HK_AGX3_AS_FORMAT_GEN1 ? 18 * 12 : 0);
    if (nodes > UINT32_MAX / 8 || slots > UINT32_MAX || end > UINT32_MAX)
       return false;
    *out = (struct hk_agx3_as_layout){

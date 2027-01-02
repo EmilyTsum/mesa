@@ -199,12 +199,12 @@ struct hk_agx3_refit_state {
 
 #define HK_AGX3_REFIT_GROUP_SIZE 64u
 #define HK_AGX3_REFIT_ENCODE_GROUP_SIZE (8u * HK_AGX3_NODE_JOBS_PER_GROUP)
-/* The refit dispatches the GPU sizes, each the launch geometry an
- * indirect-local compute launch consumes as it is: six words, the global
- * thread counts and then the workgroup size. Prepare writes one for encoding,
- * one for propagation and one per level after the node statuses in encode
- * scratch; the direct encoder's grid pass writes its own. */
-#define HK_AGX3_REFIT_GRID_BYTES 24u
+/* The refit dispatches the GPU sizes, each a VkDispatchIndirectCommand
+ * (three workgroup counts) consumed by indirect compute launch. Prepare
+ * writes one for encoding, one for propagation and one per level after the
+ * node statuses in encode scratch; the direct encoder's grid pass writes its
+ * own. */
+#define HK_AGX3_REFIT_GRID_BYTES 12u
 #define HK_AGX3_REFIT_GRID_ENCODE 0u
 #define HK_AGX3_REFIT_GRID_PROPAGATE 1u
 #define HK_AGX3_REFIT_GRID_LEVEL 2u
@@ -611,7 +611,7 @@ TYPE(hk_agx3_refit_direct_task, 8);
 struct hk_agx3_refit_direct_grid_args {
    REF(hk_agx3_refit_direct_task) tasks;
    REF(uint32_t) group_ends;
-   /* Launch geometries (grid_count * HK_AGX3_REFIT_GRID_BYTES) to write. */
+   /* Indirect dispatch arguments (grid_count * HK_AGX3_REFIT_GRID_BYTES) to write. */
    VOID_REF grid;
    uint32_t count;
    uint32_t max_groups;

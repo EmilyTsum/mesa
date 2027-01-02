@@ -1591,19 +1591,16 @@ run_update(struct context *ctx, const struct retained *saved,
    /* The launch geometries of every indirect pass: the command processor
     * fetches all of them, so those that launch nothing are written too. */
    for (uint32_t g = 0; !top && g < HK_AGX3_REFIT_GRID_COUNT; ++g) {
-      const uint32_t local_x = g == HK_AGX3_REFIT_GRID_ENCODE
-                                  ? HK_AGX3_REFIT_ENCODE_GROUP_SIZE
-                                  : HK_AGX3_REFIT_GROUP_SIZE;
       uint32_t groups = 0;
       if (g == HK_AGX3_REFIT_GRID_ENCODE)
          groups = refit->dispatch[0];
       else if (g == HK_AGX3_REFIT_GRID_PROPAGATE)
-         groups = deeper ? DIV_ROUND_UP(state->leaf_jobs, local_x) : 0;
+         groups = deeper ? DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_REFIT_GROUP_SIZE) : 0;
       else if (g - HK_AGX3_REFIT_GRID_LEVEL < levels)
          groups = DIV_ROUND_UP(saved->level_counts[g - HK_AGX3_REFIT_GRID_LEVEL],
-                               local_x / 8);
-      const uint32_t want[] = {groups * local_x, 1, 1, local_x, 1, 1};
-      static_assert(sizeof(want) == sizeof(*grids), "Six words a geometry");
+                               HK_AGX3_REFIT_GROUP_SIZE / 8);
+      const uint32_t want[] = {groups, 1, 1};
+      static_assert(sizeof(want) == sizeof(*grids), "Three words a dispatch");
       assert(memcmp(grids[g], want, sizeof(want)) == 0);
    }
 
@@ -1626,7 +1623,7 @@ run_update(struct context *ctx, const struct retained *saved,
       if (deeper) {
          args.phase = HK_AGX3_REFIT_PROPAGATE;
          run_refit(ctx, ctx->refit_propagate, &args, sizeof(args),
-                   grids[HK_AGX3_REFIT_GRID_PROPAGATE][0] / HK_AGX3_REFIT_GROUP_SIZE);
+                   grids[HK_AGX3_REFIT_GRID_PROPAGATE][0]);
       }
       /* Propagation stops at the levels that follow one by one. */
       for (uint32_t id = state->leaf_jobs; id < jobs; ++id)
@@ -1634,8 +1631,7 @@ run_update(struct context *ctx, const struct retained *saved,
                 (retained_level(&saved->records[id]) >= levels));
       args.phase = HK_AGX3_REFIT_INNER;
       for (args.level = levels; args.level-- > 0;) {
-         const uint32_t groups = grids[HK_AGX3_REFIT_GRID_LEVEL + args.level][0] /
-                                 HK_AGX3_REFIT_GROUP_SIZE;
+         const uint32_t groups = grids[HK_AGX3_REFIT_GRID_LEVEL + args.level][0];
          if (groups)
             run_refit(ctx, ctx->refit_inner, &args, sizeof(args), groups);
       }

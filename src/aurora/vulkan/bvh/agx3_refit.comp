@@ -52,17 +52,14 @@ layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_args args; };
 #endif
 
-/* Write the launch geometry of `groups` workgroups of `local_x` threads. Zero
- * workgroups launch nothing. */
+/* Write the indirect dispatch arguments (VkDispatchIndirectCommand) for
+ * `groups` workgroups. Zero workgroups launch nothing. */
 void
-store_grid(uint64_t address, uint groups, uint local_x)
+store_grid(uint64_t address, uint groups)
 {
-   store32(address, groups * local_x);
+   store32(address, groups);
    store32(address + 4ul, 1u);
    store32(address + 8ul, 1u);
-   store32(address + 12ul, local_x);
-   store32(address + 16ul, 1u);
-   store32(address + 20ul, 1u);
 }
 
 #ifdef HK_AGX3_REFIT_DIRECT_GRID
@@ -122,7 +119,7 @@ main()
                                  uint64_t(grid.max_groups)))
                       : 0u;
       store_grid(grid.grid + uint64_t(s) * uint64_t(HK_AGX3_REFIT_GRID_BYTES),
-                 slice, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+                 slice);
    }
 }
 #else /* !HK_AGX3_REFIT_DIRECT_GRID */
@@ -391,13 +388,13 @@ prepare(uint id, uint stride)
       DEREF(REF(hk_agx3_refit_state)(args.refit)) = refit;
       if (args.grids != 0ul) {
          store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_ENCODE * HK_AGX3_REFIT_GRID_BYTES),
-                    0u, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+                    0u);
          store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_PROPAGATE * HK_AGX3_REFIT_GRID_BYTES),
-                    0u, HK_AGX3_REFIT_GROUP_SIZE);
+                    0u);
          for (uint l = 0u; l < HK_AGX3_REFIT_LEVELS; ++l) {
             store_grid(args.grids +
                           uint64_t((HK_AGX3_REFIT_GRID_LEVEL + l) * HK_AGX3_REFIT_GRID_BYTES),
-                       0u, HK_AGX3_REFIT_GROUP_SIZE);
+                       0u);
          }
       }
       if (args.envelope != 0ul) {
@@ -462,12 +459,12 @@ prepare(uint id, uint stride)
     * whatever the scratch held. */
    if (args.grids != 0ul) {
       store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_ENCODE * HK_AGX3_REFIT_GRID_BYTES),
-                 refit.dispatch[0], HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+                 refit.dispatch[0]);
       /* One thread per leaf job, and only for inner jobs past the levels. */
       uint propagate = saved.deepest_level >= args.level
          ? (leaves + HK_AGX3_REFIT_GROUP_SIZE - 1u) / HK_AGX3_REFIT_GROUP_SIZE : 0u;
       store_grid(args.grids + uint64_t(HK_AGX3_REFIT_GRID_PROPAGATE * HK_AGX3_REFIT_GRID_BYTES),
-                 propagate, HK_AGX3_REFIT_GROUP_SIZE);
+                 propagate);
       /* Workgroups of HK_AGX3_REFIT_GROUP_SIZE / 8 jobs for each level the
        * update encodes by level. */
       uint64_t table = level_table(source, jobs, saved.active_leaves);
@@ -476,7 +473,7 @@ prepare(uint id, uint stride)
          uint count = l < args.level ? min(DEREF(INDEX(uint32_t, table, l)), jobs) : 0u;
          store_grid(args.grids +
                        uint64_t((HK_AGX3_REFIT_GRID_LEVEL + l) * HK_AGX3_REFIT_GRID_BYTES),
-                    (count + per_group - 1u) / per_group, HK_AGX3_REFIT_GROUP_SIZE);
+                    (count + per_group - 1u) / per_group);
       }
    }
 
