@@ -2520,6 +2520,30 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
             continue;
          I->src[s] = agx3d_sat_sub_imm ? agx_neg(agx_immediate(value))
                                        : agx_immediate(value);
+      } else if (ctx->key && ctx->key->dev.emit_agx3d &&
+                 ((I->op == AGX_OPCODE_LOCAL_LOAD && s == 1) ||
+                  (I->op == AGX_OPCODE_LOCAL_STORE && s == 2)) &&
+                 I->shift == 0 &&
+                 (I->format == AGX_FORMAT_I8 || I->format == AGX_FORMAT_I16 ||
+                  I->format == AGX_FORMAT_I32)) {
+         /* AGX3D 10-byte form 2 ldtg/sttg encodes a signed 12-bit byte offset
+          * (0..2047) directly in the immediate base field. Fold out-of-range
+          * (>255) constant element indices into the base offset so the access
+          * avoids a mov_imm + register index while keeping <=255 indices on the
+          * 8-byte form 0. */
+         const agx_index base = I->src[s - 1];
+         if (base.type == AGX_INDEX_IMMEDIATE && base.size == AGX_SIZE_16 &&
+             !base.memory && !base.abs && !base.neg) {
+            const unsigned shift = I->format == AGX_FORMAT_I8    ? 0u
+                                   : I->format == AGX_FORMAT_I16 ? 1u
+                                                                 : 2u;
+            const uint64_t total =
+               (uint64_t)base.value + ((uint64_t)def->imm << shift);
+            if (total <= 2047u) {
+               I->src[s - 1] = agx_immediate(total);
+               I->src[s] = agx_immediate(0);
+            }
+         }
       } else if (value_u16 == def->imm &&
                  agx_allows_16bit_immediate(I, ctx->key->dev.encoding)) {
          I->src[s] = agx_abs(agx_immediate(value_u16));

@@ -86,7 +86,7 @@ is_stack_valid(agx_instr *I)
 }
 
 static bool
-agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
+agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc, bool emit_agx3d)
 {
    agx_foreach_src(I, s) {
       agx_index src = I->src[s];
@@ -149,16 +149,19 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
                                 agx_channels(src) == 1);
-         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
+         } else if ((enc == AGX_ISA_ENCODING_AGX3B || emit_agx3d) &&
                     ((I->op == AGX_OPCODE_LOCAL_LOAD && s == 0) ||
                      (I->op == AGX_OPCODE_LOCAL_STORE && s == 1))) {
             /* AGX3B fixed 14-byte ldtg/sttg carries a 16-bit byte offset in
              * the immediate base operand (capped at 32767 for 32 KiB shared
-             * memory). */
+             * memory); AGX3D 10-byte form 2 ldtg/sttg carries a signed 12-bit
+             * byte offset (0..2047). */
+            const unsigned max_local_imm =
+               enc == AGX_ISA_ENCODING_AGX3B ? 32767u : 2047u;
             agx_validate_assert(src.size == AGX_SIZE_16 && !src.abs &&
                                 !src.neg && !src.memory &&
                                 agx_channels(src) == 1 &&
-                                src.value <= 32767u);
+                                src.value <= max_local_imm);
          } else {
             agx_validate_assert(src.size ==
                                 (texture_offset ? AGX_SIZE_32 : AGX_SIZE_16));
@@ -807,7 +810,8 @@ agx_validate_operands(agx_context *ctx, agx_instr *I, const char *after,
 {
    bool valid = true;
 
-   if (!agx_validate_sources(I, ctx->key->dev.encoding)) {
+   if (!agx_validate_sources(I, ctx->key->dev.encoding,
+                             ctx->key->dev.emit_agx3d)) {
       valid = false;
       if (report) {
          fprintf(stderr, "Invalid sources form after %s\n", after);

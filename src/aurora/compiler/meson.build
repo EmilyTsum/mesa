@@ -996,6 +996,7 @@ if with_tests
          'test/test-compact-constants.cpp',
          'test/test-agx3-pair-mov-imm16.cpp',
          'test/test-agx3-pack-binary.cpp',
+         'test/test-agx3d-local-imm12.cpp',
          'test/test-agx3-pack-sharing.cpp',
          'test/test-lower-math.cpp',
          'test/test-opt-trig-affine.cpp',
