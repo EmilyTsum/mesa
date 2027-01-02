@@ -3020,9 +3020,11 @@ compile_shader_forked(enum agx_chip chip, bool contrasting, bool skip_pass,
 static void
 test_post_ra_multichip_occupancy_and_regs(void)
 {
-   /* AGX3 chips run agx_nir_opt_bcsel_guard unconditionally in
-    * agx_compile_shader_nir (AGX2 gates it behind agx_nir_opt_aligned_cmp). */
+   /* AGX2 and AGX3 chips run agx_nir_opt_bcsel_guard unconditionally in
+    * agx_compile_shader_nir. */
    static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G14G,
       AGX_CHIP_G17P,
       AGX_CHIP_G16G,
       AGX_CHIP_G17C,

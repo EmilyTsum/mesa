@@ -70,6 +70,17 @@ block_has_only_phis(nir_block *block)
 }
 
 static bool
+block_has_only_consts(const nir_block *block)
+{
+   nir_foreach_instr(instr, block) {
+      if (instr->type != nir_instr_type_load_const &&
+          instr->type != nir_instr_type_undef)
+         return false;
+   }
+   return true;
+}
+
+static bool
 alu_is_trap_free(const nir_alu_instr *alu)
 {
    switch (alu->op) {
@@ -201,8 +212,16 @@ struct matched_step {
 };
 
 static bool
+block_is_exit_arm(const nir_block *block, bool allow_preamble_const)
+{
+   if (!allow_preamble_const)
+      return exec_list_is_empty(&block->instr_list);
+   return block_has_only_consts(block);
+}
+
+static bool
 match_nested_step(nir_if *outer_if, const nir_tex_instr *anchor_tex,
-                  struct matched_step *out)
+                  bool allow_preamble_const, struct matched_step *out)
 {
    nir_block *exit_a_blk = NULL;
    bool arm_a_is_then = false;
@@ -210,12 +229,12 @@ match_nested_step(nir_if *outer_if, const nir_tex_instr *anchor_tex,
 
    nir_block *cand_blk = NULL;
    if (cf_list_is_single_block(&outer_if->then_list, &cand_blk) &&
-       exec_list_is_empty(&cand_blk->instr_list)) {
+       block_is_exit_arm(cand_blk, allow_preamble_const)) {
       arm_a_is_then = true;
       exit_a_blk = cand_blk;
       other_list = &outer_if->else_list;
    } else if (cf_list_is_single_block(&outer_if->else_list, &cand_blk) &&
-              exec_list_is_empty(&cand_blk->instr_list)) {
+              block_is_exit_arm(cand_blk, allow_preamble_const)) {
       arm_a_is_then = false;
       exit_a_blk = cand_blk;
       other_list = &outer_if->then_list;
@@ -257,6 +276,12 @@ match_nested_step(nir_if *outer_if, const nir_tex_instr *anchor_tex,
          if (!alu_is_trap_free(nir_instr_as_alu(instr)))
             return false;
          break;
+      case nir_instr_type_intrinsic:
+         if (!allow_preamble_const ||
+             nir_instr_as_intrinsic(instr)->intrinsic !=
+                nir_intrinsic_load_preamble)
+            return false;
+         break;
       case nir_instr_type_tex: {
          if (step_tex)
             return false;
@@ -273,15 +298,15 @@ match_nested_step(nir_if *outer_if, const nir_tex_instr *anchor_tex,
    if (!step_tex)
       return false;
 
-   /* inner_if must also have an empty single-block exit arm. */
+   /* inner_if must also have a pure-const/empty single-block exit arm. */
    nir_block *exit_b_blk = NULL;
    bool arm_b_is_then = false;
    if (cf_list_is_single_block(&inner_if->then_list, &cand_blk) &&
-       exec_list_is_empty(&cand_blk->instr_list)) {
+       block_is_exit_arm(cand_blk, allow_preamble_const)) {
       arm_b_is_then = true;
       exit_b_blk = cand_blk;
    } else if (cf_list_is_single_block(&inner_if->else_list, &cand_blk) &&
-              exec_list_is_empty(&cand_blk->instr_list)) {
+              block_is_exit_arm(cand_blk, allow_preamble_const)) {
       arm_b_is_then = false;
       exit_b_blk = cand_blk;
    } else {
@@ -369,13 +394,13 @@ step_tex_is_independent_of_prev_tex(nir_block *prev_blk, nir_block *pre_blk,
 
 static unsigned
 count_ladder_steps(nir_if *outer_if, const nir_tex_instr *anchor_tex,
-                   unsigned limit)
+                   bool allow_preamble_const, unsigned limit)
 {
    unsigned depth = 0;
    nir_if *cur = outer_if;
    while (depth < limit) {
       struct matched_step st;
-      if (!match_nested_step(cur, anchor_tex, &st))
+      if (!match_nested_step(cur, anchor_tex, allow_preamble_const, &st))
          break;
       depth++;
       cur = st.inner_if;
@@ -426,9 +451,15 @@ apply_step_merge(nir_if *outer_if, const struct matched_step *st)
       util_dynarray_append(&rewires, rw);
    }
 
-   /* 1. Hoist step instructions before outer_if, dropping conditional
-    *    no-wrap flags that are no longer guarded by outer_if. */
+   /* 1. Hoist step instructions and pure exit-arm constants before outer_if,
+    *    dropping conditional no-wrap flags that are no longer guarded. */
    nir_cursor before_outer = nir_before_cf_node(&outer_if->cf_node);
+   nir_foreach_instr_safe(instr, st->exit_a_blk) {
+      nir_instr_move(before_outer, instr);
+   }
+   nir_foreach_instr_safe(instr, st->exit_b_blk) {
+      nir_instr_move(before_outer, instr);
+   }
    nir_foreach_instr_safe(instr, st->pre_blk) {
       if (instr->type == nir_instr_type_alu) {
          nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -495,13 +526,106 @@ apply_step_merge(nir_if *outer_if, const struct matched_step *st)
    return true;
 }
 
+struct batch_raymarch_ctx {
+   nir_function_impl *impl;
+   void *mem_ctx;
+   unsigned batch_size;
+   bool allow_preamble_const;
+   unsigned max_live_halves;
+   uint16_t *def_halves;
+   unsigned ssa_alloc;
+   bool liveness_failed;
+};
+
 static bool
-batch_raymarch_in_list(struct exec_list *cf_list, unsigned batch_size,
-                       bool in_ladder)
+instr_uses_gpr(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef)
+      return false;
+   if (instr->type == nir_instr_type_intrinsic &&
+       nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_preamble)
+      return false;
+   return true;
+}
+
+static bool
+collect_def_halves_cb(nir_def *def, void *state)
+{
+   struct batch_raymarch_ctx *ctx = state;
+   if (def->index < ctx->ssa_alloc && instr_uses_gpr(nir_def_instr(def))) {
+      ctx->def_halves[def->index] =
+         (uint16_t)(def->num_components * DIV_ROUND_UP(def->bit_size, 16));
+   }
+   return true;
+}
+
+static bool
+refresh_liveness(struct batch_raymarch_ctx *ctx, bool invalidate)
+{
+   if (!ctx->max_live_halves)
+      return true;
+
+   if (invalidate)
+      nir_progress(true, ctx->impl, nir_metadata_none);
+
+   if (!ctx->mem_ctx)
+      goto fail;
+
+   nir_metadata_require(ctx->impl, nir_metadata_block_index |
+                                      nir_metadata_live_defs);
+   if (ctx->impl->ssa_alloc > ctx->ssa_alloc || !ctx->def_halves) {
+      uint16_t *halves =
+         rzalloc_array(ctx->mem_ctx, uint16_t, ctx->impl->ssa_alloc);
+      if (!halves)
+         goto fail;
+      ralloc_free(ctx->def_halves);
+      ctx->def_halves = halves;
+      ctx->ssa_alloc = ctx->impl->ssa_alloc;
+   } else {
+      memset(ctx->def_halves, 0, ctx->ssa_alloc * sizeof(*ctx->def_halves));
+   }
+
+   nir_foreach_block(block, ctx->impl) {
+      nir_foreach_instr(instr, block) {
+         nir_foreach_def(instr, collect_def_halves_cb, ctx);
+      }
+   }
+   return true;
+
+fail:
+   /* A missing pressure estimate is not a zero-pressure estimate. Stop
+    * further batching, even if an earlier merge already made progress. */
+   ctx->liveness_failed = true;
+   return false;
+}
+
+static unsigned
+block_live_out_halves(const struct batch_raymarch_ctx *ctx,
+                      const nir_block *block)
+{
+   if (!ctx->max_live_halves)
+      return 0;
+
+   assert(!ctx->liveness_failed && ctx->def_halves);
+   unsigned halves = 0;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, idx) {
+      if (idx < ctx->ssa_alloc)
+         halves += ctx->def_halves[idx];
+   }
+   return halves;
+}
+
+static bool
+batch_raymarch_in_list(struct exec_list *cf_list,
+                       struct batch_raymarch_ctx *ctx, bool in_ladder)
 {
    bool progress = false;
 
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (ctx->liveness_failed)
+         break;
+
       switch (node->type) {
       case nir_cf_node_if: {
          nir_if *nif = nir_cf_node_as_if(node);
@@ -515,41 +639,57 @@ batch_raymarch_in_list(struct exec_list *cf_list, unsigned batch_size,
                nir_block_ends_in_jump(prev_blk)
                   ? NULL
                   : find_anchor_tex_in_block(prev_blk, &prev_tex_count);
-            if (anchor_tex && prev_tex_count < batch_size) {
+            if (anchor_tex && prev_tex_count < ctx->batch_size) {
                const bool ok_ladder =
                   in_ladder ||
-                  count_ladder_steps(nif, anchor_tex, MIN_LADDER_STEPS) >=
-                     MIN_LADDER_STEPS;
+                  count_ladder_steps(nif, anchor_tex,
+                                     ctx->allow_preamble_const,
+                                     MIN_LADDER_STEPS) >= MIN_LADDER_STEPS;
                if (ok_ladder) {
+                  const unsigned base_live =
+                     block_live_out_halves(ctx, prev_blk);
+                  unsigned added_halves = 0;
                   unsigned merged = 0;
-                  while (prev_tex_count + merged < batch_size) {
+                  while (prev_tex_count + merged < ctx->batch_size) {
                      struct matched_step st;
-                     if (!match_nested_step(nif, anchor_tex, &st))
+                     if (!match_nested_step(nif, anchor_tex,
+                                            ctx->allow_preamble_const, &st))
                         break;
                      if (!step_tex_is_independent_of_prev_tex(
                             prev_blk, st.pre_blk, st.step_tex))
                         break;
+                     const unsigned step_halves =
+                        st.step_tex->def.num_components *
+                           DIV_ROUND_UP(st.step_tex->def.bit_size, 16) +
+                        2u;
+                     if (ctx->max_live_halves &&
+                         base_live + added_halves + step_halves >
+                            ctx->max_live_halves)
+                        break;
                      apply_step_merge(nif, &st);
+                     added_halves += step_halves;
                      merged++;
                      progress = true;
                   }
-                  if (merged > 0)
+                  if (merged > 0) {
                      child_in_ladder = true;
+                     if (!refresh_liveness(ctx, true))
+                        return progress;
+                  }
                }
             }
          }
 
-         progress |= batch_raymarch_in_list(&nif->then_list, batch_size,
+         progress |= batch_raymarch_in_list(&nif->then_list, ctx,
                                             child_in_ladder);
-         progress |= batch_raymarch_in_list(&nif->else_list, batch_size,
+         progress |= batch_raymarch_in_list(&nif->else_list, ctx,
                                             child_in_ladder);
          break;
       }
       case nir_cf_node_loop: {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= batch_raymarch_in_list(&loop->body, batch_size, false);
-         progress |= batch_raymarch_in_list(&loop->continue_list,
-                                            batch_size, false);
+         progress |= batch_raymarch_in_list(&loop->body, ctx, false);
+         progress |= batch_raymarch_in_list(&loop->continue_list, ctx, false);
          break;
       }
       default:
@@ -560,18 +700,53 @@ batch_raymarch_in_list(struct exec_list *cf_list, unsigned batch_size,
    return progress;
 }
 
+static bool
+impl_has_batchable_txl(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_tex &&
+             tex_is_batchable_txl(nir_instr_as_tex(instr)))
+            return true;
+      }
+   }
+   return false;
+}
+
 bool
-agx_nir_opt_batch_raymarch_tex(nir_shader *nir, unsigned batch_size)
+agx_nir_opt_batch_raymarch_tex_ex(nir_shader *nir, unsigned batch_size,
+                                  bool allow_preamble_const,
+                                  unsigned max_live_halves)
 {
    if (batch_size < 2u)
       return false;
 
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
+      if (impl->function->is_preamble || !impl_has_batchable_txl(impl)) {
+         nir_no_progress(impl);
+         continue;
+      }
+
+      struct batch_raymarch_ctx ctx = {
+         .impl = impl,
+         .mem_ctx = max_live_halves ? ralloc_context(NULL) : NULL,
+         .batch_size = batch_size,
+         .allow_preamble_const = allow_preamble_const,
+         .max_live_halves = max_live_halves,
+      };
+
       const bool impl_progress =
-         !impl->function->is_preamble &&
-         batch_raymarch_in_list(&impl->body, batch_size, false);
+         refresh_liveness(&ctx, false) &&
+         batch_raymarch_in_list(&impl->body, &ctx, false);
+      ralloc_free(ctx.mem_ctx);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
    }
    return progress;
+}
+
+bool
+agx_nir_opt_batch_raymarch_tex(nir_shader *nir, unsigned batch_size)
+{
+   return agx_nir_opt_batch_raymarch_tex_ex(nir, batch_size, false, 0u);
 }
